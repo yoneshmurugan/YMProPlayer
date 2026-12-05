@@ -275,10 +275,23 @@ enum AppDatabase {
 
 extension DatabasePool {
 
+    private func escapedFolderLikePattern(_ path: String) -> String {
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        let escaped = prefix
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        return "\(escaped)%"
+    }
+
     func countAllTracks(filterPath: String? = nil) throws -> Int {
         try read { db in
             if let filterPath = filterPath {
-                return try TrackRecord.filter(Column("filePath").like("\(filterPath)%")).fetchCount(db)
+                return try Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM tracks WHERE filePath LIKE ? ESCAPE '\\'",
+                    arguments: [escapedFolderLikePattern(filterPath)]
+                ) ?? 0
             } else {
                 return try TrackRecord.fetchCount(db)
             }
@@ -298,8 +311,8 @@ extension DatabasePool {
             var arguments: [DatabaseValueConvertible] = []
             
             if let path = filterPath {
-                sql += " WHERE tracks.filePath LIKE ?"
-                arguments.append("\(path)%")
+                sql += " WHERE tracks.filePath LIKE ? ESCAPE '\\'"
+                arguments.append(escapedFolderLikePattern(path))
             }
             
             if let field = sortBy {
@@ -753,7 +766,7 @@ extension DatabasePool {
     }
     
     func fetchFirstTrackInFolder(path: String) throws -> TrackViewModel? {
-        let folderPrefix = path.hasSuffix("/") ? path : path + "/"
+        let pattern = escapedFolderLikePattern(path)
         return try read { db in
             let row = try Row.fetchOne(db, sql: """
                 SELECT tracks.*, artists.name AS artistName,
@@ -761,9 +774,9 @@ extension DatabasePool {
                 FROM tracks
                 LEFT JOIN artists ON artists.id = tracks.artistId
                 LEFT JOIN albums  ON albums.id  = tracks.albumId
-                WHERE tracks.filePath LIKE ?
+                WHERE tracks.filePath LIKE ? ESCAPE '\\'
                 LIMIT 1
-            """, arguments: ["\(folderPrefix)%"])
+            """, arguments: [pattern])
             
             guard let r = row else { return nil }
             return mapTrackRow(r)
@@ -825,8 +838,9 @@ extension DatabasePool {
     // MARK: - Maintenance
     
     func deleteTracks(inFolder path: String) throws {
+        let pattern = escapedFolderLikePattern(path)
         try write { db in
-            try db.execute(sql: "DELETE FROM tracks WHERE filePath LIKE ?", arguments: ["\(path)%"])
+            try db.execute(sql: "DELETE FROM tracks WHERE filePath LIKE ? ESCAPE '\\'", arguments: [pattern])
             // Clean up orphaned albums
             try db.execute(sql: """
                 DELETE FROM albums 

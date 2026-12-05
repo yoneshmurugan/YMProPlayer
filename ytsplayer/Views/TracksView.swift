@@ -166,6 +166,7 @@ struct TracksView: View {
     
     @State private var folderTree: [MenuFolderNode] = []
     @State private var isShowingFolderPicker = false
+    @State private var loadTracksTask: Task<Void, Never>? = nil
     
     // Column Customization
     // Table State
@@ -382,6 +383,9 @@ struct TracksView: View {
             loadTracks(for: selectedRootFolder.wrappedValue, forceRefresh: true)
         }
         .onChange(of: libraryVM.albums.count) { _ in loadTracks(for: selectedRootFolder.wrappedValue, forceRefresh: true) }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
+            loadTracks(for: selectedRootFolder.wrappedValue, forceRefresh: true)
+        }
         .onChange(of: selectedRootFolder.wrappedValue) { newRoot in
             loadTracks(for: newRoot, forceRefresh: true)
         }
@@ -683,9 +687,11 @@ struct TracksView: View {
         }
         
         guard hasMoreTracks else { return }
-        if trackOffset == 0 { isLoading = true }
+        let currentOffset = trackOffset
+        if currentOffset == 0 { isLoading = true }
         
-        Task {
+        loadTracksTask?.cancel()
+        loadTracksTask = Task {
             let field = sqlSortField()
             var ascending = true
             if let first = sortOrder.first {
@@ -693,13 +699,13 @@ struct TracksView: View {
             }
             let filterPath = root?.path
             
-            let fetched = libraryVM.fetchTracksPage(limit: pageSize, offset: trackOffset, sortBy: field, ascending: ascending, filterPath: filterPath)
-            let total = trackOffset == 0 ? libraryVM.countTotalTracks(filterPath: filterPath) : 0
+            let fetched = libraryVM.fetchTracksPage(limit: pageSize, offset: currentOffset, sortBy: field, ascending: ascending, filterPath: filterPath)
+            let total = currentOffset == 0 ? libraryVM.countTotalTracks(filterPath: filterPath) : 0
             
             // Build folder tree efficiently using distinct paths if we are starting fresh
             let tree: [MenuFolderNode]?
             let fetchedPaths: [String]?
-            if trackOffset == 0 {
+            if currentOffset == 0 {
                 let allPaths = libraryVM.fetchDistinctFilePaths()
                 fetchedPaths = allPaths
                 tree = buildFolderTree(paths: allPaths, roots: libraryVM.libraryFolders)
@@ -708,13 +714,16 @@ struct TracksView: View {
                 tree = nil
             }
             
+            guard !Task.isCancelled else { return }
+
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 self.selectedRootFolder.wrappedValue = root
                 if let tree = tree {
                     self.folderTree = tree
                 }
                 
-                if trackOffset == 0 {
+                if currentOffset == 0 {
                     self.allTracks = fetched
                     self.totalTracksCount = total
                 } else {

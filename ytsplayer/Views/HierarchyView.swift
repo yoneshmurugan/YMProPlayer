@@ -3,7 +3,7 @@
 
 import SwiftUI
 
-struct HierarchyItem: Identifiable {
+struct HierarchyItem: Identifiable, Equatable {
     let id: String
     let url: URL
     let name: String
@@ -22,6 +22,7 @@ struct HierarchyView: View {
     @State private var items: [HierarchyItem] = []
     @State private var isScanning = false
     @State private var selectedItemIds: Set<String> = []
+    @State private var folderLoadTask: Task<Void, Never>? = nil
     
     @AppStorage("isHierarchyGridView") private var isGridView = true
     
@@ -210,6 +211,9 @@ struct HierarchyView: View {
                 scanCurrentFolder()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
+            scanCurrentFolder(showSpinner: false)
+        }
     }
     
     // MARK: - Navigation
@@ -239,9 +243,11 @@ struct HierarchyView: View {
         scanCurrentFolder()
     }
     
-    private func scanCurrentFolder() {
+    private func scanCurrentFolder(showSpinner: Bool = true) {
+        folderLoadTask?.cancel()
         guard let url = currentPath else {
             // Root level: show all configured library folders
+            isScanning = false
             items = libraryVM.libraryFolders.map { folderURL in
                 HierarchyItem(
                     id: folderURL.path,
@@ -255,8 +261,10 @@ struct HierarchyView: View {
             return
         }
         
-        isScanning = true
-        Task.detached(priority: .userInitiated) {
+        if showSpinner {
+            isScanning = true
+        }
+        folderLoadTask = Task.detached(priority: .userInitiated) {
             var newItems: [HierarchyItem] = []
             
             let fm = FileManager.default
@@ -271,6 +279,7 @@ struct HierarchyView: View {
             
             if let urls = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                 for fileURL in urls {
+                    if Task.isCancelled { return }
                     let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
                     
                     if isDir || supportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) {
@@ -279,11 +288,11 @@ struct HierarchyView: View {
                         
                         if isDir {
                             // Find first track in this directory to use its artwork
-                            if let track = libraryVM.fetchFirstTrackInFolder(path: fileURL.path) {
+                            if let track = await libraryVM.fetchFirstTrackInFolder(path: fileURL.path) {
                                 artworkPath = track.albumArtworkPath
                             }
                         } else {
-                            if let track = libraryVM.fetchTrack(byPath: fileURL.path) {
+                            if let track = await libraryVM.fetchTrack(byPath: fileURL.path) {
                                 artworkPath = track.albumArtworkPath
                                 trackId = track.id
                             }
@@ -292,7 +301,7 @@ struct HierarchyView: View {
                         newItems.append(HierarchyItem(
                             id: fileURL.path,
                             url: fileURL,
-                            name: fileURL.deletingPathExtension().lastPathComponent,
+                            name: isDir ? fileURL.lastPathComponent : fileURL.deletingPathExtension().lastPathComponent,
                             isDirectory: isDir,
                             artworkPath: artworkPath,
                             trackId: trackId
@@ -301,6 +310,8 @@ struct HierarchyView: View {
                 }
             }
             
+            if Task.isCancelled { return }
+
             // Sort: Folders first, then alphabetically
             newItems.sort { a, b in
                 if a.isDirectory == b.isDirectory {
@@ -310,6 +321,7 @@ struct HierarchyView: View {
             }
             
             await MainActor.run {
+                guard !Task.isCancelled, self.currentPath == url else { return }
                 self.items = newItems
                 self.isScanning = false
             }
@@ -366,6 +378,9 @@ struct HierarchyGridItem: View, Equatable {
     
     static func == (lhs: HierarchyGridItem, rhs: HierarchyGridItem) -> Bool {
         lhs.item.id == rhs.item.id &&
+        lhs.item.name == rhs.item.name &&
+        lhs.item.artworkPath == rhs.item.artworkPath &&
+        lhs.item.trackId == rhs.item.trackId &&
         lhs.isSelected == rhs.isSelected &&
         lhs.selectedItemIds == rhs.selectedItemIds
     }
@@ -505,6 +520,9 @@ struct HierarchyListItem: View, Equatable {
     
     static func == (lhs: HierarchyListItem, rhs: HierarchyListItem) -> Bool {
         lhs.item.id == rhs.item.id &&
+        lhs.item.name == rhs.item.name &&
+        lhs.item.artworkPath == rhs.item.artworkPath &&
+        lhs.item.trackId == rhs.item.trackId &&
         lhs.isSelected == rhs.isSelected &&
         lhs.selectedItemIds == rhs.selectedItemIds
     }

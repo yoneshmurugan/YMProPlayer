@@ -6,6 +6,7 @@ import Combine
 import AVFoundation
 import MediaPlayer
 import WidgetKit
+import GRDB
 
 enum PlaybackContext: Equatable {
     case none
@@ -44,13 +45,125 @@ final class PlaybackViewModel: ObservableObject {
     var onQueueEnded: (() -> Void)?
     var onTrackPlayed: ((Int64) -> Void)?
 
-    @Published var isBitPerfect: Bool = UserDefaults.standard.object(forKey: "isBitPerfect") as? Bool ?? true {
+    var isVolumeControlLocked: Bool {
+        (isBitPerfect && isHogMode) || (isBitPerfect && !hasHardwareVolume)
+    }
+
+    private var usesHardwareVolumeControl: Bool {
+        (isBitPerfect || isHogMode) && hasHardwareVolume
+    }
+
+    @Published var isBitPerfect: Bool = UserDefaults.standard.object(forKey: "isBitPerfect") as? Bool ?? false {
         didSet {
             halEngine.isBitPerfect = isBitPerfect
+            UserDefaults.standard.set(isBitPerfect, forKey: "isBitPerfect")
+            syncVolumeModeState()
         }
     }
+
+    @Published var isHogMode: Bool = false
+    @Published private(set) var hasHardwareVolume: Bool = false
+
+    private var isSyncingHardwareVolume = false
+    private var lastNonMuteVolume: Float32 = 0.5
+    
     @Published var volume: Double = 1.0 {
-        didSet { halEngine.softwareVolume = Float(volume) }
+        didSet {
+            guard !isSyncingHardwareVolume else { return }
+            guard !isVolumeControlLocked else {
+                if abs(volume - oldValue) > 0.0001 {
+                    isSyncingHardwareVolume = true
+                    volume = oldValue
+                    isSyncingHardwareVolume = false
+                }
+                return
+            }
+            if usesHardwareVolumeControl {
+                halEngine.softwareVolume = 1.0
+                halEngine.setHardwareVolume(Float32(volume))
+            } else {
+                halEngine.softwareVolume = Float(volume)
+            }
+        }
+    }
+
+    private func syncVolumeModeState() {
+        hasHardwareVolume = halEngine.hasHardwareVolume()
+        if usesHardwareVolumeControl {
+            halEngine.softwareVolume = 1.0
+            if let hwVol = halEngine.getHardwareVolume() {
+                isSyncingHardwareVolume = true
+                volume = Double(hwVol)
+                isSyncingHardwareVolume = false
+            }
+        } else {
+            isSyncingHardwareVolume = true
+            volume = Double(halEngine.softwareVolume)
+            isSyncingHardwareVolume = false
+        }
+    }
+
+    func setHogMode(_ enable: Bool) {
+        UserDefaults.standard.set(enable, forKey: "hogModeEnabled")
+        _ = halEngine.setHogModeSafe(enable)
+        self.isHogMode = halEngine.isHogMode
+        syncVolumeModeState()
+        self.isPlaying = false
+        updateNowPlayingInfo()
+    }
+    
+    func adjustHardwareVolume(by delta: Float32) {
+        guard !isVolumeControlLocked else { return }
+        if usesHardwareVolumeControl {
+            let current = halEngine.getHardwareVolume() ?? Float32(volume)
+            let newVol = max(0.0, min(1.0, current + delta))
+            halEngine.softwareVolume = 1.0
+            halEngine.setHardwareVolume(newVol)
+            isSyncingHardwareVolume = true
+            self.volume = Double(newVol)
+            isSyncingHardwareVolume = false
+        } else {
+            let newVol = max(0.0, min(1.0, Float(volume) + delta))
+            self.volume = Double(newVol)
+        }
+    }
+
+    func toggleHardwareMute() {
+        guard !isVolumeControlLocked else { return }
+        if usesHardwareVolumeControl {
+            let current = halEngine.getHardwareVolume() ?? Float32(volume)
+            if current > 0.01 {
+                lastNonMuteVolume = current
+                halEngine.softwareVolume = 1.0
+                halEngine.setHardwareVolume(0.0)
+                isSyncingHardwareVolume = true
+                self.volume = 0.0
+                isSyncingHardwareVolume = false
+            } else {
+                let restore = lastNonMuteVolume > 0.01 ? lastNonMuteVolume : 0.5
+                halEngine.softwareVolume = 1.0
+                halEngine.setHardwareVolume(restore)
+                isSyncingHardwareVolume = true
+                self.volume = Double(restore)
+                isSyncingHardwareVolume = false
+            }
+        } else {
+            let current = Float32(volume)
+            if current > 0.01 {
+                lastNonMuteVolume = current
+                self.volume = 0.0
+            } else {
+                let restore = lastNonMuteVolume > 0.01 ? lastNonMuteVolume : 0.5
+                self.volume = Double(restore)
+            }
+        }
+    }
+
+    func adjustVolume(by delta: Double) {
+        guard !isVolumeControlLocked else { return }
+        let current = usesHardwareVolumeControl ? Double(halEngine.getHardwareVolume() ?? Float32(volume)) : volume
+        let newVol = max(0.0, min(1.0, current + delta))
+        self.volume = newVol
     }
     
     // ── DSP Settings ────────────────────────────────────────────────────────
@@ -61,9 +174,7 @@ final class PlaybackViewModel: ObservableObject {
             UserDefaults.standard.set(eqEnabled, forKey: "dspEqEnabled")
             if eqEnabled {
                 self.isBitPerfect = false
-                UserDefaults.standard.set(false, forKey: "isBitPerfect")
-                _ = self.halEngine.setHogModeSafe(false)
-                UserDefaults.standard.set(false, forKey: "hogModeEnabled")
+                self.setHogMode(false)
             }
         }
     }
@@ -74,9 +185,7 @@ final class PlaybackViewModel: ObservableObject {
             UserDefaults.standard.set(crossfeedEnabled, forKey: "dspCrossfeedEnabled")
             if crossfeedEnabled {
                 self.isBitPerfect = false
-                UserDefaults.standard.set(false, forKey: "isBitPerfect")
-                _ = self.halEngine.setHogModeSafe(false)
-                UserDefaults.standard.set(false, forKey: "hogModeEnabled")
+                self.setHogMode(false)
             }
         }
     }
@@ -91,19 +200,33 @@ final class PlaybackViewModel: ObservableObject {
     }
     
     let halEngine: CoreAudioHALEngine
+    private let db: DatabasePool?
     private var gaplessTrackEnqueued: Bool = false
     private var pollerCancellable: AnyCancellable?
     private var deviceCancellable: AnyCancellable?
+    private var hogCancellable: AnyCancellable?
+    private var volumeCancellable: AnyCancellable?
+    private var libraryCancellable: AnyCancellable?
+    private var pendingResumeFrame: UInt64?
+    private var pendingResumeSampleRate: UInt32 = 0
+    private var needsDeviceReloadOnResume: Bool = false
+    private var loadTask: Task<Void, Never>?
 
-    init(halEngine: CoreAudioHALEngine) {
+    init(halEngine: CoreAudioHALEngine, db: DatabasePool? = nil) {
         self.halEngine = halEngine
+        self.db = db
         startPoller()
         observeDeviceChanges()
+        observeHogModeChanges()
+        observeHardwareVolume()
+        observeLibraryUpdates()
         
         // Sync initial states
         self.halEngine.isBitPerfect = self.isBitPerfect
         let defaultHog = UserDefaults.standard.object(forKey: "hogModeEnabled") as? Bool ?? false
         _ = self.halEngine.setHogModeSafe(defaultHog)
+        self.isHogMode = self.halEngine.isHogMode
+        self.syncVolumeModeState()
         
         self.halEngine.eqEnabled = self.eqEnabled
         self.halEngine.crossfeedEnabled = self.crossfeedEnabled
@@ -114,13 +237,31 @@ final class PlaybackViewModel: ObservableObject {
         setupRemoteCommandCenter()
     }
 
+    private func observeHardwareVolume() {
+        volumeCancellable = NotificationCenter.default
+            .publisher(for: .hardwareVolumeDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notif in
+                guard let self = self, self.usesHardwareVolumeControl else { return }
+                if let vol = notif.userInfo?["volume"] as? Float32 {
+                    self.isSyncingHardwareVolume = true
+                    self.volume = Double(vol)
+                    self.isSyncingHardwareVolume = false
+                }
+            }
+    }
+
     // MARK: - Transport
 
     func play(track: TrackViewModel, queue: [TrackViewModel], startIndex: Int, context: PlaybackContext = .none) {
         self.queue      = queue.map { QueueItem(track: $0) }
         self.queueIndex = startIndex
         self.currentContext = context
-        Task { await loadAndPlay(track: track) }
+        pendingResumeFrame = nil
+        pendingResumeSampleRate = 0
+        needsDeviceReloadOnResume = false
+        loadTask?.cancel()
+        loadTask = Task { await loadAndPlay(track: track) }
     }
     
     // MARK: - Queue Management
@@ -157,19 +298,33 @@ final class PlaybackViewModel: ObservableObject {
             AEC_SetIsPlaying(ctx, false)
             isPlaying = false
         } else {
-            if currentTrack == nil {
-                if !queue.isEmpty {
-                    play(track: queue[queueIndex].track, queue: queue.map { $0.track }, startIndex: queueIndex, context: currentContext)
+            if let track = currentTrack {
+                if needsDeviceReloadOnResume {
+                    let frame = pendingResumeFrame
+                    let sourceSR = pendingResumeSampleRate
+                    needsDeviceReloadOnResume = false
+                    pendingResumeFrame = nil
+                    pendingResumeSampleRate = 0
+                    loadTask?.cancel()
+                    loadTask = Task {
+                        await loadAndPlay(track: track, resumeAtFrame: frame, sourceSampleRate: sourceSR)
+                    }
+                } else {
+                    halEngine.resumePlayback()
+                    isPlaying = true
                 }
-            } else {
-                halEngine.resumePlayback()
-                isPlaying = true
+            } else if !queue.isEmpty {
+                play(track: queue[queueIndex].track, queue: queue.map { $0.track }, startIndex: queueIndex, context: currentContext)
             }
         }
         updateNowPlayingInfo()
     }
     
     func clearQueueAndStop() {
+        loadTask?.cancel()
+        pendingResumeFrame = nil
+        pendingResumeSampleRate = 0
+        needsDeviceReloadOnResume = false
         let ctx = halEngine.context
         AEC_SetIsPlaying(ctx, false)
         isPlaying = false
@@ -212,15 +367,14 @@ final class PlaybackViewModel: ObservableObject {
 
     // MARK: - Private
 
-    private func loadAndPlay(track: TrackViewModel) async {
-        errorMessage      = nil
-        isBuffering       = true
-        currentTrack      = track
-        currentSampleRate = track.sampleRate
-        currentBitDepth   = track.bitDepth
+    private func loadAndPlay(track: TrackViewModel, resumeAtFrame: UInt64? = nil, sourceSampleRate: UInt32 = 0) async {
+        errorMessage         = nil
+        isBuffering          = true
+        isPlaying            = false
+        currentTrack         = track
+        currentSampleRate    = track.sampleRate
+        currentBitDepth      = track.bitDepth
         gaplessTrackEnqueued = false
-
-        // Let CoreAudioHALEngine re-assert Hog Mode internally after stream setup
 
         // CRITICAL: Perform synchronous file I/O and bookmark resolution on a background thread
         // to prevent locking up the main thread (beachballing) on slow network/cloud drives.
@@ -266,6 +420,9 @@ final class PlaybackViewModel: ObservableObject {
         }
         
         var securityScopedURL = resolutionResult.1
+        defer {
+            securityScopedURL?.stopAccessingSecurityScopedResource()
+        }
         
         if securityScopedURL == nil {
             NSLog("[ytsplayer] WARNING: File is outside all library folders. Requesting user access via open panel.")
@@ -307,6 +464,25 @@ final class PlaybackViewModel: ObservableObject {
                 return
             }
         }
+
+        if Task.isCancelled {
+            isBuffering = false
+            return
+        }
+
+        // Enrich unscanned / fallback metadata (Finder or Hierarchy unscanned files)
+        let enrichedTrack = await enrichTrackMetadataIfNeeded(track, filePath: effectivePath)
+        if Task.isCancelled {
+            isBuffering = false
+            return
+        }
+        self.currentTrack = enrichedTrack
+        if enrichedTrack.sampleRate > 0 { self.currentSampleRate = enrichedTrack.sampleRate }
+        if enrichedTrack.bitDepth > 0 { self.currentBitDepth = enrichedTrack.bitDepth }
+        if self.queue.indices.contains(self.queueIndex),
+           self.queue[self.queueIndex].track.filePath == enrichedTrack.filePath {
+            self.queue[self.queueIndex] = QueueItem(track: enrichedTrack)
+        }
         
         // Apply ReplayGain based on settings
         let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "album"
@@ -339,25 +515,258 @@ final class PlaybackViewModel: ObservableObject {
         }
         AEC_SetTrackReplayGain(halEngine.context, gainScalar)
         
-        // Auto-Sample Rate is fundamentally required by the HAL engine architecture (no software resampler)
-        let targetSR = Double(track.sampleRate)
+        // CoreAudioHALEngine prefers decoder-parsed ctx->sampleRate (> 0) over expectedSampleRate
+        let targetSR = Double(enrichedTrack.sampleRate)
 
         let ok = await halEngine.loadTrack(filePath: effectivePath, expectedSampleRate: targetSR)
-        isBuffering = false
-        isPlaying   = ok
-        updateNowPlayingInfo()
-        if ok {
-            AEC_SetIsPlaying(halEngine.context, true)
-            // Track play count
-            onTrackPlayed?(track.id)
-        } else {
-            NSLog("[ytsplayer] PlaybackViewModel: loadTrack returned false! Setting errorMessage for UI.")
-            errorMessage = "Audio format not supported or hardware rejected sample rate. Enable Downsampling in Settings."
+        if Task.isCancelled {
+            halEngine.stopPlayback()
+            isBuffering = false
+            isPlaying = false
+            return
         }
-        
-        // Release the security scope after the decoder has opened the file
-        // (The C decoder keeps its own file handle open, so we can release the scope now)
-        securityScopedURL?.stopAccessingSecurityScopedResource()
+        isBuffering = false
+        self.isHogMode = halEngine.isHogMode
+        self.syncVolumeModeState()
+
+        if ok {
+            let actualSR = Int(halEngine.context.pointee.sampleRate)
+            let actualBD = Int(halEngine.context.pointee.bitDepth)
+            if actualSR > 0 { self.currentSampleRate = actualSR }
+            if actualBD > 0 { self.currentBitDepth = actualBD }
+
+            if let resumeFrame = resumeAtFrame, resumeFrame > 0 {
+                var targetFrame = resumeFrame
+                if sourceSampleRate > 0 && actualSR > 0 && sourceSampleRate != UInt32(actualSR) {
+                    targetFrame = UInt64((Double(resumeFrame) / Double(sourceSampleRate)) * Double(actualSR))
+                }
+                let total = halEngine.totalFramesValue
+                let clampedFrame = total > 0 ? min(targetFrame, total - 1) : targetFrame
+                if clampedFrame > 0 {
+                    halEngine.seek(to: clampedFrame)
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    AEC_SetCurrentFrame(halEngine.context, clampedFrame)
+                }
+            }
+
+            AEC_SetIsPlaying(halEngine.context, true)
+            isPlaying = true
+            onTrackPlayed?(enrichedTrack.id)
+        } else {
+            isPlaying = false
+            NSLog("[ytsplayer] PlaybackViewModel: loadTrack returned false! Setting errorMessage for UI.")
+            errorMessage = halEngine.lastLoadError ?? "Audio format not supported or hardware rejected sample rate. Enable Downsampling in Settings."
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func enrichTrackMetadataIfNeeded(_ track: TrackViewModel, filePath: String) async -> TrackViewModel {
+        let isFallback = track.sampleRate == 0
+            || track.bitDepth == 0
+            || track.duration <= 0
+            || track.artistName == "External File"
+            || track.artistName == "Unknown Artist"
+            || track.albumTitle == "Finder"
+            || track.albumTitle == "Unknown Album"
+        guard isFallback else { return track }
+
+        if let db = self.db, let dbTrack = try? db.fetchTrack(byPath: filePath) {
+            return dbTrack
+        }
+
+        let extracted = await Task.detached(priority: .userInitiated) { () -> TrackViewModel in
+            let url = URL(fileURLWithPath: filePath)
+            var title = ""
+            var artist = ""
+            var album = ""
+            var duration = track.duration
+            var sampleRate = track.sampleRate
+            var bitDepth = track.bitDepth
+            var channels = track.channels
+            var trackNumber = track.trackNumber
+            var discNumber = track.discNumber
+            var genre = track.genre
+            var composer = track.composer
+            var comment = track.comment
+            var publisher = track.publisher
+            var isrc = track.isrc
+            var bpm = track.bpm
+            var lyrics = track.lyrics
+            var artworkPath = track.albumArtworkPath
+
+            var meta = ExtractedTrackMetadata()
+            if ExtractFLACMetadata((filePath as NSString).utf8String, &meta) {
+                defer { ExtractedMetadata_FreeArtwork(&meta) }
+                let readCString: (UnsafePointer<CChar>, Int) -> String = { ptr, _ in
+                    String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                title = withUnsafePointer(to: meta.title) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 512) { readCString($0, 512) }
+                }
+                artist = withUnsafePointer(to: meta.artist) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 512) { readCString($0, 512) }
+                }
+                album = withUnsafePointer(to: meta.album) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 512) { readCString($0, 512) }
+                }
+                if meta.duration > 0 { duration = meta.duration }
+                if meta.sampleRate > 0 { sampleRate = Int(meta.sampleRate) }
+                if meta.bitDepth > 0 { bitDepth = Int(meta.bitDepth) }
+                if meta.channels > 0 { channels = Int(meta.channels) }
+                if meta.trackNumber > 0 { trackNumber = Int(meta.trackNumber) }
+                if meta.discNumber > 0 { discNumber = Int(meta.discNumber) }
+
+                let g = withUnsafePointer(to: meta.genre) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 256) { readCString($0, 256) }
+                }
+                if !g.isEmpty { genre = g }
+                let comp = withUnsafePointer(to: meta.composer) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 256) { readCString($0, 256) }
+                }
+                if !comp.isEmpty { composer = comp }
+                let comm = withUnsafePointer(to: meta.comment) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 1024) { readCString($0, 1024) }
+                }
+                if !comm.isEmpty { comment = comm }
+                let pub = withUnsafePointer(to: meta.publisher) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 256) { readCString($0, 256) }
+                }
+                if !pub.isEmpty { publisher = pub }
+                let isrcStr = withUnsafePointer(to: meta.isrc) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 64) { readCString($0, 64) }
+                }
+                if !isrcStr.isEmpty { isrc = isrcStr }
+                if meta.bpm > 0 { bpm = Int(meta.bpm) }
+
+                if let lyricsPtr = meta.lyricsData {
+                    let l = String(cString: lyricsPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !l.isEmpty { lyrics = l }
+                }
+                if artworkPath == nil, let cacheDir = ImageDownsampler.artworkCacheDirectory(),
+                   let dataPtr = meta.artworkData, meta.artworkSize > 0 {
+                    let data = Data(bytes: dataPtr, count: meta.artworkSize)
+                    artworkPath = ImageDownsampler.downsampleAndCache(artworkData: data, cacheDirectory: cacheDir)
+                }
+            }
+
+            // AVAudioFile fallback for audio format properties
+            if sampleRate == 0 || channels == 0 || bitDepth == 0 || duration <= 0 {
+                if let audioFile = try? AVAudioFile(forReading: url) {
+                    let format = audioFile.fileFormat
+                    if sampleRate == 0 && format.sampleRate > 0 {
+                        sampleRate = Int(format.sampleRate)
+                    }
+                    if channels == 0 && format.channelCount > 0 {
+                        channels = Int(format.channelCount)
+                    }
+                    if bitDepth == 0 {
+                        if let depth = format.settings[AVLinearPCMBitDepthKey] as? Int, depth > 0 {
+                            bitDepth = depth
+                        } else {
+                            bitDepth = 16
+                        }
+                    }
+                    if duration <= 0 && format.sampleRate > 0 && audioFile.length > 0 {
+                        duration = Double(audioFile.length) / format.sampleRate
+                    }
+                }
+            }
+
+            // AVURLAsset fallback for tags/artwork/lyrics
+            if title.isEmpty || artist.isEmpty || album.isEmpty || artworkPath == nil || duration <= 0 || lyrics == nil {
+                let asset = AVURLAsset(url: url)
+                if duration <= 0, let assetDuration = try? await asset.load(.duration) {
+                    let sec = CMTimeGetSeconds(assetDuration)
+                    if sec.isFinite && sec > 0 { duration = sec }
+                }
+                if let commonItems = try? await asset.load(.commonMetadata) {
+                    for item in commonItems {
+                        guard let key = item.commonKey else { continue }
+                        switch key {
+                        case .commonKeyTitle:
+                            if title.isEmpty, let v = try? await item.load(.stringValue) {
+                                title = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        case .commonKeyArtist:
+                            if artist.isEmpty, let v = try? await item.load(.stringValue) {
+                                artist = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        case .commonKeyAlbumName:
+                            if album.isEmpty, let v = try? await item.load(.stringValue) {
+                                album = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        case .commonKeyArtwork:
+                            if artworkPath == nil,
+                               let data = try? await item.load(.dataValue),
+                               let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                                artworkPath = ImageDownsampler.downsampleAndCache(artworkData: data, cacheDirectory: cacheDir)
+                            }
+                        default:
+                            break
+                        }
+                    }
+                }
+                if lyrics == nil, let assetLyrics = try? await asset.load(.lyrics) {
+                    let trimmed = assetLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { lyrics = trimmed }
+                }
+            }
+
+            // Sidecar .lrc lyrics fallback
+            if lyrics == nil {
+                let lrcURL = url.deletingPathExtension().appendingPathExtension("lrc")
+                if FileManager.default.fileExists(atPath: lrcURL.path),
+                   let rawLrc = (try? String(contentsOf: lrcURL, encoding: .utf8)) ?? (try? String(contentsOf: lrcURL, encoding: .isoLatin1)) {
+                    let trimmed = rawLrc.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { lyrics = trimmed }
+                }
+            }
+
+            let resolvedTitle = !title.isEmpty ? title : (track.title.isEmpty ? url.deletingPathExtension().lastPathComponent : track.title)
+            let resolvedArtist: String? = {
+                if !artist.isEmpty { return artist }
+                if let existing = track.artistName, existing != "External File", existing != "Unknown Artist" {
+                    return existing
+                }
+                return "Unknown Artist"
+            }()
+            let resolvedAlbum: String? = {
+                if !album.isEmpty { return album }
+                if let existing = track.albumTitle, existing != "Finder", existing != "Unknown Album" {
+                    return existing
+                }
+                let parent = url.deletingLastPathComponent().lastPathComponent
+                return parent.isEmpty ? "Unknown Album" : parent
+            }()
+
+            return TrackViewModel(
+                id: track.id,
+                filePath: track.filePath,
+                title: resolvedTitle,
+                trackNumber: trackNumber,
+                discNumber: discNumber,
+                duration: duration,
+                sampleRate: sampleRate,
+                bitDepth: bitDepth,
+                artistName: resolvedArtist,
+                albumTitle: resolvedAlbum,
+                albumArtworkPath: artworkPath,
+                lyrics: lyrics,
+                fileSize: track.fileSize,
+                bitrate: track.bitrate,
+                channels: channels,
+                playCount: track.playCount,
+                isFavorite: track.isFavorite,
+                genre: genre,
+                composer: composer,
+                comment: comment,
+                publisher: publisher,
+                isrc: isrc,
+                bpm: bpm
+            )
+        }.value
+
+        return extracted
     }
 
     // MARK: - 30Hz Poller
@@ -441,10 +850,72 @@ final class PlaybackViewModel: ObservableObject {
         deviceCancellable = NotificationCenter.default
             .publisher(for: .audioDeviceDidChange)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                // Engine handles device fallback automatically — no user-facing error needed
-                self?.isPlaying = false
+            .sink { [weak self] notification in
+                guard let self = self else { return }
+                let userInfo = notification.userInfo
+                let wasPlaying = (userInfo?["wasPlaying"] as? Bool) ?? false
+                let previousFrame = (userInfo?["previousFrame"] as? UInt64) ?? self.halEngine.currentFrameValue
+                let previousSampleRate = (userInfo?["previousSampleRate"] as? UInt32) ?? UInt32(max(0, self.currentSampleRate))
+
+                self.isHogMode = self.halEngine.isHogMode
+                self.syncVolumeModeState()
+                
+                if wasPlaying, let track = self.currentTrack {
+                    // Seamlessly resume playback on the newly active device at the exact frame timestamp
+                    self.needsDeviceReloadOnResume = false
+                    self.pendingResumeFrame = nil
+                    self.pendingResumeSampleRate = 0
+                    self.loadTask?.cancel()
+                    self.loadTask = Task {
+                        await self.loadAndPlay(track: track, resumeAtFrame: previousFrame, sourceSampleRate: previousSampleRate)
+                    }
+                } else {
+                    // If previously paused, stay paused and mark for clean reload on next Play
+                    self.isPlaying = false
+                    if self.currentTrack != nil {
+                        self.pendingResumeFrame = previousFrame
+                        self.pendingResumeSampleRate = previousSampleRate
+                        self.needsDeviceReloadOnResume = true
+                    }
+                }
             }
+    }
+
+    private func observeHogModeChanges() {
+        hogCancellable = NotificationCenter.default
+            .publisher(for: .hogModeDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                self.isHogMode = self.halEngine.isHogMode
+                self.syncVolumeModeState()
+            }
+    }
+
+    private func observeLibraryUpdates() {
+        libraryCancellable = NotificationCenter.default
+            .publisher(for: Notification.Name("ytsplayer.libraryDidUpdate"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshCurrentTrackFromDB()
+            }
+    }
+
+    private func refreshCurrentTrackFromDB() {
+        guard let track = currentTrack, let db = db else { return }
+        let filePath = track.filePath
+        Task.detached(priority: .utility) {
+            guard let updated = try? db.fetchTrack(byPath: filePath) else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.currentTrack?.filePath == filePath else { return }
+                self.currentTrack = updated
+                if self.queue.indices.contains(self.queueIndex),
+                   self.queue[self.queueIndex].track.filePath == filePath {
+                    self.queue[self.queueIndex] = QueueItem(track: updated)
+                }
+                self.updateNowPlayingInfo()
+            }
+        }
     }
 
     private func formatTime(_ seconds: Double) -> String {
@@ -460,9 +931,8 @@ final class PlaybackViewModel: ObservableObject {
         
         commandCenter.playCommand.addTarget { [weak self] _ in
             guard let self = self, !self.isPlaying else { return .commandFailed }
-            if self.currentTrack != nil {
-                self.halEngine.resumePlayback()
-                self.isPlaying = true
+            if self.currentTrack != nil || !self.queue.isEmpty {
+                self.togglePlayPause()
                 return .success
             }
             return .commandFailed

@@ -17,12 +17,13 @@ struct SettingsView: View {
     @State private var availableRates: [Double] = []
     @AppStorage("allowDownsampling") private var allowDownsampling = false
     @AppStorage("isGaplessEnabled") private var isGaplessEnabled = false
-    @AppStorage("isBitPerfect") private var isBitPerfect = true
-    @AppStorage("hogModeEnabled") private var hogModeEnabled = false
+    @AppStorage("isBitPerfect") private var isBitPerfect = false
+    @State private var hogModeEnabled = false
     @AppStorage("replayGainMode") private var replayGainMode = "off"
     @Environment(\.dismiss) var dismiss
     
     @State private var outputDevices: [AudioDevice] = CoreAudioController.shared.getAvailableOutputDevices()
+    @AppStorage("outputDeviceUID") private var selectedDeviceUID: String = ""
     @AppStorage("outputDeviceID") private var selectedDeviceID: String = ""
     @EnvironmentObject var themeManager: ThemeManager
 
@@ -73,16 +74,39 @@ struct SettingsView: View {
         }
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear {
-            hogModeEnabled  = halEngine.isHogMode
+            hogModeEnabled  = playbackVM.isHogMode
+            if isBitPerfect != playbackVM.isBitPerfect {
+                isBitPerfect = playbackVM.isBitPerfect
+            }
             availableRates  = halEngine.availableSampleRates()
             
             outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
-            if selectedDeviceID.isEmpty {
-                selectedDeviceID = String(halEngine.currentDeviceID)
+            // Normalize any legacy built-in speaker/headphone selections to Auto-Switch
+            if selectedDeviceUID == "BuiltInSpeakerDevice" || selectedDeviceUID == "BuiltInHeadphoneOutputDevice" || selectedDeviceUID == "system_default" {
+                selectedDeviceUID = ""
+                UserDefaults.standard.set("", forKey: "outputDeviceUID")
             }
+            selectedDeviceID = String(halEngine.currentDeviceID)
 
-            // Restore saved library paths
-            libraryVM.loadFoldersFromUserDefaults()
+            // Restore saved library paths only if not already loaded (avoids restarting FSEvents watcher)
+            if libraryVM.libraryFolders.isEmpty {
+                libraryVM.loadFoldersFromUserDefaults()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .audioDeviceDidChange)) { _ in
+            outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
+            availableRates = halEngine.availableSampleRates()
+            selectedDeviceID = String(halEngine.currentDeviceID)
+            hogModeEnabled = halEngine.isHogMode
+            DispatchQueue.main.async {
+                hogModeEnabled = playbackVM.isHogMode
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .hogModeDidChange)) { _ in
+            hogModeEnabled = halEngine.isHogMode
+            DispatchQueue.main.async {
+                hogModeEnabled = playbackVM.isHogMode
+            }
         }
         .fileImporter(
             isPresented: $showFolderPicker,
@@ -195,22 +219,34 @@ struct SettingsView: View {
     private var audioTab: some View {
         Form {
             Section("Audio Engine & Devices") {
-                Picker("Output Device", selection: $selectedDeviceID) {
+                Picker("Output Device", selection: $selectedDeviceUID) {
+                    let activeDeviceName = outputDevices.first(where: { $0.id == halEngine.currentDeviceID })?.name ?? "Auto"
+                    Text("System Default (\(activeDeviceName))").tag("")
+                    Divider()
                     ForEach(outputDevices) { device in
-                        Text(device.name).tag(String(device.id))
+                        Text(device.name).tag(device.uid)
                     }
                 }
-                .onChange(of: selectedDeviceID) { newValue in
-                    if let id = UInt32(newValue) {
-                        halEngine.setOutputDevice(to: id)
-                        hogModeEnabled = halEngine.isHogMode // refresh toggle
+                .onChange(of: selectedDeviceUID) { newUID in
+                    if newUID.isEmpty || newUID == "system_default" {
+                        halEngine.resetToSystemDefault()
+                        selectedDeviceID = String(halEngine.currentDeviceID)
+                    } else if let dev = outputDevices.first(where: { $0.uid == newUID }) {
+                        selectedDeviceID = String(dev.id)
+                        halEngine.setOutputDevice(to: dev.id, isManualOverride: true)
                     }
+                    hogModeEnabled = halEngine.isHogMode // refresh toggle
+                    DispatchQueue.main.async {
+                        hogModeEnabled = playbackVM.isHogMode
+                    }
+                    availableRates = halEngine.availableSampleRates()
                 }
                 
                 LabeledContent("Supported Sample Rates") {
-                    Text(availableRates.map { "\(Int($0 / 1000))kHz" }.joined(separator: ", "))
+                    Text(formattedSampleRates(availableRates))
                         .foregroundStyle(.secondary)
                         .font(.system(size: 11))
+                        .multilineTextAlignment(.trailing)
                 }
 
                 // ISOLATED: Hog Mode & Bit-Perfect toggles read playbackVM.eqEnabled/crossfeedEnabled.
@@ -425,6 +461,19 @@ struct SettingsView: View {
 
 
 
+    private func formattedSampleRates(_ rates: [Double]) -> String {
+        let uniqueSorted = Array(Set(rates.filter { $0 > 0 })).sorted()
+        guard !uniqueSorted.isEmpty else { return "Unavailable" }
+        return uniqueSorted.map { rate in
+            let kHz = rate / 1000.0
+            if abs(kHz - kHz.rounded()) < 0.01 {
+                return "\(Int(kHz.rounded()))kHz"
+            } else {
+                return String(format: "%.1fkHz", kHz)
+            }
+        }.joined(separator: ", ")
+    }
+
 }
 
 // MARK: - DSP Controls (isolated @ObservedObject subscription)
@@ -432,7 +481,7 @@ struct SettingsView: View {
 // Wrapping them here means only this tiny view re-renders on every playback tick,
 // not the entire SettingsView (which would flicker the tab bar Picker).
 struct AudioTabDSPControls: View {
-    let playbackVM: PlaybackViewModel
+    @ObservedObject var playbackVM: PlaybackViewModel
     let halEngine: CoreAudioHALEngine
     @Binding var hogModeEnabled: Bool
     @Binding var isBitPerfect: Bool
@@ -440,7 +489,16 @@ struct AudioTabDSPControls: View {
     var body: some View {
         let dspActive = playbackVM.eqEnabled || playbackVM.crossfeedEnabled
 
-        Toggle(isOn: $hogModeEnabled) {
+        Toggle(isOn: Binding(
+            get: { hogModeEnabled },
+            set: { enabled in
+                hogModeEnabled = enabled
+                playbackVM.setHogMode(enabled)
+                DispatchQueue.main.async {
+                    hogModeEnabled = playbackVM.isHogMode
+                }
+            }
+        )) {
             HStack {
                 Text("Hog Mode (Exclusive Access)")
                 InfoButton(
@@ -452,14 +510,21 @@ struct AudioTabDSPControls: View {
         .disabled(dspActive)
         .grayscale(dspActive ? 1.0 : 0.0)
         .opacity(dspActive ? 0.5 : 1.0)
-        .onChange(of: hogModeEnabled) { enabled in
-            _ = halEngine.setHogModeSafe(enabled)
-            DispatchQueue.main.async {
-                hogModeEnabled = halEngine.isHogMode
+        .onChange(of: playbackVM.isHogMode) { newValue in
+            if hogModeEnabled != newValue {
+                hogModeEnabled = newValue
             }
         }
 
-        Toggle(isOn: $isBitPerfect) {
+        Toggle(isOn: Binding(
+            get: { isBitPerfect },
+            set: { enabled in
+                isBitPerfect = enabled
+                if playbackVM.isBitPerfect != enabled {
+                    playbackVM.isBitPerfect = enabled
+                }
+            }
+        )) {
             HStack {
                 Text("Bit-Perfect Mode")
                 InfoButton(
@@ -471,8 +536,18 @@ struct AudioTabDSPControls: View {
         .disabled(dspActive)
         .grayscale(dspActive ? 1.0 : 0.0)
         .opacity(dspActive ? 0.5 : 1.0)
-        .onChange(of: isBitPerfect) { enabled in
-            playbackVM.isBitPerfect = enabled
+        .onChange(of: playbackVM.isBitPerfect) { newValue in
+            if isBitPerfect != newValue {
+                isBitPerfect = newValue
+            }
+        }
+        .onAppear {
+            if hogModeEnabled != playbackVM.isHogMode {
+                hogModeEnabled = playbackVM.isHogMode
+            }
+            if isBitPerfect != playbackVM.isBitPerfect {
+                isBitPerfect = playbackVM.isBitPerfect
+            }
         }
     }
 }

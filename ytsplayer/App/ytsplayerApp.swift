@@ -25,7 +25,7 @@ class AppEnvironment: ObservableObject {
             db = pool
             playlistManager = PlaylistManager(db: pool)
             
-            let pvm = PlaybackViewModel(halEngine: engine)
+            let pvm = PlaybackViewModel(halEngine: engine, db: pool)
             pvm.onTrackPlayed = { id in
                 try? pool.incrementPlayCount(forTrackId: id)
             }
@@ -49,6 +49,67 @@ class AppEnvironment: ObservableObject {
                 return nil // swallow event
             }
             return event
+        }
+        
+        // Handle media keys (Volume Up, Volume Down, Mute)
+        // When volume control is locked (Bit-Perfect + Hog Mode, or Bit-Perfect on fixed-output DAC),
+        // swallow volume keys so hardware volume buttons stay disabled.
+        // When only Hog Mode is active (!isBitPerfect), macOS ignores keyboard volume keys for the
+        // hogged device, so intercept them and adjust hardware volume directly.
+        NSEvent.addLocalMonitorForEvents(matching: .systemDefined) { [weak self] event in
+            guard let self = self, event.subtype.rawValue == 8 else { return event }
+            let data1 = event.data1
+            let keyCode = Int((data1 & 0xFFFF0000) >> 16)
+            let keyFlags = (data1 & 0x0000FFFF)
+            let keyState = (keyFlags & 0xFF00) >> 8
+            let isKeyDown = (keyState == 0xA)
+
+            if keyCode == 0 || keyCode == 1 || keyCode == 7 {
+                if self.playbackVM.isVolumeControlLocked {
+                    return nil
+                }
+                if self.playbackVM.isHogMode && !self.playbackVM.isBitPerfect {
+                    if isKeyDown {
+                        switch keyCode {
+                        case 0: // NX_KEYTYPE_SOUND_UP
+                            self.playbackVM.adjustHardwareVolume(by: 0.0625)
+                        case 1: // NX_KEYTYPE_SOUND_DOWN
+                            self.playbackVM.adjustHardwareVolume(by: -0.0625)
+                        case 7: // NX_KEYTYPE_MUTE
+                            self.playbackVM.toggleHardwareMute()
+                        default:
+                            break
+                        }
+                    }
+                    return nil
+                }
+            }
+            return event
+        }
+        
+        NSEvent.addGlobalMonitorForEvents(matching: .systemDefined) { [weak self] event in
+            guard let self = self, event.subtype.rawValue == 8 else { return }
+            let data1 = event.data1
+            let keyCode = Int((data1 & 0xFFFF0000) >> 16)
+            let keyFlags = (data1 & 0x0000FFFF)
+            let keyState = (keyFlags & 0xFF00) >> 8
+            let isKeyDown = (keyState == 0xA)
+
+            if keyCode == 0 || keyCode == 1 || keyCode == 7 {
+                guard !self.playbackVM.isVolumeControlLocked else { return }
+                if self.playbackVM.isHogMode && !self.playbackVM.isBitPerfect && isKeyDown {
+                    switch keyCode {
+                    case 0: // NX_KEYTYPE_SOUND_UP
+                        self.playbackVM.adjustHardwareVolume(by: 0.0625)
+                    case 1: // NX_KEYTYPE_SOUND_DOWN
+                        self.playbackVM.adjustHardwareVolume(by: -0.0625)
+                    case 7: // NX_KEYTYPE_MUTE
+                        self.playbackVM.toggleHardwareMute()
+                    default:
+                        break
+                    }
+                }
+            }
         }
     }
 }
@@ -159,23 +220,17 @@ struct ytsplayerApp: App {
                 Divider()
                 
                 Button("Volume Up") {
-                    let current = AppEnvironment.shared.playbackVM.volume
-                    AppEnvironment.shared.playbackVM.volume = min(1.0, current + 0.05)
+                    AppEnvironment.shared.playbackVM.adjustVolume(by: 0.05)
                 }
                 .keyboardShortcut(.upArrow, modifiers: [.command])
                 
                 Button("Volume Down") {
-                    let current = AppEnvironment.shared.playbackVM.volume
-                    AppEnvironment.shared.playbackVM.volume = max(0.0, current - 0.05)
+                    AppEnvironment.shared.playbackVM.adjustVolume(by: -0.05)
                 }
                 .keyboardShortcut(.downArrow, modifiers: [.command])
                 
                 Button("Mute") {
-                    if AppEnvironment.shared.playbackVM.volume > 0 {
-                        AppEnvironment.shared.playbackVM.volume = 0
-                    } else {
-                        AppEnvironment.shared.playbackVM.volume = 1.0
-                    }
+                    AppEnvironment.shared.playbackVM.toggleHardwareMute()
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 

@@ -12,12 +12,17 @@
 #include <taglib/mpegfile.h>
 #include <taglib/id3v2tag.h>
 #include <taglib/attachedpictureframe.h>
+#include <taglib/unsynchronizedlyricsframe.h>
 #include <taglib/mp4file.h>
 #include <taglib/mp4tag.h>
+#include <taglib/mp4properties.h>
+#include <taglib/wavfile.h>
+#include <taglib/wavproperties.h>
+#include <taglib/aifffile.h>
+#include <taglib/aiffproperties.h>
 #include <taglib/xiphcomment.h>
 #include <taglib/flacpicture.h>
 #include <taglib/tstring.h>
-#include <taglib/tpropertymap.h>
 #include <taglib/tpropertymap.h>
 
 #include <cstring>
@@ -38,12 +43,55 @@ static uint32_t tagUInt(const TagLib::PropertyMap &props, const char *key) {
     return static_cast<uint32_t>(vals.front().toInt());
 }
 
+static char *extractID3v2Lyrics(TagLib::ID3v2::Tag *id3v2Tag) {
+    if (!id3v2Tag) return nullptr;
+    const auto &frames = id3v2Tag->frameListMap()["USLT"];
+    for (auto *frame : frames) {
+        if (auto *uslt = dynamic_cast<TagLib::ID3v2::UnsynchronizedLyricsFrame*>(frame)) {
+            std::string lyricsStr = uslt->text().to8Bit(true);
+            if (!lyricsStr.empty()) {
+                return strdup(lyricsStr.c_str());
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool extractID3v2Artwork(TagLib::ID3v2::Tag *id3v2Tag, ExtractedTrackMetadata *out) {
+    if (!id3v2Tag || !out) return false;
+    const auto &frames = id3v2Tag->frameListMap()["APIC"];
+    TagLib::ID3v2::AttachedPictureFrame *chosen = nullptr;
+    for (auto *frame : frames) {
+        if (auto *pic = dynamic_cast<TagLib::ID3v2::AttachedPictureFrame*>(frame)) {
+            if (!pic->picture().isEmpty()) {
+                if (!chosen || pic->type() == TagLib::ID3v2::AttachedPictureFrame::FrontCover) {
+                    chosen = pic;
+                    if (pic->type() == TagLib::ID3v2::AttachedPictureFrame::FrontCover) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!chosen) return false;
+
+    out->artworkSize = chosen->picture().size();
+    out->artworkData = (uint8_t *)malloc(out->artworkSize);
+    if (!out->artworkData) {
+        out->artworkSize = 0;
+        return false;
+    }
+    memcpy(out->artworkData, chosen->picture().data(), out->artworkSize);
+    copyTag(chosen->mimeType(), out->artworkMimeType, sizeof(out->artworkMimeType));
+    return true;
+}
+
 extern "C" bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata *out) {
     if (!filePath || !out) return false;
     memset(out, 0, sizeof(*out));
 
     TagLib::FileRef fileRef(filePath);
-    if (fileRef.isNull() || !fileRef.file()) return false;
+    if (fileRef.isNull() || !fileRef.file() || !fileRef.file()->isValid()) return false;
     
     TagLib::File *file = fileRef.file();
 
@@ -51,12 +99,29 @@ extern "C" bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata
     if (auto *props = file->audioProperties()) {
         out->sampleRate = static_cast<uint32_t>(props->sampleRate());
         out->channels   = static_cast<uint32_t>(props->channels());
-        out->duration   = static_cast<double>(props->lengthInSeconds());
+        const int lengthMs = props->lengthInMilliseconds();
+        out->duration   = lengthMs > 0
+            ? static_cast<double>(lengthMs) / 1000.0
+            : static_cast<double>(props->lengthInSeconds());
         out->bitDepth   = 16; // default fallback
         
         if (auto *flacFile = dynamic_cast<TagLib::FLAC::File*>(file)) {
             if (auto *flacProps = flacFile->audioProperties()) {
-                out->bitDepth = static_cast<uint32_t>(flacProps->bitsPerSample());
+                if (flacProps->bitsPerSample() > 0) {
+                    out->bitDepth = static_cast<uint32_t>(flacProps->bitsPerSample());
+                }
+            }
+        } else if (auto *mp4Props = dynamic_cast<TagLib::MP4::Properties*>(props)) {
+            if (mp4Props->bitsPerSample() > 0) {
+                out->bitDepth = static_cast<uint32_t>(mp4Props->bitsPerSample());
+            }
+        } else if (auto *wavProps = dynamic_cast<TagLib::RIFF::WAV::Properties*>(props)) {
+            if (wavProps->bitsPerSample() > 0) {
+                out->bitDepth = static_cast<uint32_t>(wavProps->bitsPerSample());
+            }
+        } else if (auto *aiffProps = dynamic_cast<TagLib::RIFF::AIFF::Properties*>(props)) {
+            if (aiffProps->bitsPerSample() > 0) {
+                out->bitDepth = static_cast<uint32_t>(aiffProps->bitsPerSample());
             }
         }
     }
@@ -108,6 +173,54 @@ extern "C" bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata
         }
     }
 
+    // Check PropertyMap keys with descriptions like "LYRICS:<desc>" before format-specific fallbacks
+    if (!out->lyricsData) {
+        for (const auto &entry : pm) {
+            std::string key = entry.first.upper().to8Bit(true);
+            if ((key.rfind("LYRICS:", 0) == 0 || key.rfind("UNSYNCEDLYRICS:", 0) == 0) && !entry.second.isEmpty()) {
+                std::string lyricsStr = entry.second.front().to8Bit(true);
+                if (!lyricsStr.empty()) {
+                    out->lyricsData = strdup(lyricsStr.c_str());
+                    break;
+                }
+            }
+        }
+    }
+
+    // Direct format-specific lyrics fallbacks (ID3v2 USLT, MP4 ©lyr)
+    if (!out->lyricsData) {
+        if (auto *mpegFile = dynamic_cast<TagLib::MPEG::File*>(file)) {
+            if (mpegFile->hasID3v2Tag()) {
+                out->lyricsData = extractID3v2Lyrics(mpegFile->ID3v2Tag());
+            }
+        } else if (auto *flacFile = dynamic_cast<TagLib::FLAC::File*>(file)) {
+            if (flacFile->hasID3v2Tag()) {
+                out->lyricsData = extractID3v2Lyrics(flacFile->ID3v2Tag());
+            }
+        } else if (auto *wavFile = dynamic_cast<TagLib::RIFF::WAV::File*>(file)) {
+            if (wavFile->hasID3v2Tag()) {
+                out->lyricsData = extractID3v2Lyrics(wavFile->ID3v2Tag());
+            }
+        } else if (auto *aiffFile = dynamic_cast<TagLib::RIFF::AIFF::File*>(file)) {
+            if (aiffFile->hasID3v2Tag()) {
+                out->lyricsData = extractID3v2Lyrics(aiffFile->tag());
+            }
+        } else if (auto *mp4File = dynamic_cast<TagLib::MP4::File*>(file)) {
+            if (auto *mp4Tag = mp4File->tag()) {
+                const TagLib::String lyrKey("\xa9lyr", TagLib::String::Latin1);
+                if (mp4Tag->contains(lyrKey)) {
+                    TagLib::StringList list = mp4Tag->item(lyrKey).toStringList();
+                    if (!list.isEmpty()) {
+                        std::string lyricsStr = list.toString("\n").to8Bit(true);
+                        if (!lyricsStr.empty()) {
+                            out->lyricsData = strdup(lyricsStr.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ── Fallback to basic tag() if properties failed ───────────────────────
     auto *tag = file->tag();
     if (tag) {
@@ -122,34 +235,49 @@ extern "C" bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata
 
     // ── Embedded Artwork Extraction ────────────────────────────────────────
 
-    // 1. Try FLAC
+    // 1. Try FLAC (picture blocks exist independently of Xiph comments; fall back to FLAC ID3v2 APIC)
     if (auto *flacFile = dynamic_cast<TagLib::FLAC::File*>(file)) {
-        if (flacFile->hasXiphComment()) {
-            auto pictures = flacFile->pictureList();
-            if (!pictures.isEmpty()) {
-                auto *pic = pictures.front();
-                out->artworkSize = pic->data().size();
-                out->artworkData = (uint8_t *)malloc(out->artworkSize);
-                memcpy(out->artworkData, pic->data().data(), out->artworkSize);
-                copyTag(pic->mimeType(), out->artworkMimeType, sizeof(out->artworkMimeType));
+        auto pictures = flacFile->pictureList();
+        TagLib::FLAC::Picture *chosen = nullptr;
+        for (auto *pic : pictures) {
+            if (pic && !pic->data().isEmpty()) {
+                if (!chosen || pic->type() == TagLib::FLAC::Picture::FrontCover) {
+                    chosen = pic;
+                    if (pic->type() == TagLib::FLAC::Picture::FrontCover) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (chosen) {
+            out->artworkSize = chosen->data().size();
+            out->artworkData = (uint8_t *)malloc(out->artworkSize);
+            if (out->artworkData) {
+                memcpy(out->artworkData, chosen->data().data(), out->artworkSize);
+                copyTag(chosen->mimeType(), out->artworkMimeType, sizeof(out->artworkMimeType));
                 return true;
             }
+            out->artworkSize = 0;
+        }
+        if (flacFile->hasID3v2Tag() && extractID3v2Artwork(flacFile->ID3v2Tag(), out)) {
+            return true;
         }
     }
     
-    // 2. Try ID3v2 (MP3/WAV)
+    // 2. Try ID3v2 (MP3/WAV/AIFF)
     if (auto *mpegFile = dynamic_cast<TagLib::MPEG::File*>(file)) {
-        if (auto *id3v2Tag = mpegFile->ID3v2Tag()) {
-            auto frames = id3v2Tag->frameListMap()["APIC"];
-            if (!frames.isEmpty()) {
-                if (auto *pic = dynamic_cast<TagLib::ID3v2::AttachedPictureFrame*>(frames.front())) {
-                    out->artworkSize = pic->picture().size();
-                    out->artworkData = (uint8_t *)malloc(out->artworkSize);
-                    memcpy(out->artworkData, pic->picture().data(), out->artworkSize);
-                    copyTag(pic->mimeType(), out->artworkMimeType, sizeof(out->artworkMimeType));
-                    return true;
-                }
-            }
+        if (mpegFile->hasID3v2Tag() && extractID3v2Artwork(mpegFile->ID3v2Tag(), out)) {
+            return true;
+        }
+    }
+    if (auto *wavFile = dynamic_cast<TagLib::RIFF::WAV::File*>(file)) {
+        if (wavFile->hasID3v2Tag() && extractID3v2Artwork(wavFile->ID3v2Tag(), out)) {
+            return true;
+        }
+    }
+    if (auto *aiffFile = dynamic_cast<TagLib::RIFF::AIFF::File*>(file)) {
+        if (aiffFile->hasID3v2Tag() && extractID3v2Artwork(aiffFile->tag(), out)) {
+            return true;
         }
     }
 
@@ -158,18 +286,22 @@ extern "C" bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata
         if (auto *mp4Tag = mp4File->tag()) {
             if (mp4Tag->itemMap().contains("covr")) {
                 auto covrList = mp4Tag->itemMap()["covr"].toCoverArtList();
-                if (!covrList.isEmpty()) {
-                    auto covr = covrList.front();
-                    out->artworkSize = covr.data().size();
-                    out->artworkData = (uint8_t *)malloc(out->artworkSize);
-                    memcpy(out->artworkData, covr.data().data(), out->artworkSize);
-                    
-                    if (covr.format() == TagLib::MP4::CoverArt::JPEG) {
-                        strcpy(out->artworkMimeType, "image/jpeg");
-                    } else if (covr.format() == TagLib::MP4::CoverArt::PNG) {
-                        strcpy(out->artworkMimeType, "image/png");
+                for (const auto &covr : covrList) {
+                    if (!covr.data().isEmpty()) {
+                        out->artworkSize = covr.data().size();
+                        out->artworkData = (uint8_t *)malloc(out->artworkSize);
+                        if (out->artworkData) {
+                            memcpy(out->artworkData, covr.data().data(), out->artworkSize);
+                            if (covr.format() == TagLib::MP4::CoverArt::JPEG) {
+                                strcpy(out->artworkMimeType, "image/jpeg");
+                            } else if (covr.format() == TagLib::MP4::CoverArt::PNG) {
+                                strcpy(out->artworkMimeType, "image/png");
+                            }
+                            return true;
+                        }
+                        out->artworkSize = 0;
+                        break;
                     }
-                    return true;
                 }
             }
         }

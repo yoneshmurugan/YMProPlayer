@@ -11,6 +11,8 @@ import Foundation
 
 extension Notification.Name {
     static let audioDeviceDidChange = Notification.Name("ytsplayer.audioDeviceDidChange")
+    static let hardwareVolumeDidChange = Notification.Name("ytsplayer.hardwareVolumeDidChange")
+    static let hogModeDidChange = Notification.Name("ytsplayer.hogModeDidChange")
 }
 
 // MARK: - Engine
@@ -28,6 +30,104 @@ final class CoreAudioHALEngine {
     var softwareVolume: Float {
         get { AEC_GetSoftwareVolume(context) }
         set { AEC_SetSoftwareVolume(context, max(0.0, min(1.0, newValue))) }
+    }
+
+    // ── Hardware Volume ────────────────────────────────────────────────────────
+
+    func hasHardwareVolume() -> Bool {
+        guard currentDeviceID != kAudioObjectUnknown else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(currentDeviceID, &addr) { return true }
+        addr.mElement = 1
+        return AudioObjectHasProperty(currentDeviceID, &addr)
+    }
+
+    func getHardwareVolume() -> Float32? {
+        guard currentDeviceID != kAudioObjectUnknown else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var vol: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &vol) == noErr {
+            return vol
+        }
+        addr.mElement = 1
+        if AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &vol) == noErr {
+            return vol
+        }
+        return nil
+    }
+
+    @discardableResult
+    func setHardwareVolume(_ volume: Float32) -> Bool {
+        guard currentDeviceID != kAudioObjectUnknown else { return false }
+        let clamped = max(0.0, min(1.0, volume))
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var val = clamped
+        let size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &val) == noErr {
+            return true
+        }
+        var success = false
+        for ch: AudioObjectPropertyElement in [1, 2] {
+            addr.mElement = ch
+            if AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &val) == noErr {
+                success = true
+            }
+        }
+        return success
+    }
+
+    private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
+
+    func registerVolumeChangeListener() {
+        removeVolumeChangeListener()
+        guard currentDeviceID != kAudioObjectUnknown else { return }
+        
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        if !AudioObjectHasProperty(currentDeviceID, &addr) {
+            addr.mElement = 1
+            if !AudioObjectHasProperty(currentDeviceID, &addr) { return }
+        }
+        
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self, let vol = self.getHardwareVolume() else { return }
+            NotificationCenter.default.post(
+                name: .hardwareVolumeDidChange,
+                object: nil,
+                userInfo: ["volume": vol]
+            )
+        }
+        self.volumeListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(currentDeviceID, &addr, DispatchQueue.main, block)
+    }
+
+    func removeVolumeChangeListener() {
+        guard let block = volumeListenerBlock, currentDeviceID != kAudioObjectUnknown else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(currentDeviceID, &addr, DispatchQueue.main, block)
+        addr.mElement = 1
+        AudioObjectRemovePropertyListenerBlock(currentDeviceID, &addr, DispatchQueue.main, block)
+        volumeListenerBlock = nil
     }
     
     // ── DSP Properties ─────────────────────────────────────────────────────────
@@ -54,6 +154,24 @@ final class CoreAudioHALEngine {
     private(set) var currentDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private(set) var isHogMode: Bool = false
     private(set) var ioProcID: AudioDeviceIOProcID?
+    private(set) var lastLoadError: String?
+    private var isSwitchingSampleRate = false
+    private var routeSuppressionCount = 0
+    private var isSuppressingRouteNotifications: Bool {
+        routeSuppressionCount > 0 || isSwitchingSampleRate
+    }
+
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var devicesListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var deviceAliveListenerBlock: AudioObjectPropertyListenerBlock?
+    private var deviceDataSourceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var listenedDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    private var lastKnownDataSource: UInt32 = 0
+    private var knownOutputDeviceUIDs: Set<String> = []
+
+    var currentDeviceUID: String {
+        getUID(for: currentDeviceID)
+    }
 
     /// Shared C engine context (ring buffer, atomics)
     let context: UnsafeMutablePointer<AudioEngineContext>
@@ -67,15 +185,23 @@ final class CoreAudioHALEngine {
     init() {
         context = AudioEngineContext_Create(ringBufferCapacity)
         
-        if let storedDeviceID = UserDefaults.standard.string(forKey: "outputDeviceID"),
-           let devId = UInt32(storedDeviceID),
-           isValidOutputDevice(AudioDeviceID(devId)) {
-            currentDeviceID = AudioDeviceID(devId)
+        let storedUID = UserDefaults.standard.string(forKey: "outputDeviceUID") ?? ""
+        // Any built-in speaker/headphone UID or empty string belongs to System Default auto-switching
+        if storedUID.isEmpty || storedUID == "BuiltInSpeakerDevice" || storedUID == "BuiltInHeadphoneOutputDevice" || storedUID == "system_default" {
+            UserDefaults.standard.set("", forKey: "outputDeviceUID")
+            currentDeviceID = discoverDefaultOutputDevice()
+        } else if let devId = CoreAudioHALEngine.findDeviceIDStatic(forUID: storedUID),
+                  CoreAudioHALEngine.isValidOutputDeviceStatic(devId) {
+            currentDeviceID = devId
         } else {
+            UserDefaults.standard.set("", forKey: "outputDeviceUID")
             currentDeviceID = discoverDefaultOutputDevice()
         }
-        
+        UserDefaults.standard.set(String(currentDeviceID), forKey: "outputDeviceID")
+        knownOutputDeviceUIDs = Set(allValidOutputDevices().map(\.uid))
+
         registerDeviceChangeListener()
+        registerVolumeChangeListener()
     }
 
     deinit {
@@ -144,7 +270,12 @@ final class CoreAudioHALEngine {
         return deviceID
     }
     
-    private func isValidOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
+    func isValidOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
+        CoreAudioHALEngine.isValidOutputDeviceStatic(deviceID)
+    }
+
+    static func isValidOutputDeviceStatic(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != kAudioObjectUnknown else { return false }
         var streamAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreams,
             mScope:    kAudioDevicePropertyScopeOutput,
@@ -154,21 +285,117 @@ final class CoreAudioHALEngine {
         let status = AudioObjectGetPropertyDataSize(deviceID, &streamAddr, 0, nil, &streamSize)
         return status == noErr && streamSize > 0
     }
-    
-    func setOutputDevice(to deviceID: AudioDeviceID) {
-        if currentDeviceID == deviceID { return }
-        stopPlayback()
-        isHogMode = false
-        currentDeviceID = deviceID
-        UserDefaults.standard.set(String(deviceID), forKey: "outputDeviceID")
+
+    func getUID(for deviceID: AudioDeviceID) -> String {
+        CoreAudioHALEngine.getUIDStatic(for: deviceID)
+    }
+
+    static func getUIDStatic(for deviceID: AudioDeviceID) -> String {
+        guard deviceID != kAudioObjectUnknown else { return "" }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var uidCF: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uidCF)
+        if status == noErr, let uid = uidCF?.takeRetainedValue() as String? {
+            return uid
+        }
+        return ""
+    }
+
+    func findDeviceID(forUID targetUID: String) -> AudioDeviceID? {
+        CoreAudioHALEngine.findDeviceIDStatic(forUID: targetUID)
+    }
+
+    static func findDeviceIDStatic(forUID targetUID: String) -> AudioDeviceID? {
+        guard !targetUID.isEmpty else { return nil }
+        var propAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &size) == noErr else { return nil }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &size, &devices) == noErr else { return nil }
         
-        // Let the ViewModel restart playback if needed
-        NotificationCenter.default.post(name: .audioDeviceDidChange, object: nil)
+        for dev in devices {
+            if getUIDStatic(for: dev) == targetUID && isValidOutputDeviceStatic(dev) {
+                return dev
+            }
+        }
+        return nil
+    }
+    
+    private func withSuppressedRouteNotifications<T>(_ body: () -> T) -> T {
+        routeSuppressionCount += 1
+        let result = body()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.routeSuppressionCount = max(0, self.routeSuppressionCount - 1)
+        }
+        return result
+    }
+
+    func setOutputDevice(to deviceID: AudioDeviceID, isManualOverride: Bool = true) {
+        if currentDeviceID == deviceID && !isManualOverride { return }
+        let oldDevice = currentDeviceID
+        let wasPlaying = isPlayingValue
+        let previousFrame = currentFrameValue
+        let previousSampleRate = context.pointee.sampleRate
+        stopPlayback()
+        if isHogMode || checkHogMode() {
+            _ = releaseHogMode()
+        }
+        removeCurrentDeviceListeners()
+        removeVolumeChangeListener()
+
+        currentDeviceID = deviceID
+        let uid = getUID(for: deviceID)
+        if isManualOverride {
+            UserDefaults.standard.set(uid, forKey: "outputDeviceUID")
+        } else {
+            UserDefaults.standard.set("", forKey: "outputDeviceUID")
+        }
+        UserDefaults.standard.set(String(deviceID), forKey: "outputDeviceID")
+        registerCurrentDeviceListeners()
+        registerVolumeChangeListener()
+
+        if UserDefaults.standard.bool(forKey: "hogModeEnabled") {
+            _ = acquireHogMode()
+        } else {
+            isHogMode = false
+        }
+
+        // Notify with details so playback can resume smoothly on the newly selected output
+        NotificationCenter.default.post(
+            name: .audioDeviceDidChange,
+            object: nil,
+            userInfo: [
+                "previousDeviceID": oldDevice,
+                "wasPlaying": wasPlaying,
+                "previousFrame": previousFrame,
+                "previousSampleRate": previousSampleRate,
+                "manualSelection": isManualOverride,
+                "newDeviceID": deviceID,
+                "isHeadphonesConnected": isHeadphoneOrBluetoothDevice(deviceID, uid: uid)
+            ]
+        )
+    }
+
+    func resetToSystemDefault() {
+        let defaultDev = discoverDefaultOutputDevice()
+        setOutputDevice(to: defaultDev, isManualOverride: false)
     }
 
     // MARK: - Hog Mode
 
     func checkHogMode() -> Bool {
+        guard currentDeviceID != kAudioObjectUnknown else { return false }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyHogMode,
             mScope:    kAudioObjectPropertyScopeGlobal,
@@ -182,40 +409,52 @@ final class CoreAudioHALEngine {
 
     @discardableResult
     func acquireHogMode() -> Bool {
+        guard currentDeviceID != kAudioObjectUnknown else {
+            isHogMode = false
+            return false
+        }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyHogMode,
             mScope:    kAudioObjectPropertyScopeGlobal,
             mElement:  kAudioObjectPropertyElementMain
         )
-        
+
         if checkHogMode() {
             isHogMode = true
             return true
         }
 
-        var pid = pid_t(ProcessInfo.processInfo.processIdentifier)
-        let size = UInt32(MemoryLayout<pid_t>.size)
-        let status = AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &pid)
-        isHogMode = (status == noErr)
-        return isHogMode
+        return withSuppressedRouteNotifications {
+            var pid = pid_t(ProcessInfo.processInfo.processIdentifier)
+            let size = UInt32(MemoryLayout<pid_t>.size)
+            let status = AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &pid)
+            isHogMode = (status == noErr) && checkHogMode()
+            return isHogMode
+        }
     }
 
     @discardableResult
     func releaseHogMode() -> Bool {
+        guard currentDeviceID != kAudioObjectUnknown else {
+            isHogMode = false
+            return true
+        }
         if !checkHogMode() {
             isHogMode = false
             return true
         }
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyHogMode,
-            mScope:    kAudioObjectPropertyScopeGlobal,
-            mElement:  kAudioObjectPropertyElementMain
-        )
-        var pid = pid_t(-1)
-        let size = UInt32(MemoryLayout<pid_t>.size)
-        let status = AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &pid)
-        if status == noErr { isHogMode = false }
-        return status == noErr
+        return withSuppressedRouteNotifications {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyHogMode,
+                mScope:    kAudioObjectPropertyScopeGlobal,
+                mElement:  kAudioObjectPropertyElementMain
+            )
+            var pid = pid_t(-1)
+            let size = UInt32(MemoryLayout<pid_t>.size)
+            let status = AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &pid)
+            if status == noErr { isHogMode = false }
+            return status == noErr
+        }
     }
 
     @discardableResult
@@ -231,30 +470,121 @@ final class CoreAudioHALEngine {
         
         let result = enable ? acquireHogMode() : releaseHogMode()
         
-        // Let the ViewModel reflect the pause state so the user can manually resume
-        NotificationCenter.default.post(name: .audioDeviceDidChange, object: nil)
+        NotificationCenter.default.post(
+            name: .hogModeDidChange,
+            object: nil,
+            userInfo: ["isHogMode": isHogMode]
+        )
         
         return result
     }
 
     // MARK: - Sample Rate
 
-    func availableSampleRates() -> [Double] {
+    func availableSampleRateRanges(for deviceID: AudioObjectID? = nil) -> [ClosedRange<Double>] {
+        let dev = deviceID ?? currentDeviceID
+        guard dev != kAudioObjectUnknown else { return [] }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyAvailableNominalSampleRates,
             mScope:    kAudioObjectPropertyScopeGlobal,
             mElement:  kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
-        AudioObjectGetPropertyDataSize(currentDeviceID, &addr, 0, nil, &size)
+        guard AudioObjectGetPropertyDataSize(dev, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
         let count = Int(size) / MemoryLayout<AudioValueRange>.size
-        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: max(1, count))
-        AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &ranges)
-        return ranges.map { $0.mMinimum }
+        guard count > 0 else { return [] }
+        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: count)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &ranges) == noErr else { return [] }
+        return ranges.compactMap { range in
+            let low = min(range.mMinimum, range.mMaximum)
+            let high = max(range.mMinimum, range.mMaximum)
+            guard high > 0 else { return nil }
+            return low...high
+        }
+    }
+
+    func availableSampleRates() -> [Double] {
+        let ranges = availableSampleRateRanges()
+        guard !ranges.isEmpty else { return [] }
+        let standardRates: [Double] = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000]
+        var rates = Set<Double>()
+        for range in ranges {
+            if abs(range.upperBound - range.lowerBound) < 1.0 {
+                rates.insert(range.lowerBound)
+            } else {
+                for sr in standardRates where sr >= range.lowerBound - 1.0 && sr <= range.upperBound + 1.0 {
+                    rates.insert(sr)
+                }
+                rates.insert(range.lowerBound)
+                rates.insert(range.upperBound)
+            }
+        }
+        return rates.sorted()
+    }
+
+    func isSampleRateSupported(_ rate: Double) -> Bool {
+        isSampleRateSupported(rate, on: currentDeviceID)
+    }
+
+    func isSampleRateSupported(_ rate: Double, on deviceID: AudioObjectID) -> Bool {
+        guard rate > 0, deviceID != kAudioObjectUnknown else { return false }
+        let ranges = availableSampleRateRanges(for: deviceID)
+        guard !ranges.isEmpty else { return false }
+        return ranges.contains { rate >= ($0.lowerBound - 1.0) && rate <= ($0.upperBound + 1.0) }
+    }
+
+    private func currentNominalSampleRate() -> Double? {
+        guard currentDeviceID != kAudioObjectUnknown else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &rate) == noErr else {
+            return nil
+        }
+        return rate
+    }
+
+    private func currentActualSampleRate() -> Double? {
+        guard currentDeviceID != kAudioObjectUnknown else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyActualSampleRate,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(currentDeviceID, &addr) else { return nil }
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &rate) == noErr else {
+            return nil
+        }
+        return rate
+    }
+
+    private func verifyHardwareSampleRate(expected: Double) -> Bool {
+        if let nominal = currentNominalSampleRate(), abs(nominal - expected) >= 1.0 {
+            NSLog("[ytsplayer] Post-start NominalSampleRate mismatch: expected \(expected)Hz, got \(nominal)Hz")
+            return false
+        }
+        if let actual = currentActualSampleRate(), actual > 0, abs(actual - expected) >= 100.0 {
+            NSLog("[ytsplayer] Post-start ActualSampleRate mismatch: expected \(expected)Hz, got \(actual)Hz")
+            return false
+        }
+        return true
+    }
+
+    private static func formatSampleRate(_ rate: Double) -> String {
+        let khz = rate / 1000.0
+        return khz.truncatingRemainder(dividingBy: 1.0) == 0 ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
     }
 
     @discardableResult
     func setHardwareSampleRate(_ rate: Double) async -> Bool {
+        guard currentDeviceID != kAudioObjectUnknown else { return false }
+        
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope:    kAudioObjectPropertyScopeGlobal,
@@ -263,36 +593,33 @@ final class CoreAudioHALEngine {
         var current = Float64(0)
         var size = UInt32(MemoryLayout<Float64>.size)
         AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &current)
-        if abs(current - rate) < 1.0 { return true }
+        if abs(current - rate) < 1.0 {
+            context.pointee.sampleRate = UInt32(rate)
+            return true
+        }
         
-        // Release Hog Mode safely before changing the sample rate route
-        let hadHogMode = isHogMode
-        if hadHogMode { 
-            _ = releaseHogMode() 
-            // Give CoreAudio a moment to release the exclusivity lock before changing rate
-            try? await Task.sleep(nanoseconds: 50_000_000) 
+        isSwitchingSampleRate = true
+        routeSuppressionCount += 1
+        defer {
+            isSwitchingSampleRate = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.routeSuppressionCount = max(0, self.routeSuppressionCount - 1)
+            }
         }
 
-        var availAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyAvailableNominalSampleRates,
-            mScope:    kAudioObjectPropertyScopeGlobal,
-            mElement:  kAudioObjectPropertyElementMain
-        )
-        var rangeSize: UInt32 = 0
-        AudioObjectGetPropertyDataSize(currentDeviceID, &availAddr, 0, nil, &rangeSize)
-        let count = Int(rangeSize) / MemoryLayout<AudioValueRange>.size
-        
-        if count > 0 {
-            var ranges = [AudioValueRange](repeating: AudioValueRange(), count: count)
-            AudioObjectGetPropertyData(currentDeviceID, &availAddr, 0, nil, &rangeSize, &ranges)
-            let rangeStrings = ranges.map { "\($0.mMinimum)-\($0.mMaximum)" }.joined(separator: ", ")
+        let ranges = availableSampleRateRanges()
+        if !ranges.isEmpty {
+            let rangeStrings = ranges.map { "\($0.lowerBound)-\($0.upperBound)" }.joined(separator: ", ")
             NSLog("[ytsplayer] Reported ranges: \(rangeStrings)")
         } else {
             NSLog("[ytsplayer] Device did not report supported sample rates, attempting anyway...")
         }
 
-        // Ramp down → set rate → ramp up
-        await rampGain(to: 0.0, steps: 50, durationMs: 50)
+        let shouldRamp = isPlayingValue
+        if shouldRamp {
+            await rampGain(to: 0.0, steps: 25, durationMs: 25)
+        }
 
         var setAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
@@ -303,18 +630,28 @@ final class CoreAudioHALEngine {
         let dataSize = UInt32(MemoryLayout<Float64>.size)
         let status = AudioObjectSetPropertyData(currentDeviceID, &setAddr, 0, nil, dataSize, &targetRate)
 
-        await waitForSampleRate(expected: rate, timeoutMs: 200)
-        await rampGain(to: 1.0, steps: 50, durationMs: 50)
-
+        // Core Audio nominal sample rate transitions can take up to ~1s on cold wakeup
         if status == noErr {
+            await waitForSampleRate(expected: rate, timeoutMs: 1000)
+        }
+        if shouldRamp {
+            await rampGain(to: 1.0, steps: 25, durationMs: 25)
+        } else {
+            AEC_SetOutputGain(context, 1.0)
+        }
+
+        var finalRate = Float64(0)
+        AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &finalRate)
+        let success = (abs(finalRate - rate) < 1.0)
+
+        if success {
             context.pointee.sampleRate = UInt32(rate)
+            NSLog("[ytsplayer] Successfully switched hardware sample rate to \(rate)Hz")
+        } else {
+            NSLog("[ytsplayer] Hardware sample rate failed to reach \(rate)Hz, currently at \(finalRate)Hz (status: \(status))")
         }
         
-        if hadHogMode {
-            _ = acquireHogMode()
-        }
-        
-        return status == noErr
+        return success
     }
 
     private func rampGain(to target: Float, steps: Int, durationMs: Int) async {
@@ -328,7 +665,7 @@ final class CoreAudioHALEngine {
         AEC_SetOutputGain(context, target)
     }
 
-    private func waitForSampleRate(expected: Double, timeoutMs: Int) async {
+    private func waitForSampleRate(expected: Double, timeoutMs: Int = 1000) async {
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         while Date() < deadline {
             var addr = AudioObjectPropertyAddress(
@@ -406,9 +743,7 @@ final class CoreAudioHALEngine {
 
     // MARK: - Track Loading
 
-    func loadTrack(filePath: String, expectedSampleRate: Double) async -> Bool {
-        stopPlayback()
-
+    private func cleanupDecoders() {
         if let w = decoderWorker {
             FLACDecoder_Stop(w)
             FLACDecoder_Destroy(w)
@@ -419,9 +754,27 @@ final class CoreAudioHALEngine {
             AVDecoder_Destroy(w)
             avDecoderWorker = nil
         }
+    }
+
+    func loadTrack(filePath: String, expectedSampleRate: Double) async -> Bool {
+        lastLoadError = nil
+
+        if currentDeviceID == kAudioObjectUnknown {
+            currentDeviceID = discoverDefaultOutputDevice()
+        }
+        guard currentDeviceID != kAudioObjectUnknown, isValidOutputDevice(currentDeviceID) else {
+            lastLoadError = "No valid audio output device available."
+            return false
+        }
+
+        stopPlayback()
+        cleanupDecoders()
 
         RingBuffer_Reset(context.pointee.ringBuffer)
         AEC_ResetPlayback(context)
+        context.pointee.downsampleRatio = 1
+        context.pointee.sampleRate = 0
+        context.pointee.bitDepth = 0
 
         let ext = (filePath as NSString).pathExtension.lowercased()
         let isFLAC = (ext == "flac")
@@ -437,6 +790,7 @@ final class CoreAudioHALEngine {
         
         guard let worker = workerResult else {
             NSLog("[ytsplayer] Decoder creation failed for: \(filePath)")
+            lastLoadError = "Failed to open or decode audio file."
             return false
         }
         
@@ -446,74 +800,144 @@ final class CoreAudioHALEngine {
             avDecoderWorker = worker
         }
 
-        let originalRate = expectedSampleRate > 0 ? expectedSampleRate : Double(context.pointee.sampleRate)
+        let userHogEnabled = UserDefaults.standard.bool(forKey: "hogModeEnabled")
+        let allowDownsampling = UserDefaults.standard.bool(forKey: "allowDownsampling")
+
+        // Prefer decoder-parsed sample rate (> 0) so hardcoded 44100 (Finder) or 0 (Hierarchy fallback) never forces the wrong rate.
+        let decodedRate = Double(context.pointee.sampleRate)
+        let originalRate = decodedRate > 0 ? decodedRate : expectedSampleRate
         var hardwareRate = originalRate
         var ratio: UInt32 = 1
 
-        if originalRate > 0 { 
-            let ok = await setHardwareSampleRate(originalRate)
-            if !ok {
-                let allowDownsampling = UserDefaults.standard.bool(forKey: "allowDownsampling")
-                
-                // Integer downsampling fallback
-                if allowDownsampling && originalRate >= 176400 {
-                    let ok2x = await setHardwareSampleRate(originalRate / 2.0)
-                    if ok2x {
+        if originalRate > 0 {
+            let ranges = availableSampleRateRanges()
+            if !ranges.isEmpty && !isSampleRateSupported(originalRate) {
+                if allowDownsampling {
+                    if originalRate >= 176400 && isSampleRateSupported(originalRate / 2.0) {
                         ratio = 2
                         hardwareRate = originalRate / 2.0
-                        NSLog("[ytsplayer] Hardware rejected \(originalRate)Hz, downsampling to \(hardwareRate)Hz (2x)")
-                    }
-                }
-                
-                if ratio == 1 && originalRate >= 352800 {
-                    let ok4x = await setHardwareSampleRate(originalRate / 4.0)
-                    if ok4x {
+                        NSLog("[ytsplayer] Track rate \(originalRate)Hz unsupported by hardware; using 2x integer downsample to \(hardwareRate)Hz")
+                    } else if originalRate >= 352800 && isSampleRateSupported(originalRate / 4.0) {
                         ratio = 4
                         hardwareRate = originalRate / 4.0
-                        NSLog("[ytsplayer] Hardware rejected \(originalRate)Hz, downsampling to \(hardwareRate)Hz (4x)")
+                        NSLog("[ytsplayer] Track rate \(originalRate)Hz unsupported by hardware; using 4x integer downsample to \(hardwareRate)Hz")
+                    } else {
+                        let maxHz = ranges.map(\.upperBound).max() ?? 0
+                        lastLoadError = "Hardware max sample rate exceeded: track is \(Self.formatSampleRate(originalRate)), output supports up to \(Self.formatSampleRate(maxHz))."
+                        cleanupDecoders()
+                        return false
+                    }
+                } else {
+                    let maxHz = ranges.map(\.upperBound).max() ?? 0
+                    lastLoadError = "Hardware max sample rate exceeded: track is \(Self.formatSampleRate(originalRate)), output supports up to \(Self.formatSampleRate(maxHz)). Enable Auto-Downsample in Settings."
+                    cleanupDecoders()
+                    return false
+                }
+            }
+
+            // Try switching sample rate directly BEFORE grabbing transient Hog Mode
+            var switched = await setHardwareSampleRate(hardwareRate)
+            var acquiredTransientHog = false
+
+            // Only acquire transient Hog Mode if direct switch failed
+            if !switched && !checkHogMode() {
+                if acquireHogMode() {
+                    acquiredTransientHog = !userHogEnabled
+                    try? await Task.sleep(nanoseconds: 75_000_000)
+                    switched = await setHardwareSampleRate(hardwareRate)
+                }
+            }
+
+            // Fallback integer downsampling if device reported no ranges or unexpectedly rejected originalRate
+            if !switched && ratio == 1 && allowDownsampling {
+                if originalRate >= 176400 && (ranges.isEmpty || isSampleRateSupported(originalRate / 2.0)) {
+                    if await setHardwareSampleRate(originalRate / 2.0) {
+                        ratio = 2
+                        hardwareRate = originalRate / 2.0
+                        switched = true
                     }
                 }
-                
-                if ratio == 1 {
-                    NSLog("[ytsplayer] Hardware rejected all preferred sample rates. Falling back to current hardware rate to prevent playback failure.")
-                    // Do not return false here! Just accept whatever rate the device is currently stuck at.
-                    // The audio might be pitch-shifted, but it will at least play on restricted virtual/aggregate devices.
-                    var addr = AudioObjectPropertyAddress(
-                        mSelector: kAudioDevicePropertyNominalSampleRate,
-                        mScope:    kAudioObjectPropertyScopeGlobal,
-                        mElement:  kAudioObjectPropertyElementMain
-                    )
-                    var current = Float64(0)
-                    var size = UInt32(MemoryLayout<Float64>.size)
-                    if AudioObjectGetPropertyData(currentDeviceID, &addr, 0, nil, &size, &current) == noErr {
-                        hardwareRate = current
+                if !switched && originalRate >= 352800 && (ranges.isEmpty || isSampleRateSupported(originalRate / 4.0)) {
+                    if await setHardwareSampleRate(originalRate / 4.0) {
+                        ratio = 4
+                        hardwareRate = originalRate / 4.0
+                        switched = true
                     }
                 }
             }
-        }
 
-        context.pointee.downsampleRatio = ratio
-        context.pointee.sampleRate = UInt32(hardwareRate)
-        let total = AEC_GetTotalFrames(context)
-        AEC_SetTotalFrames(context, total / UInt64(ratio))
+            // Option A: Refuse silent wrong-speed playback at ratio = 1
+            guard switched else {
+                if acquiredTransientHog && checkHogMode() {
+                    _ = releaseHogMode()
+                }
+                lastLoadError = "Sample rate switch failed: output device could not switch to \(Self.formatSampleRate(hardwareRate))."
+                NSLog("[ytsplayer] \(lastLoadError ?? "")")
+                cleanupDecoders()
+                return false
+            }
 
-        // Wait for Core Audio hardware route changes to fully settle
-        // before attempting to acquire Hog Mode, otherwise it drops it silently.
-        try? await Task.sleep(nanoseconds: 200_000_000)
-
-        let bp = AEC_GetIsBitPerfect(context)
-        if bp {
-            if !checkHogMode() {
+            if userHogEnabled && !checkHogMode() {
                 _ = acquireHogMode()
-                try? await Task.sleep(nanoseconds: 200_000_000) // generous sleep
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                if let nominal = currentNominalSampleRate(), abs(nominal - hardwareRate) >= 1.0 {
+                    _ = await setHardwareSampleRate(hardwareRate)
+                }
+            } else if !userHogEnabled && !acquiredTransientHog && checkHogMode() {
+                _ = releaseHogMode()
+            }
+
+            context.pointee.downsampleRatio = ratio
+            context.pointee.sampleRate = UInt32(hardwareRate)
+            let total = AEC_GetTotalFrames(context)
+            AEC_SetTotalFrames(context, total / UInt64(ratio))
+
+            guard setupAndStartIOProc() else {
+                if acquiredTransientHog && checkHogMode() {
+                    _ = releaseHogMode()
+                }
+                lastLoadError = "Sample rate switch failed: could not start audio output stream."
+                NSLog("[ytsplayer] loadTrack failed: setupAndStartIOProc returned false")
+                cleanupDecoders()
+                return false
+            }
+
+            // Verify NominalSampleRate & ActualSampleRate after AudioDeviceStart;
+            // re-assert once if a cold driver wakeup reverted the hardware sample rate.
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            if !verifyHardwareSampleRate(expected: hardwareRate) {
+                NSLog("[ytsplayer] Cold driver wakeup reset sample rate after AudioDeviceStart; re-asserting \(hardwareRate)Hz...")
+                stopPlayback()
+                if !checkHogMode() && acquireHogMode() {
+                    acquiredTransientHog = !userHogEnabled
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                let reasserted = await setHardwareSampleRate(hardwareRate)
+                guard reasserted, setupAndStartIOProc() else {
+                    if acquiredTransientHog && checkHogMode() {
+                        _ = releaseHogMode()
+                    }
+                    lastLoadError = "Sample rate switch failed after audio driver wakeup (expected \(Self.formatSampleRate(hardwareRate)))."
+                    cleanupDecoders()
+                    return false
+                }
+            }
+
+            // Keep transient Hog Mode until AFTER setupAndStartIOProc() and verification succeed
+            if acquiredTransientHog && !userHogEnabled && checkHogMode() {
+                _ = releaseHogMode()
             }
         } else {
-            _ = releaseHogMode()
-        }
-
-        guard setupAndStartIOProc() else { 
-            NSLog("[ytsplayer] loadTrack failed: setupAndStartIOProc returned false")
-            return false 
+            if userHogEnabled && !checkHogMode() {
+                _ = acquireHogMode()
+            } else if !userHogEnabled && checkHogMode() {
+                _ = releaseHogMode()
+            }
+            guard setupAndStartIOProc() else {
+                lastLoadError = "Failed to start audio output stream."
+                cleanupDecoders()
+                return false
+            }
         }
 
         // Start whichever worker was created
@@ -542,10 +966,14 @@ final class CoreAudioHALEngine {
     // MARK: - Seek
 
     func seek(to frame: UInt64) {
+        let ratio = max(UInt64(1), UInt64(context.pointee.downsampleRatio))
+        let sourceFrame = frame * ratio
         if let w = decoderWorker {
-            _ = FLACDecoder_Seek(w, frame)
+            _ = FLACDecoder_Seek(w, sourceFrame)
+            AEC_SetCurrentFrame(context, frame)
         } else if let w = avDecoderWorker {
-            _ = AVDecoder_Seek(w, frame)
+            _ = AVDecoder_Seek(w, sourceFrame)
+            AEC_SetCurrentFrame(context, frame)
         }
     }
 
@@ -555,25 +983,360 @@ final class CoreAudioHALEngine {
     var currentFrameValue: UInt64  { AEC_GetCurrentFrame(context) }
     var totalFramesValue: UInt64   { AEC_GetTotalFrames(context) }
 
-    // MARK: - Device Change Listener
+    // MARK: - Device Change Listener & Auto-Switching
+
+    private func lockedExternalDeviceUID() -> String? {
+        let preferredUID = UserDefaults.standard.string(forKey: "outputDeviceUID") ?? ""
+        guard !preferredUID.isEmpty,
+              preferredUID != "system_default",
+              preferredUID != "BuiltInSpeakerDevice",
+              preferredUID != "BuiltInHeadphoneOutputDevice" else {
+            return nil
+        }
+        return preferredUID
+    }
+
+    private func allValidOutputDevices() -> [(id: AudioDeviceID, uid: String)] {
+        var propAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &size) == noErr,
+              size > 0 else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &size, &devices) == noErr else {
+            return []
+        }
+        return devices.compactMap { dev in
+            guard CoreAudioHALEngine.isValidOutputDeviceStatic(dev) else { return nil }
+            let uid = CoreAudioHALEngine.getUIDStatic(for: dev)
+            guard !uid.isEmpty else { return nil }
+            return (id: dev, uid: uid)
+        }
+    }
+
+    func isDeviceAlive(_ deviceID: AudioObjectID) -> Bool {
+        guard deviceID != kAudioObjectUnknown else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return isValidOutputDevice(deviceID) }
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &alive)
+        return status == noErr && alive != 0
+    }
+
+    private func readDataSource(for deviceID: AudioObjectID) -> UInt32 {
+        guard deviceID != kAudioObjectUnknown else { return 0 }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return 0 }
+        var source: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &source) == noErr else {
+            return 0
+        }
+        return source
+    }
+
+    private func deviceName(for deviceID: AudioObjectID) -> String {
+        guard deviceID != kAudioObjectUnknown else { return "" }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var nameCF: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &nameCF)
+        if status == noErr, let name = nameCF?.takeRetainedValue() as String? {
+            return name
+        }
+        return ""
+    }
+
+    private func deviceTransportType(for deviceID: AudioObjectID) -> UInt32 {
+        guard deviceID != kAudioObjectUnknown else { return 0 }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return 0 }
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport) == noErr else {
+            return 0
+        }
+        return transport
+    }
+
+    private func isHeadphoneOrBluetoothDevice(_ deviceID: AudioObjectID, uid: String) -> Bool {
+        let transport = deviceTransportType(for: deviceID)
+        if transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE {
+            return true
+        }
+        let name = deviceName(for: deviceID)
+        let tokens = ["headphone", "airpod", "ear", "headset", "beats", "buds"]
+        if tokens.contains(where: { uid.localizedCaseInsensitiveContains($0) || name.localizedCaseInsensitiveContains($0) }) {
+            return true
+        }
+        // Check jack data source ('hdpn' = 0x6864706E)
+        return readDataSource(for: deviceID) == 0x6864706E
+    }
+
+    private func performDeviceRouteSwitch(to newDeviceID: AudioDeviceID, allowSameDevice: Bool = false) {
+        guard newDeviceID != kAudioObjectUnknown, isValidOutputDevice(newDeviceID) else { return }
+        if !allowSameDevice && newDeviceID == currentDeviceID { return }
+
+        let oldDevice = currentDeviceID
+        let wasPlaying = isPlayingValue
+        let previousFrame = currentFrameValue
+        let previousSampleRate = context.pointee.sampleRate
+        let userHogEnabled = UserDefaults.standard.bool(forKey: "hogModeEnabled")
+
+        NSLog("[ytsplayer] Audio device switching from \(oldDevice) to \(newDeviceID) (wasPlaying: \(wasPlaying), frame: \(previousFrame))")
+
+        stopPlayback()
+
+        // Properly release Hog Mode on the old device before reassigning currentDeviceID
+        if isHogMode || checkHogMode() {
+            _ = releaseHogMode()
+        }
+
+        removeCurrentDeviceListeners()
+        removeVolumeChangeListener()
+
+        currentDeviceID = newDeviceID
+        UserDefaults.standard.set(String(newDeviceID), forKey: "outputDeviceID")
+
+        registerCurrentDeviceListeners()
+        registerVolumeChangeListener()
+
+        if userHogEnabled {
+            _ = acquireHogMode()
+        } else {
+            isHogMode = false
+        }
+
+        let newUID = getUID(for: newDeviceID)
+        let isHeadphones = isHeadphoneOrBluetoothDevice(newDeviceID, uid: newUID)
+
+        NotificationCenter.default.post(
+            name: .audioDeviceDidChange,
+            object: nil,
+            userInfo: [
+                "previousDeviceID": oldDevice,
+                "newDeviceID": newDeviceID,
+                "wasPlaying": wasPlaying,
+                "previousFrame": previousFrame,
+                "previousSampleRate": previousSampleRate,
+                "isHeadphonesConnected": isHeadphones
+            ]
+        )
+    }
+
+    private func removeCurrentDeviceListeners() {
+        let dev = listenedDeviceID
+        guard dev != kAudioObjectUnknown else { return }
+
+        if let aliveBlock = deviceAliveListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope:    kAudioObjectPropertyScopeGlobal,
+                mElement:  kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(dev, &addr, DispatchQueue.main, aliveBlock)
+            deviceAliveListenerBlock = nil
+        }
+
+        if let dsBlock = deviceDataSourceListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope:    kAudioDevicePropertyScopeOutput,
+                mElement:  kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(dev, &addr, DispatchQueue.main, dsBlock)
+            deviceDataSourceListenerBlock = nil
+        }
+
+        listenedDeviceID = AudioObjectID(kAudioObjectUnknown)
+        lastKnownDataSource = 0
+    }
+
+    private func registerCurrentDeviceListeners() {
+        removeCurrentDeviceListeners()
+        let dev = currentDeviceID
+        guard dev != kAudioObjectUnknown else { return }
+        listenedDeviceID = dev
+        lastKnownDataSource = readDataSource(for: dev)
+
+        var aliveAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(dev, &aliveAddr) {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self else { return }
+                guard !self.isDeviceAlive(self.currentDeviceID) else { return }
+                if let lockedUID = self.lockedExternalDeviceUID(),
+                   let lockedID = self.findDeviceID(forUID: lockedUID),
+                   self.isValidOutputDevice(lockedID),
+                   self.isDeviceAlive(lockedID) {
+                    self.performDeviceRouteSwitch(to: lockedID)
+                    return
+                }
+                let fallback = self.discoverDefaultOutputDevice()
+                if fallback != kAudioObjectUnknown && fallback != self.currentDeviceID {
+                    self.performDeviceRouteSwitch(to: fallback)
+                }
+            }
+            deviceAliveListenerBlock = block
+            AudioObjectAddPropertyListenerBlock(dev, &aliveAddr, DispatchQueue.main, block)
+        }
+
+        var dataSourceAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(dev, &dataSourceAddr) {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self else { return }
+                let newSource = self.readDataSource(for: self.currentDeviceID)
+                guard newSource != 0, newSource != self.lastKnownDataSource else { return }
+                self.lastKnownDataSource = newSource
+                // Keep explicit external USB DAC lock untouched unless this IS the locked device
+                self.performDeviceRouteSwitch(to: self.currentDeviceID, allowSameDevice: true)
+            }
+            deviceDataSourceListenerBlock = block
+            AudioObjectAddPropertyListenerBlock(dev, &dataSourceAddr, DispatchQueue.main, block)
+        }
+    }
 
     private func registerDeviceChangeListener() {
-        var addr = AudioObjectPropertyAddress(
+        // 1. DefaultOutputDevice listener (system object)
+        var defaultAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope:    kAudioObjectPropertyScopeGlobal,
             mElement:  kAudioObjectPropertyElementMain
         )
+        let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            if self.isSuppressingRouteNotifications { return }
+
+            if let lockedUID = self.lockedExternalDeviceUID(),
+               let lockedID = self.findDeviceID(forUID: lockedUID),
+               self.isValidOutputDevice(lockedID),
+               self.isDeviceAlive(lockedID) {
+                if self.currentDeviceID != lockedID {
+                    self.performDeviceRouteSwitch(to: lockedID)
+                }
+                return
+            }
+
+            let newDefault = self.discoverDefaultOutputDevice()
+            guard newDefault != kAudioObjectUnknown,
+                  newDefault != self.currentDeviceID,
+                  self.isValidOutputDevice(newDefault),
+                  self.isDeviceAlive(newDefault) else {
+                return
+            }
+
+            self.performDeviceRouteSwitch(to: newDefault)
+        }
+        defaultOutputListenerBlock = defaultBlock
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            DispatchQueue.main
-        ) { [weak self] _, _ in
+            &defaultAddr,
+            DispatchQueue.main,
+            defaultBlock
+        )
+
+        // 2. Hardware devices list listener (detects hot-plug headphones, AirPods, USB DACs even under Hog Mode)
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
-            self.stopPlayback()
-            self.isHogMode = false
-            self.currentDeviceID = self.discoverDefaultOutputDevice()
-            NotificationCenter.default.post(name: .audioDeviceDidChange, object: nil)
+            let currentDevices = self.allValidOutputDevices()
+            let currentUIDs = Set(currentDevices.map(\.uid))
+            let addedUIDs = currentUIDs.subtracting(self.knownOutputDeviceUIDs)
+            self.knownOutputDeviceUIDs = currentUIDs
+
+            if let lockedUID = self.lockedExternalDeviceUID() {
+                if let lockedDev = currentDevices.first(where: { $0.uid == lockedUID }) {
+                    if self.currentDeviceID != lockedDev.id {
+                        self.performDeviceRouteSwitch(to: lockedDev.id)
+                    }
+                    return
+                }
+                // Locked DAC disconnected — fall back cleanly
+                if !self.isValidOutputDevice(self.currentDeviceID) || !self.isDeviceAlive(self.currentDeviceID) {
+                    let fallback = self.discoverDefaultOutputDevice()
+                    if fallback != kAudioObjectUnknown {
+                        self.performDeviceRouteSwitch(to: fallback)
+                    }
+                }
+                return
+            }
+
+            // System Default auto-switch mode
+            if !addedUIDs.isEmpty {
+                let addedDevices = currentDevices.filter { addedUIDs.contains($0.uid) && self.isDeviceAlive($0.id) }
+                let sysDefault = self.discoverDefaultOutputDevice()
+                if let defaultAdded = addedDevices.first(where: { $0.id == sysDefault }) {
+                    self.performDeviceRouteSwitch(to: defaultAdded.id)
+                    return
+                }
+                if let preferredHeadphone = addedDevices.first(where: { self.isHeadphoneOrBluetoothDevice($0.id, uid: $0.uid) }) {
+                    self.performDeviceRouteSwitch(to: preferredHeadphone.id)
+                    return
+                }
+                if let anyNewOutput = addedDevices.first(where: { $0.id != self.currentDeviceID }) {
+                    // Wait briefly to see if macOS selects it as DefaultOutputDevice (or switches away from hogged device)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        guard let self else { return }
+                        if self.lockedExternalDeviceUID() != nil { return }
+                        let currentDefault = self.discoverDefaultOutputDevice()
+                        if currentDefault == anyNewOutput.id && self.currentDeviceID != anyNewOutput.id {
+                            self.performDeviceRouteSwitch(to: anyNewOutput.id)
+                        }
+                    }
+                }
+            }
+
+            if !self.isValidOutputDevice(self.currentDeviceID) || !self.isDeviceAlive(self.currentDeviceID) {
+                let fallback = self.discoverDefaultOutputDevice()
+                if fallback != kAudioObjectUnknown && fallback != self.currentDeviceID {
+                    self.performDeviceRouteSwitch(to: fallback)
+                }
+            }
         }
+        devicesListListenerBlock = devicesBlock
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            DispatchQueue.main,
+            devicesBlock
+        )
+
+        // 3. Per-device DeviceIsAlive & DataSource listeners on currentDeviceID
+        registerCurrentDeviceListeners()
     }
 }
 import Foundation

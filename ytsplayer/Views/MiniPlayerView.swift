@@ -185,13 +185,40 @@ struct MenuBarAppView: View {
             }
             
             // Volume
-            HStack {
-                Image(systemName: "speaker.fill").foregroundColor(.secondary).font(.caption)
-                Slider(value: $vm.volume, in: 0...1).tint(.purple)
-                Image(systemName: "speaker.wave.3.fill").foregroundColor(.secondary).font(.caption)
+            VStack(spacing: 6) {
+                HStack {
+                    Image(systemName: "speaker.fill").foregroundColor(.secondary).font(.caption)
+                    Slider(value: $vm.volume, in: 0...1)
+                        .tint(vm.isVolumeControlLocked ? .gray : .purple)
+                    Image(systemName: "speaker.wave.3.fill").foregroundColor(.secondary).font(.caption)
+                }
+                .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
+                .opacity(vm.isVolumeControlLocked ? 0.35 : 1.0)
+                .disabled(vm.isVolumeControlLocked)
+
+                if vm.isHogMode || vm.isBitPerfect {
+                    HStack(spacing: 6) {
+                        if vm.isHogMode {
+                            modeIndicator(title: "Hog Mode", color: .orange)
+                        }
+                        if vm.isBitPerfect {
+                            modeIndicator(title: "Bit-Perfect", color: .purple)
+                        }
+                    }
+                }
             }
         }
         .padding(16)
         .frame(width: 250)
+    }
+
+    private func modeIndicator(title: String, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 9, weight: .semibold, design: .rounded))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.14)))
+            .overlay(Capsule().stroke(color.opacity(0.4), lineWidth: 0.75))
     }
 }

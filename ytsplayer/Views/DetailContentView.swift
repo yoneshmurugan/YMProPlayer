@@ -219,14 +219,29 @@ struct NowPlayingTouchBar: View {
                     .frame(width: 75)
                     .layoutPriority(1)
                 
-                // Volume Slider (Disabled if Bit-Perfect)
-                Slider(value: $playbackVM.volume, in: 0...1) {
-                    Image(systemName: "speaker.wave.2.fill")
+                // Volume Slider (Locked when Bit-Perfect + Hog Mode, or Bit-Perfect without hardware volume)
+                if playbackVM.isVolumeControlLocked {
+                    HStack(spacing: 6) {
+                        Image(systemName: "speaker.slash.fill")
+                            .font(.system(size: 12))
+                        Text("Volume Locked")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundColor(.gray)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.gray.opacity(0.25))
+                    .clipShape(Capsule())
+                    .frame(width: 150)
+                    .id("touchbar-volume-locked")
+                } else {
+                    Slider(value: $playbackVM.volume, in: 0...1) {
+                        Image(systemName: "speaker.wave.2.fill")
+                    }
+                    .frame(width: 150)
+                    .tint(.purple)
+                    .id("touchbar-volume-unlocked")
                 }
-                .frame(width: 150)
-                .tint(playbackVM.isBitPerfect ? .gray : .purple)
-                .grayscale(playbackVM.isBitPerfect ? 1.0 : 0.0)
-                .disabled(playbackVM.isBitPerfect)
             }
     }
 }

@@ -1,9 +1,24 @@
 // LibraryViewModel.swift
 // ytsplayer
 
+import Foundation
 import SwiftUI
 import GRDB
 import Combine
+
+extension Notification.Name {
+    static let libraryDidUpdate = Notification.Name("ytsplayer.libraryDidUpdate")
+}
+
+struct LibraryWatcherChange {
+    let url: URL
+    let flags: FSEventStreamEventFlags
+}
+
+struct LibraryWatcherEvent {
+    let changes: [LibraryWatcherChange]
+    let needsFullRescan: Bool
+}
 
 @MainActor
 final class LibraryViewModel: ObservableObject {
@@ -40,6 +55,10 @@ final class LibraryViewModel: ObservableObject {
     let scanner: LibraryScanner
     private let db: DatabasePool
     private var scannerCancellables = Set<AnyCancellable>()
+    private var pendingFSEventsPaths: Set<String> = []
+    private var needsFullRescan: Bool = false
+    private var retryCountsByPath: [String: Int] = [:]
+    private var unstableRetryTask: Task<Void, Never>?
 
     init(db: DatabasePool) {
         self.db      = db
@@ -61,13 +80,84 @@ final class LibraryViewModel: ObservableObject {
     private func observeWatcher() {
         LibraryWatcher.shared.folderDidChange
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self = self else { return }
-                if !self.isScanning {
-                    self.startScan()
-                }
+            .sink { [weak self] event in
+                self?.handleWatcherEvent(event)
             }
             .store(in: &scannerCancellables)
+    }
+
+    private func handleWatcherEvent(_ event: LibraryWatcherEvent) {
+        guard !libraryFolders.isEmpty else { return }
+
+        if isScanning || scanner.isScanning {
+            if event.needsFullRescan {
+                needsFullRescan = true
+            }
+            for change in event.changes {
+                pendingFSEventsPaths.insert(change.url.path)
+            }
+            return
+        }
+
+        if event.needsFullRescan {
+            retryCountsByPath.removeAll()
+            startScan()
+        } else if !event.changes.isEmpty {
+            let urls = event.changes.map { $0.url }
+            for url in urls {
+                retryCountsByPath[url.path] = nil
+            }
+            startIncrementalScan(urls: urls)
+        }
+    }
+
+    private func startIncrementalScan(urls: [URL]) {
+        guard !libraryFolders.isEmpty else { return }
+        scanner.startIncrementalScan(urls: urls, folders: libraryFolders) { [weak self] unstableURLs in
+            self?.scheduleUnstableRetry(for: unstableURLs)
+        }
+    }
+
+    private func scheduleUnstableRetry(for unstableURLs: [URL]) {
+        var retryTargets: [URL] = []
+        for url in unstableURLs {
+            let count = retryCountsByPath[url.path, default: 0]
+            if count < 3 {
+                retryCountsByPath[url.path] = count + 1
+                retryTargets.append(url)
+            } else {
+                retryCountsByPath[url.path] = nil
+            }
+        }
+        guard !retryTargets.isEmpty else { return }
+
+        unstableRetryTask?.cancel()
+        unstableRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            if self.isScanning || self.scanner.isScanning {
+                for url in retryTargets {
+                    self.pendingFSEventsPaths.insert(url.path)
+                }
+            } else {
+                self.startIncrementalScan(urls: retryTargets)
+            }
+        }
+    }
+
+    private func flushPendingFSEventsIfNeeded() {
+        guard !isScanning && !scanner.isScanning, !libraryFolders.isEmpty else { return }
+        let shouldFullRescan = needsFullRescan
+        let paths = Array(pendingFSEventsPaths)
+        needsFullRescan = false
+        pendingFSEventsPaths.removeAll()
+
+        if shouldFullRescan {
+            startScan()
+        } else if !paths.isEmpty {
+            let urls = paths.map { URL(fileURLWithPath: $0) }
+            startIncrementalScan(urls: urls)
+        }
     }
 
     enum SortOrder: String, CaseIterable {
@@ -175,8 +265,15 @@ final class LibraryViewModel: ObservableObject {
         saveFoldersToUserDefaults()
         
         Task {
-            try? db.deleteTracks(inFolder: url.path)
-            loadAlbums()
+            try? await Task.detached(priority: .userInitiated) { [db] in
+                try db.deleteTracks(inFolder: url.path)
+            }.value
+            self.cachedTracks = nil
+            self.cachedTrackOffset = 0
+            self.cachedHasMoreTracks = true
+            self.cachedFolderPaths = nil
+            self.loadAlbums()
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
         }
     }
     
@@ -202,10 +299,15 @@ final class LibraryViewModel: ObservableObject {
                     print("Failed to resolve bookmark: \(error)")
                 }
             }
-            libraryFolders = loadedFolders
+            if loadedFolders.map(\.path) != libraryFolders.map(\.path) {
+                libraryFolders = loadedFolders
+            }
         } else if let paths = UserDefaults.standard.stringArray(forKey: "libraryRootPaths") {
             // Legacy load
-            libraryFolders = paths.map { URL(fileURLWithPath: $0) }
+            let loadedFolders = paths.map { URL(fileURLWithPath: $0) }
+            if loadedFolders.map(\.path) != libraryFolders.map(\.path) {
+                libraryFolders = loadedFolders
+            }
             saveFoldersToUserDefaults()
         }
     }
@@ -255,12 +357,22 @@ final class LibraryViewModel: ObservableObject {
     }
 
     func clearLibraryAndCache() {
+        unstableRetryTask?.cancel()
+        pendingFSEventsPaths.removeAll()
+        needsFullRescan = false
+        retryCountsByPath.removeAll()
+
         Task {
             await scanner.clearLibraryAndCache()
             
             await MainActor.run {
                 libraryFolders.removeAll()
                 UserDefaults.standard.removeObject(forKey: "libraryRootPaths")
+                UserDefaults.standard.removeObject(forKey: "libraryBookmarks")
+                cachedTracks = nil
+                cachedTrackOffset = 0
+                cachedHasMoreTracks = true
+                cachedFolderPaths = nil
                 albums.removeAll()
                 artists.removeAll()
                 quickPicks.removeAll()
@@ -269,16 +381,28 @@ final class LibraryViewModel: ObservableObject {
                 mostPlayedArtists.removeAll()
                 recentAlbums.removeAll()
                 recentArtists.removeAll()
+                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
             }
         }
     }
 
     private func observeScanner() {
         scanner.$isScanning
+            .dropFirst()
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] scanning in
-                self?.isScanning = scanning
-                if !scanning { self?.loadAlbums() }
+                guard let self = self else { return }
+                self.isScanning = scanning
+                if !scanning {
+                    self.cachedTracks = nil
+                    self.cachedTrackOffset = 0
+                    self.cachedHasMoreTracks = true
+                    self.cachedFolderPaths = nil
+                    self.loadAlbums()
+                    NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+                    self.flushPendingFSEventsIfNeeded()
+                }
             }
             .store(in: &scannerCancellables)
 
@@ -382,75 +506,108 @@ final class SearchViewModel: ObservableObject {
         }
     }
 }
-import Foundation
-import Combine
-
 class LibraryWatcher {
     static let shared = LibraryWatcher()
-    
+
+    private let queue = DispatchQueue(label: "com.ytsplayer.fsevents", qos: .utility)
     private var streamRef: FSEventStreamRef?
     private var isWatching: Bool = false
-    
-    /// Publisher that emits whenever a change is detected in watched folders.
-    let folderDidChange = PassthroughSubject<Void, Never>()
-    
-    // Throttler for scan requests
-    private var throttlerTask: Task<Void, Never>?
-    
+    private var watchedPaths: [String] = []
+
+    /// Publisher that emits whenever relevant changes are detected in watched folders.
+    let folderDidChange = PassthroughSubject<LibraryWatcherEvent, Never>()
+
+    // Accessed exclusively on `queue`
+    private var debounceWorkItem: DispatchWorkItem?
+    private var pendingFlagsByPath: [String: FSEventStreamEventFlags] = [:]
+    private var pendingNeedsFullRescan: Bool = false
+
     private init() {}
-    
+
     func startWatching(folders: [URL]) {
-        stopWatching()
-        
-        let pathsToWatch = folders.compactMap { url -> CFString? in
+        let pathsToWatch = folders.compactMap { url -> String? in
             // Safety check for Network/NAS drives: FSEvents will crash if the path is entirely unreachable
             guard (try? url.checkResourceIsReachable()) == true else {
                 print("[LibraryWatcher] Skipping unreachable folder: \(url.path)")
                 return nil
             }
-            return url.path as CFString
+            return url.path
         }
-        guard !pathsToWatch.isEmpty else { return }
-        
-        let pathsArray = pathsToWatch as CFArray
-        
-        var context = FSEventStreamContext(
-            version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
-            copyDescription: nil
-        )
-        
-        // FSEvents callback
-        let callback: FSEventStreamCallback = { (streamRef, clientCallBackInfo, numEvents, eventPaths, eventFlags, eventIds) in
-            guard let clientInfo = clientCallBackInfo else { return }
-            let watcher = Unmanaged<LibraryWatcher>.fromOpaque(clientInfo).takeUnretainedValue()
-            
-            // We debounce the actual scan trigger to prevent spamming if many files change at once
-            watcher.triggerScan()
-        }
-        
-        // Create the stream
-        streamRef = FSEventStreamCreate(
-            kCFAllocatorDefault,
-            callback,
-            &context,
-            pathsArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            1.0, // 1 second latency
-            FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents)
-        )
-        
-        if let streamRef = streamRef {
-            FSEventStreamSetDispatchQueue(streamRef, DispatchQueue.global(qos: .background))
-            FSEventStreamStart(streamRef)
-            isWatching = true
-            print("[LibraryWatcher] Started watching \(pathsToWatch.count) folders.")
+
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if self.isWatching && self.watchedPaths == pathsToWatch {
+                return
+            }
+
+            self.stopWatchingOnQueue()
+            guard !pathsToWatch.isEmpty else { return }
+
+            let pathsArray = pathsToWatch.map { $0 as CFString } as CFArray
+            var context = FSEventStreamContext(
+                version: 0,
+                info: Unmanaged.passUnretained(self).toOpaque(),
+                retain: nil,
+                release: nil,
+                copyDescription: nil
+            )
+
+            let callback: FSEventStreamCallback = { (_, clientCallBackInfo, numEvents, eventPaths, eventFlags, _) in
+                guard let clientInfo = clientCallBackInfo else { return }
+                let watcher = Unmanaged<LibraryWatcher>.fromOpaque(clientInfo).takeUnretainedValue()
+                guard let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] else { return }
+
+                let count = min(numEvents, paths.count)
+                var events: [(String, FSEventStreamEventFlags)] = []
+                events.reserveCapacity(count)
+                for index in 0..<count {
+                    events.append((paths[index], eventFlags[index]))
+                }
+                watcher.handleRawEvents(events)
+            }
+
+            let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents)
+            guard let stream = FSEventStreamCreate(
+                kCFAllocatorDefault,
+                callback,
+                &context,
+                pathsArray,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                1.0,
+                flags
+            ) else {
+                print("[LibraryWatcher] Failed to create FSEventStream.")
+                return
+            }
+
+            FSEventStreamSetDispatchQueue(stream, self.queue)
+            if FSEventStreamStart(stream) {
+                self.streamRef = stream
+                self.watchedPaths = pathsToWatch
+                self.isWatching = true
+                print("[LibraryWatcher] Started watching \(pathsToWatch.count) folders.")
+            } else {
+                FSEventStreamInvalidate(stream)
+                FSEventStreamRelease(stream)
+                print("[LibraryWatcher] Failed to start FSEventStream.")
+            }
         }
     }
-    
+
     func stopWatching() {
+        queue.async { [weak self] in
+            self?.stopWatchingOnQueue()
+        }
+    }
+
+    private func stopWatchingOnQueue() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        pendingFlagsByPath.removeAll()
+        pendingNeedsFullRescan = false
+        watchedPaths = []
+
         if let streamRef = streamRef {
             FSEventStreamStop(streamRef)
             FSEventStreamInvalidate(streamRef)
@@ -458,18 +615,80 @@ class LibraryWatcher {
             self.streamRef = nil
             isWatching = false
             print("[LibraryWatcher] Stopped watching folders.")
+        } else {
+            isWatching = false
         }
     }
-    
-    private func triggerScan() {
-        throttlerTask?.cancel()
-        throttlerTask = Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000) // 2s debounce
-            guard !Task.isCancelled else { return }
-            
-            DispatchQueue.main.async {
-                self.folderDidChange.send()
+
+    private func handleRawEvents(_ events: [(String, FSEventStreamEventFlags)]) {
+        dispatchPrecondition(condition: .onQueue(queue))
+
+        let rescanMask = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagMustScanSubDirs |
+            kFSEventStreamEventFlagUserDropped |
+            kFSEventStreamEventFlagKernelDropped |
+            kFSEventStreamEventFlagRootChanged |
+            kFSEventStreamEventFlagMount |
+            kFSEventStreamEventFlagUnmount
+        )
+        let historyDoneFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)
+        let dirFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+
+        var sawRelevantChange = false
+
+        for (path, flags) in events {
+            if (flags & historyDoneFlag) != 0 {
+                continue
+            }
+
+            if (flags & rescanMask) != 0 {
+                pendingNeedsFullRescan = true
+                sawRelevantChange = true
+                continue
+            }
+
+            let url = URL(fileURLWithPath: path)
+            let lastComponent = url.lastPathComponent
+            if lastComponent.hasPrefix(".") {
+                continue
+            }
+
+            let isDir = (flags & dirFlag) != 0
+            let ext = url.pathExtension.lowercased()
+            if isDir || supportedAudioExtensions.contains(ext) || ext == "lrc" || ext.isEmpty {
+                pendingFlagsByPath[path, default: 0] |= flags
+                sawRelevantChange = true
             }
         }
+
+        if sawRelevantChange {
+            scheduleDebouncedEmit()
+        }
+    }
+
+    private func scheduleDebouncedEmit() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        debounceWorkItem?.cancel()
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            let changes = self.pendingFlagsByPath.map { (path, flags) in
+                LibraryWatcherChange(url: URL(fileURLWithPath: path), flags: flags)
+            }
+            let fullRescan = self.pendingNeedsFullRescan
+
+            self.pendingFlagsByPath.removeAll()
+            self.pendingNeedsFullRescan = false
+            self.debounceWorkItem = nil
+
+            guard fullRescan || !changes.isEmpty else { return }
+            let event = LibraryWatcherEvent(changes: changes, needsFullRescan: fullRescan)
+            DispatchQueue.main.async {
+                self.folderDidChange.send(event)
+            }
+        }
+
+        debounceWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + 1.5, execute: workItem)
     }
 }

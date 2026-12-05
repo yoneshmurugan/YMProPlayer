@@ -82,7 +82,7 @@ static inline AudioEngineContext *AudioEngineContext_Create(size_t ringBufferCap
     atomic_store_explicit(&ctx->isPlaying,            false, memory_order_relaxed);
     atomic_store_explicit(&ctx->outputGain,           1.0f,  memory_order_relaxed);
     atomic_store_explicit(&ctx->trackReplayGain,      1.0f,  memory_order_relaxed);
-    atomic_store_explicit(&ctx->isBitPerfect,         true,  memory_order_relaxed);
+    atomic_store_explicit(&ctx->isBitPerfect,         false, memory_order_relaxed);
     atomic_store_explicit(&ctx->softwareVolume,       1.0f,  memory_order_relaxed);
     ctx->downsampleRatio = 1;
     

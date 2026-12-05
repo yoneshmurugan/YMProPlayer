@@ -160,6 +160,11 @@ targets:
       - path: ytsplayerTests
     settings:
       base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ytsplayer/App/ytsplayer-Bridging-Header.h
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        DEVELOPMENT_TEAM: 7C4RH6695J
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - /opt/homebrew/include
@@ -167,3 +172,4 @@ targets:
         SWIFT_VERSION: "6.0"
     dependencies:
       - target: YM Pro
+      - package: GRDB

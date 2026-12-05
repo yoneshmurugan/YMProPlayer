@@ -206,7 +206,7 @@ struct NowPlayingBar: View {
             Spacer()
 
             // ── RIGHT: Volume & Aux ───────────────────────────────────────
-            VStack(alignment: .trailing, spacing: 6) {
+            VStack(alignment: .trailing, spacing: 5) {
                 HStack(spacing: 16) {
 
                         
@@ -253,7 +253,7 @@ struct NowPlayingBar: View {
                             .foregroundColor(.primary.opacity(0.5))
                         
                         Slider(value: $vm.volume, in: 0...1)
-                            .tint(Color.white)
+                            .tint(vm.isVolumeControlLocked ? Color.gray : Color.white)
                             .frame(minWidth: 40, idealWidth: 80, maxWidth: 100)
                         
                         Image(systemName: "speaker.wave.3.fill")
@@ -261,16 +261,22 @@ struct NowPlayingBar: View {
                             .foregroundColor(.primary.opacity(0.8))
                     }
                     .frame(minWidth: 70, idealWidth: 130, maxWidth: 130)
-                    .disabled(vm.isBitPerfect)
-                    .opacity(vm.isBitPerfect ? 0.3 : 1.0)
-                    .grayscale(vm.isBitPerfect ? 1.0 : 0.0)
+                    .disabled(vm.isVolumeControlLocked)
+                    .opacity(vm.isVolumeControlLocked ? 0.35 : 1.0)
+                    .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
                 }
                 
-                if vm.isBitPerfect {
-                    Text("Volume disabled (Bit-Perfect)")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.purple.opacity(0.8))
-                        .padding(.trailing, 16)
+                if vm.isHogMode || vm.isBitPerfect {
+                    HStack(spacing: 6) {
+                        if vm.isHogMode {
+                            modePill(title: "Hog Mode", color: .orange)
+                        }
+                        if vm.isBitPerfect {
+                            modePill(title: "Bit-Perfect", color: Color(red: 0.78, green: 0.52, blue: 1.0))
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.2), value: vm.isHogMode)
+                    .animation(.easeInOut(duration: 0.2), value: vm.isBitPerfect)
                 }
             }
             .frame(minWidth: 280, maxWidth: 360, alignment: .trailing)
@@ -358,6 +364,31 @@ struct NowPlayingBar: View {
                 Capsule()
                     .stroke(accent.opacity(0.3), lineWidth: 1)
             )
+    }
+
+    private func modePill(title: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 5, height: 5)
+                .shadow(color: color.opacity(0.95), radius: 3)
+            Text(title)
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .foregroundStyle(color.opacity(0.95))
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: true)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(
+            Capsule()
+                .fill(color.opacity(0.14))
+        )
+        .overlay(
+            Capsule()
+                .stroke(color.opacity(0.45), lineWidth: 0.8)
+        )
+        .shadow(color: color.opacity(0.45), radius: 5, x: 0, y: 0)
     }
 }
 
