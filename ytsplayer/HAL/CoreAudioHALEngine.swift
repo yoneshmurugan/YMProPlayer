@@ -157,6 +157,10 @@ final class CoreAudioHALEngine {
     private(set) var lastLoadError: String?
     private var isSwitchingSampleRate = false
     private var routeSuppressionCount = 0
+    private var loadGeneration: UInt64 = 0
+    private var isLoadingTrack = false
+    private var lastDeviceTopologyChangeAt: Date?
+    private var knownJackConnectedUIDs: Set<String> = []
     private var isSuppressingRouteNotifications: Bool {
         routeSuppressionCount > 0 || isSwitchingSampleRate
     }
@@ -198,7 +202,9 @@ final class CoreAudioHALEngine {
             currentDeviceID = discoverDefaultOutputDevice()
         }
         UserDefaults.standard.set(String(currentDeviceID), forKey: "outputDeviceID")
-        knownOutputDeviceUIDs = Set(allValidOutputDevices().map(\.uid))
+        let initialDevices = allValidOutputDevices()
+        knownOutputDeviceUIDs = Set(initialDevices.map(\.uid))
+        knownJackConnectedUIDs = Set(initialDevices.filter { isHeadphoneJackConnected($0.id) }.map(\.uid))
 
         registerDeviceChangeListener()
         registerVolumeChangeListener()
@@ -344,10 +350,14 @@ final class CoreAudioHALEngine {
     func setOutputDevice(to deviceID: AudioDeviceID, isManualOverride: Bool = true) {
         if currentDeviceID == deviceID && !isManualOverride { return }
         let oldDevice = currentDeviceID
-        let wasPlaying = isPlayingValue
+        let wasPlaying = isPlayingValue || isLoadingTrack
         let previousFrame = currentFrameValue
         let previousSampleRate = context.pointee.sampleRate
+        loadGeneration &+= 1
+        isLoadingTrack = false
         stopPlayback()
+        cleanupDecoders()
+        RingBuffer_Reset(context.pointee.ringBuffer)
         if isHogMode || checkHogMode() {
             _ = releaseHogMode()
         }
@@ -407,6 +417,18 @@ final class CoreAudioHALEngine {
         return status == noErr && hogPID == pid_t(ProcessInfo.processInfo.processIdentifier)
     }
 
+    private func currentHogOwnerPID(for deviceID: AudioObjectID) -> (status: OSStatus, pid: pid_t) {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyHogMode,
+            mScope:    kAudioObjectPropertyScopeGlobal,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        var hogPID = pid_t(-1)
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &hogPID)
+        return (status, hogPID)
+    }
+
     @discardableResult
     func acquireHogMode() -> Bool {
         guard currentDeviceID != kAudioObjectUnknown else {
@@ -424,12 +446,31 @@ final class CoreAudioHALEngine {
             return true
         }
 
+        let devID = currentDeviceID
+        let devUID = getUID(for: devID)
+
         return withSuppressedRouteNotifications {
             var pid = pid_t(ProcessInfo.processInfo.processIdentifier)
             let size = UInt32(MemoryLayout<pid_t>.size)
-            let status = AudioObjectSetPropertyData(currentDeviceID, &addr, 0, nil, size, &pid)
-            isHogMode = (status == noErr) && checkHogMode()
-            return isHogMode
+            var status = AudioObjectSetPropertyData(devID, &addr, 0, nil, size, &pid)
+            var acquired = (status == noErr) && checkHogMode()
+
+            if !acquired {
+                let firstOwner = currentHogOwnerPID(for: devID)
+                NSLog("[ytsplayer] acquireHogMode initial attempt failed on device \(devID) (UID: \(devUID)): OSStatus=\(status), owningPID=\(firstOwner.pid) (queryOSStatus=\(firstOwner.status)); retrying in 75ms...")
+                usleep(75_000)
+                pid = pid_t(ProcessInfo.processInfo.processIdentifier)
+                status = AudioObjectSetPropertyData(devID, &addr, 0, nil, size, &pid)
+                acquired = (status == noErr) && checkHogMode()
+
+                if !acquired {
+                    let finalOwner = currentHogOwnerPID(for: devID)
+                    NSLog("[ytsplayer] acquireHogMode retry failed on device \(devID) (UID: \(devUID)): OSStatus=\(status), owningPID=\(finalOwner.pid) (queryOSStatus=\(finalOwner.status))")
+                }
+            }
+
+            isHogMode = acquired
+            return acquired
         }
     }
 
@@ -688,10 +729,22 @@ final class CoreAudioHALEngine {
             stopPlayback()
         }
 
+        guard currentDeviceID != kAudioObjectUnknown,
+              isValidOutputDevice(currentDeviceID),
+              isDeviceAlive(currentDeviceID) else {
+            NSLog("[ytsplayer] setupAndStartIOProc aborted: device \(currentDeviceID) is unknown, invalid, or not alive.")
+            return false
+        }
+
         var status: OSStatus = -1
         let maxRetries = 5
 
         for i in 1...maxRetries {
+            guard isValidOutputDevice(currentDeviceID), isDeviceAlive(currentDeviceID) else {
+                NSLog("[ytsplayer] setupAndStartIOProc aborted during retry \(i): device \(currentDeviceID) disappeared.")
+                return false
+            }
+
             var procID: AudioDeviceIOProcID? = nil
             status = AudioEngine_CreateIOProc(currentDeviceID, context, &procID)
             
@@ -735,10 +788,24 @@ final class CoreAudioHALEngine {
     func stopPlayback() {
         AEC_SetIsPlaying(context, false)
         if let id = ioProcID {
-            AudioDeviceStop(currentDeviceID, id)
-            AudioEngine_DestroyIOProc(currentDeviceID, id)
+            if currentDeviceID != kAudioObjectUnknown {
+                AudioDeviceStop(currentDeviceID, id)
+                AudioEngine_DestroyIOProc(currentDeviceID, id)
+            }
             ioProcID = nil
         }
+    }
+
+    func stopAndResetForClearQueue() {
+        loadGeneration &+= 1
+        isLoadingTrack = false
+        stopPlayback()
+        cleanupDecoders()
+        RingBuffer_Reset(context.pointee.ringBuffer)
+        AEC_ResetPlayback(context)
+        context.pointee.downsampleRatio = 1
+        context.pointee.sampleRate = 0
+        context.pointee.bitDepth = 0
     }
 
     // MARK: - Track Loading
@@ -757,12 +824,22 @@ final class CoreAudioHALEngine {
     }
 
     func loadTrack(filePath: String, expectedSampleRate: Double) async -> Bool {
+        loadGeneration &+= 1
+        let myGeneration = loadGeneration
+        isLoadingTrack = true
+        defer {
+            if myGeneration == loadGeneration {
+                isLoadingTrack = false
+            }
+        }
         lastLoadError = nil
 
         if currentDeviceID == kAudioObjectUnknown {
             currentDeviceID = discoverDefaultOutputDevice()
         }
-        guard currentDeviceID != kAudioObjectUnknown, isValidOutputDevice(currentDeviceID) else {
+        guard currentDeviceID != kAudioObjectUnknown,
+              isValidOutputDevice(currentDeviceID),
+              isDeviceAlive(currentDeviceID) else {
             lastLoadError = "No valid audio output device available."
             return false
         }
@@ -791,6 +868,15 @@ final class CoreAudioHALEngine {
         guard let worker = workerResult else {
             NSLog("[ytsplayer] Decoder creation failed for: \(filePath)")
             lastLoadError = "Failed to open or decode audio file."
+            return false
+        }
+
+        if Task.isCancelled || myGeneration != loadGeneration {
+            if isFLAC {
+                FLACDecoder_Destroy(worker)
+            } else {
+                AVDecoder_Destroy(worker)
+            }
             return false
         }
         
@@ -837,6 +923,10 @@ final class CoreAudioHALEngine {
 
             // Try switching sample rate directly BEFORE grabbing transient Hog Mode
             var switched = await setHardwareSampleRate(hardwareRate)
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration { cleanupDecoders() }
+                return false
+            }
             var acquiredTransientHog = false
 
             // Only acquire transient Hog Mode if direct switch failed
@@ -844,7 +934,17 @@ final class CoreAudioHALEngine {
                 if acquireHogMode() {
                     acquiredTransientHog = !userHogEnabled
                     try? await Task.sleep(nanoseconds: 75_000_000)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                        if myGeneration == loadGeneration { cleanupDecoders() }
+                        return false
+                    }
                     switched = await setHardwareSampleRate(hardwareRate)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                        if myGeneration == loadGeneration { cleanupDecoders() }
+                        return false
+                    }
                 }
             }
 
@@ -856,12 +956,22 @@ final class CoreAudioHALEngine {
                         hardwareRate = originalRate / 2.0
                         switched = true
                     }
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                        if myGeneration == loadGeneration { cleanupDecoders() }
+                        return false
+                    }
                 }
                 if !switched && originalRate >= 352800 && (ranges.isEmpty || isSampleRateSupported(originalRate / 4.0)) {
                     if await setHardwareSampleRate(originalRate / 4.0) {
                         ratio = 4
                         hardwareRate = originalRate / 4.0
                         switched = true
+                    }
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                        if myGeneration == loadGeneration { cleanupDecoders() }
+                        return false
                     }
                 }
             }
@@ -880,8 +990,16 @@ final class CoreAudioHALEngine {
             if userHogEnabled && !checkHogMode() {
                 _ = acquireHogMode()
                 try? await Task.sleep(nanoseconds: 50_000_000)
+                if Task.isCancelled || myGeneration != loadGeneration {
+                    if myGeneration == loadGeneration { cleanupDecoders() }
+                    return false
+                }
                 if let nominal = currentNominalSampleRate(), abs(nominal - hardwareRate) >= 1.0 {
                     _ = await setHardwareSampleRate(hardwareRate)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if myGeneration == loadGeneration { cleanupDecoders() }
+                        return false
+                    }
                 }
             } else if !userHogEnabled && !acquiredTransientHog && checkHogMode() {
                 _ = releaseHogMode()
@@ -905,14 +1023,32 @@ final class CoreAudioHALEngine {
             // Verify NominalSampleRate & ActualSampleRate after AudioDeviceStart;
             // re-assert once if a cold driver wakeup reverted the hardware sample rate.
             try? await Task.sleep(nanoseconds: 40_000_000)
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    stopPlayback()
+                    if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                    cleanupDecoders()
+                }
+                return false
+            }
             if !verifyHardwareSampleRate(expected: hardwareRate) {
                 NSLog("[ytsplayer] Cold driver wakeup reset sample rate after AudioDeviceStart; re-asserting \(hardwareRate)Hz...")
                 stopPlayback()
                 if !checkHogMode() && acquireHogMode() {
                     acquiredTransientHog = !userHogEnabled
                     try? await Task.sleep(nanoseconds: 50_000_000)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                        if myGeneration == loadGeneration { cleanupDecoders() }
+                        return false
+                    }
                 }
                 let reasserted = await setHardwareSampleRate(hardwareRate)
+                if Task.isCancelled || myGeneration != loadGeneration {
+                    if acquiredTransientHog && checkHogMode() { _ = releaseHogMode() }
+                    if myGeneration == loadGeneration { cleanupDecoders() }
+                    return false
+                }
                 guard reasserted, setupAndStartIOProc() else {
                     if acquiredTransientHog && checkHogMode() {
                         _ = releaseHogMode()
@@ -1082,6 +1218,20 @@ final class CoreAudioHALEngine {
         return transport
     }
 
+    private func isHeadphoneJackConnected(_ deviceID: AudioObjectID) -> Bool {
+        guard deviceID != kAudioObjectUnknown else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyJackIsConnected,
+            mScope:    kAudioDevicePropertyScopeOutput,
+            mElement:  kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return false }
+        var connected: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &connected)
+        return status == noErr && connected != 0
+    }
+
     private func isHeadphoneOrBluetoothDevice(_ deviceID: AudioObjectID, uid: String) -> Bool {
         let transport = deviceTransportType(for: deviceID)
         if transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE {
@@ -1101,14 +1251,20 @@ final class CoreAudioHALEngine {
         if !allowSameDevice && newDeviceID == currentDeviceID { return }
 
         let oldDevice = currentDeviceID
-        let wasPlaying = isPlayingValue
+        let oldUID = getUID(for: oldDevice)
+        let newUID = getUID(for: newDeviceID)
+        let wasPlaying = isPlayingValue || isLoadingTrack
         let previousFrame = currentFrameValue
         let previousSampleRate = context.pointee.sampleRate
         let userHogEnabled = UserDefaults.standard.bool(forKey: "hogModeEnabled")
 
-        NSLog("[ytsplayer] Audio device switching from \(oldDevice) to \(newDeviceID) (wasPlaying: \(wasPlaying), frame: \(previousFrame))")
+        NSLog("[ytsplayer] Audio device switching from \(oldDevice) (UID: \(oldUID)) to \(newDeviceID) (UID: \(newUID)) (wasPlaying: \(wasPlaying), frame: \(previousFrame))")
 
+        loadGeneration &+= 1
+        isLoadingTrack = false
         stopPlayback()
+        cleanupDecoders()
+        RingBuffer_Reset(context.pointee.ringBuffer)
 
         // Properly release Hog Mode on the old device before reassigning currentDeviceID
         if isHogMode || checkHogMode() {
@@ -1130,7 +1286,6 @@ final class CoreAudioHALEngine {
             isHogMode = false
         }
 
-        let newUID = getUID(for: newDeviceID)
         let isHeadphones = isHeadphoneOrBluetoothDevice(newDeviceID, uid: newUID)
 
         NotificationCenter.default.post(
@@ -1235,24 +1390,80 @@ final class CoreAudioHALEngine {
         )
         let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
-            if self.isSuppressingRouteNotifications { return }
+
+            var queryAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope:    kAudioObjectPropertyScopeGlobal,
+                mElement:  kAudioObjectPropertyElementMain
+            )
+            var queriedDefault = AudioObjectID(kAudioObjectUnknown)
+            var querySize = UInt32(MemoryLayout<AudioObjectID>.size)
+            let defaultQueryStatus = AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &queryAddr,
+                0,
+                nil,
+                &querySize,
+                &queriedDefault
+            )
+            if defaultQueryStatus != noErr {
+                NSLog("[ytsplayer] DefaultOutputDevice listener: failed to query default device (OSStatus=\(defaultQueryStatus))")
+            }
+
+            let currentUID = self.getUID(for: self.currentDeviceID)
+            let newDefault = (defaultQueryStatus == noErr && queriedDefault != kAudioObjectUnknown)
+                ? queriedDefault
+                : self.discoverDefaultOutputDevice()
+            let newDefaultUID = self.getUID(for: newDefault)
+
+            if self.isSuppressingRouteNotifications {
+                NSLog("[ytsplayer] DefaultOutputDevice listener: suppressed notification (OSStatus=\(defaultQueryStatus), current=\(self.currentDeviceID) [\(currentUID)], default=\(newDefault) [\(newDefaultUID)])")
+                return
+            }
 
             if let lockedUID = self.lockedExternalDeviceUID(),
                let lockedID = self.findDeviceID(forUID: lockedUID),
                self.isValidOutputDevice(lockedID),
                self.isDeviceAlive(lockedID) {
                 if self.currentDeviceID != lockedID {
+                    NSLog("[ytsplayer] DefaultOutputDevice listener: restoring locked device \(lockedID) [\(lockedUID)] (OSStatus=\(defaultQueryStatus))")
                     self.performDeviceRouteSwitch(to: lockedID)
                 }
                 return
             }
 
-            let newDefault = self.discoverDefaultOutputDevice()
             guard newDefault != kAudioObjectUnknown,
                   newDefault != self.currentDeviceID,
                   self.isValidOutputDevice(newDefault),
                   self.isDeviceAlive(newDefault) else {
                 return
+            }
+
+            // System Default auto-follow mode: when actively playing/loading with Hog Mode held on a valid, alive device,
+            // ignore late/spurious DefaultOutputDevice rebounds after the 0.5s suppression window unless an actual
+            // device add/remove/reconnect or headphone jack insertion occurred.
+            let currentValidAlive = self.isValidOutputDevice(self.currentDeviceID) && self.isDeviceAlive(self.currentDeviceID)
+            let hogHeld = self.isHogMode || self.checkHogMode()
+            let activePlayback = self.isPlayingValue || self.isLoadingTrack
+
+            if activePlayback && hogHeld && currentValidAlive {
+                let currentDevices = self.allValidOutputDevices()
+                let currentUIDs = Set(currentDevices.map(\.uid))
+                let topologyChanged = (currentUIDs != self.knownOutputDeviceUIDs)
+                let recentTopologyChange = self.lastDeviceTopologyChangeAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
+                let jackNewlyConnected = self.isHeadphoneJackConnected(newDefault) && !self.knownJackConnectedUIDs.contains(newDefaultUID)
+                if jackNewlyConnected && !newDefaultUID.isEmpty {
+                    self.knownJackConnectedUIDs.insert(newDefaultUID)
+                }
+
+                if !topologyChanged && !recentTopologyChange && !jackNewlyConnected {
+                    NSLog("[ytsplayer] DefaultOutputDevice listener: ignoring spurious Hog Mode rebound (OSStatus=\(defaultQueryStatus)) to \(newDefault) [\(newDefaultUID)]; keeping active hogged device \(self.currentDeviceID) [\(currentUID)]")
+                    return
+                }
+
+                NSLog("[ytsplayer] DefaultOutputDevice listener: allowing genuine hot-plug switch (OSStatus=\(defaultQueryStatus), topologyChanged=\(topologyChanged), recentTopology=\(recentTopologyChange), jackConnected=\(jackNewlyConnected)) from \(self.currentDeviceID) [\(currentUID)] to \(newDefault) [\(newDefaultUID)]")
+            } else {
+                NSLog("[ytsplayer] DefaultOutputDevice listener: switching (OSStatus=\(defaultQueryStatus)) from \(self.currentDeviceID) [\(currentUID)] to \(newDefault) [\(newDefaultUID)]")
             }
 
             self.performDeviceRouteSwitch(to: newDefault)
@@ -1276,7 +1487,14 @@ final class CoreAudioHALEngine {
             let currentDevices = self.allValidOutputDevices()
             let currentUIDs = Set(currentDevices.map(\.uid))
             let addedUIDs = currentUIDs.subtracting(self.knownOutputDeviceUIDs)
+            let removedUIDs = self.knownOutputDeviceUIDs.subtracting(currentUIDs)
             self.knownOutputDeviceUIDs = currentUIDs
+            self.knownJackConnectedUIDs = Set(currentDevices.filter { self.isHeadphoneJackConnected($0.id) }.map(\.uid))
+
+            if !addedUIDs.isEmpty || !removedUIDs.isEmpty {
+                self.lastDeviceTopologyChangeAt = Date()
+                NSLog("[ytsplayer] Hardware devices changed: added=\(addedUIDs), removed=\(removedUIDs)")
+            }
 
             if let lockedUID = self.lockedExternalDeviceUID() {
                 if let lockedDev = currentDevices.first(where: { $0.uid == lockedUID }) {

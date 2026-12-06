@@ -124,6 +124,29 @@ struct PlaylistViewModel: Identifiable, Hashable {
 
 enum AppDatabase {
 
+    private static let sharedLock = NSLock()
+    private static var _sharedPool: DatabasePool?
+
+    /// Shared DatabasePool instance registered when the app initializes its library DB.
+    static var shared: DatabasePool {
+        sharedLock.lock()
+        if let existing = _sharedPool {
+            sharedLock.unlock()
+            return existing
+        }
+        sharedLock.unlock()
+
+        let pool = try! makeDatabasePool()
+        sharedLock.lock()
+        if let existing = _sharedPool {
+            sharedLock.unlock()
+            return existing
+        }
+        _sharedPool = pool
+        sharedLock.unlock()
+        return pool
+    }
+
     static func makeDatabasePool() throws -> DatabasePool {
         let fm    = FileManager.default
         let appSupport = try fm.url(
@@ -147,6 +170,11 @@ enum AppDatabase {
         let dbPath = appSupport.appendingPathComponent("library.db").path
         let pool   = try DatabasePool(path: dbPath, configuration: config)
         try migrator.migrate(pool)
+        sharedLock.lock()
+        if _sharedPool == nil {
+            _sharedPool = pool
+        }
+        sharedLock.unlock()
         return pool
     }
 
@@ -275,6 +303,9 @@ enum AppDatabase {
 
 extension DatabasePool {
 
+    /// Compatibility alias allowing callers expecting `dbQueue` to read/write on the pool directly.
+    var dbQueue: DatabasePool { self }
+
     private func escapedFolderLikePattern(_ path: String) -> String {
         let prefix = path.hasSuffix("/") ? path : path + "/"
         let escaped = prefix
@@ -295,6 +326,27 @@ extension DatabasePool {
             } else {
                 return try TrackRecord.fetchCount(db)
             }
+        }
+    }
+
+    func fetchTracksTotals(filterPath: String? = nil) throws -> (count: Int, duration: Double, size: Int64) {
+        try read { db in
+            var sql = """
+                SELECT COUNT(*) AS totalCount,
+                       COALESCE(SUM(duration), 0) AS totalDuration,
+                       COALESCE(SUM(fileSize), 0) AS totalSize
+                FROM tracks
+            """
+            var arguments: [DatabaseValueConvertible] = []
+            if let filterPath = filterPath {
+                sql += " WHERE filePath LIKE ? ESCAPE '\\'"
+                arguments.append(escapedFolderLikePattern(filterPath))
+            }
+            let row = try Row.fetchOne(db, sql: sql, arguments: StatementArguments(arguments))
+            let count: Int = row?["totalCount"] ?? 0
+            let duration: Double = row?["totalDuration"] ?? 0.0
+            let size: Int64 = row?["totalSize"] ?? 0
+            return (count: count, duration: duration, size: size)
         }
     }
 
@@ -353,14 +405,16 @@ extension DatabasePool {
     func fetchAlbumViewModels() throws -> [AlbumViewModel] {
         try read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT MIN(albums.id) AS id, albums.title, artists.name AS artistName,
+                SELECT MIN(albums.id) AS id, albums.title,
+                       COALESCE(NULLIF(MAX(albums.albumArtist), ''), MAX(artists.name)) AS artistName,
                        MAX(albums.year) AS year, MAX(albums.artworkCachePath) AS artworkCachePath,
                        COUNT(tracks.id) AS trackCount,
                        MAX(tracks.bitDepth) AS maxBitDepth
                 FROM albums
+                INNER JOIN tracks ON tracks.albumId = albums.id
                 LEFT JOIN artists ON artists.id = albums.artistId
-                LEFT JOIN tracks  ON tracks.albumId = albums.id
                 GROUP BY albums.title COLLATE NOCASE
+                HAVING COUNT(tracks.id) > 0
                 ORDER BY albums.title COLLATE NOCASE, year
             """)
             return rows.map {
@@ -398,17 +452,10 @@ extension DatabasePool {
                 LEFT JOIN albums  ON albums.id  = tracks.albumId
                 WHERE tracks.albumId IN (
                     SELECT a.id FROM albums a
-                    LEFT JOIN artists ar ON ar.id = a.artistId
-                    WHERE a.title = (SELECT title FROM albums WHERE id = ?)
-                    AND IFNULL(a.albumArtist, ar.name) = (
-                        SELECT IFNULL(al.albumArtist, art.name) 
-                        FROM albums al 
-                        LEFT JOIN artists art ON art.id = al.artistId 
-                        WHERE al.id = ?
-                    )
+                    WHERE a.title COLLATE NOCASE = (SELECT title FROM albums WHERE id = ?)
                 )
                 ORDER BY tracks.discNumber, tracks.trackNumber, tracks.title COLLATE NOCASE
-            """, arguments: [albumId, albumId])
+            """, arguments: [albumId])
             return mapTrackRows(rows)
         }
     }
@@ -611,8 +658,9 @@ extension DatabasePool {
                        MAX(tracks.bitDepth) AS maxBitDepth
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
-                LEFT JOIN tracks  ON tracks.albumId = albums.id
+                INNER JOIN tracks ON tracks.albumId = albums.id
                 GROUP BY albums.id
+                HAVING COUNT(tracks.id) > 0
                 ORDER BY albums.id DESC
                 LIMIT ?
             """, arguments: [limit])
@@ -693,33 +741,18 @@ extension DatabasePool {
     }
     
     func fetchTrack(byId id: Int64) throws -> TrackViewModel? {
-        try read { db in
-            guard let track = try TrackRecord.filter(Column("id") == id).fetchOne(db) else {
-                return nil
-            }
-            
-            let album = try AlbumRecord.filter(Column("id") == track.albumId).fetchOne(db)
-            let artist = try ArtistRecord.filter(Column("id") == track.artistId).fetchOne(db)
-            
-            return TrackViewModel(
-                id: track.id ?? 0,
-                filePath: track.filePath,
-                title: track.title,
-                trackNumber: track.trackNumber,
-                discNumber: track.discNumber,
-                duration: track.duration,
-                sampleRate: track.sampleRate,
-                bitDepth: track.bitDepth,
-                artistName: artist?.name ?? "Unknown Artist",
-                albumTitle: album?.title ?? "Unknown Album",
-                albumArtworkPath: album?.artworkCachePath,
-                lyrics: track.lyrics,
-                fileSize: track.fileSize,
-                bitrate: track.bitrate,
-                channels: track.channels,
-                playCount: track.playCount,
-                isFavorite: track.isFavorite
-            )
+        try read { db -> TrackViewModel? in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT tracks.*, artists.name AS artistName,
+                       albums.title AS albumTitle, albums.artworkCachePath
+                FROM tracks
+                LEFT JOIN artists ON artists.id = tracks.artistId
+                LEFT JOIN albums  ON albums.id  = tracks.albumId
+                WHERE tracks.id = ?
+            """, arguments: [id])
+
+            guard let r = row else { return nil }
+            return mapTrackRow(r)
         }
     }
     
@@ -796,42 +829,150 @@ extension DatabasePool {
         }
     }
     
+    private func resolveOrInsertArtistId(named name: String, in db: Database) throws -> Int64 {
+        if let existing = try ArtistRecord.filter(Column("name") == name).fetchOne(db), let id = existing.id {
+            return id
+        }
+        var newArtist = ArtistRecord(name: name)
+        try newArtist.insert(db)
+        if db.lastInsertedRowID > 0 {
+            return db.lastInsertedRowID
+        }
+        if let fetched = try ArtistRecord.filter(Column("name") == name).fetchOne(db)?.id {
+            return fetched
+        }
+        throw DatabaseError(message: "Failed to resolve artist ID for \(name)")
+    }
+
+    private func cleanupOrphanedAlbumsAndArtists(in db: Database) throws {
+        try db.execute(sql: """
+            DELETE FROM albums
+            WHERE NOT EXISTS (
+                SELECT 1 FROM tracks WHERE tracks.albumId = albums.id
+            )
+        """)
+        try db.execute(sql: """
+            DELETE FROM artists
+            WHERE NOT EXISTS (
+                SELECT 1 FROM tracks WHERE tracks.artistId = artists.id
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM albums WHERE albums.artistId = artists.id
+            )
+        """)
+    }
+
     // Updates basic metadata in the database without needing a full rescan
     func updateTrackMetadata(trackId: Int64, title: String, artist: String, album: String, albumArtist: String, year: Int, trackNumber: Int, genre: String?, composer: String?, comment: String?, publisher: String?, isrc: String?, bpm: Int?, artworkCachePath: String?) throws {
         try write { db in
-            // 1. Ensure artist exists
-            var artistId: Int64?
-            if let existingArtist = try ArtistRecord.filter(Column("name") == artist).fetchOne(db) {
-                artistId = existingArtist.id
-            } else {
-                var newArtist = ArtistRecord(name: artist)
-                try newArtist.insert(db)
-                artistId = try ArtistRecord.filter(Column("name") == artist).fetchOne(db)?.id
+            guard let existingTrack = try TrackRecord.filter(Column("id") == trackId).fetchOne(db) else {
+                return
             }
-            
-            // 2. Ensure album exists
-            var albumId: Int64?
-            if let existingAlbum = try AlbumRecord.filter(Column("title") == album && Column("artistId") == artistId).fetchOne(db) {
-                albumId = existingAlbum.id
-                // Update album metadata if needed
-                if let newArtwork = artworkCachePath {
-                    try db.execute(sql: "UPDATE albums SET albumArtist = ?, year = ?, artworkCachePath = ? WHERE id = ?", arguments: [albumArtist, year, newArtwork, albumId])
-                } else {
-                    try db.execute(sql: "UPDATE albums SET albumArtist = ?, year = ? WHERE id = ?", arguments: [albumArtist, year, albumId])
-                }
+
+            let previousAlbumId = existingTrack.albumId
+            let previousArtistId = existingTrack.artistId
+            let previousAlbum = try previousAlbumId.flatMap {
+                try AlbumRecord.filter(Column("id") == $0).fetchOne(db)
+            }
+
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveTitle = trimmedTitle.isEmpty ? existingTrack.title : trimmedTitle
+
+            let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveArtist = trimmedArtist.isEmpty ? "Unknown Artist" : trimmedArtist
+
+            let trimmedAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveAlbum = trimmedAlbum.isEmpty ? "Unknown Album" : trimmedAlbum
+
+            let trimmedAlbumArtist = albumArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveAlbumArtist = trimmedAlbumArtist.isEmpty ? effectiveArtist : trimmedAlbumArtist
+
+            let resolvedYear: Int? = year > 0 ? year : nil
+            let resolvedTrackNumber: Int? = trackNumber > 0 ? trackNumber : nil
+
+            // 1. Ensure track & album artists exist
+            let trackArtistId = try resolveOrInsertArtistId(named: effectiveArtist, in: db)
+            let albumArtistId = (effectiveAlbumArtist == effectiveArtist)
+                ? trackArtistId
+                : try resolveOrInsertArtistId(named: effectiveAlbumArtist, in: db)
+
+            // 2. Ensure target album exists without colliding on (title, artistId, year)
+            let exactAlbum = try AlbumRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM albums WHERE title = ? AND artistId IS ? AND year IS ? LIMIT 1",
+                arguments: [effectiveAlbum, albumArtistId, resolvedYear]
+            )
+            let matchedAlbum: AlbumRecord?
+            if let exactAlbum {
+                matchedAlbum = exactAlbum
             } else {
-                var newAlbum = AlbumRecord(title: album, artistId: artistId, albumArtist: albumArtist, year: year, artworkCachePath: artworkCachePath)
+                matchedAlbum = try AlbumRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM albums WHERE title = ? AND artistId IS ? LIMIT 1",
+                    arguments: [effectiveAlbum, albumArtistId]
+                )
+            }
+
+            let targetAlbumId: Int64
+            if let existingAlbum = matchedAlbum, let existingId = existingAlbum.id {
+                targetAlbumId = existingId
+                let effectiveArtwork = artworkCachePath ?? existingAlbum.artworkCachePath
+                try db.execute(
+                    sql: "UPDATE albums SET albumArtist = ?, year = ?, artworkCachePath = ? WHERE id = ?",
+                    arguments: [effectiveAlbumArtist, resolvedYear, effectiveArtwork, targetAlbumId]
+                )
+            } else if let prevAlbumId = previousAlbumId,
+                      let prevAlbum = previousAlbum,
+                      (try Int.fetchOne(
+                          db,
+                          sql: "SELECT COUNT(*) FROM tracks WHERE albumId = ? AND id != ?",
+                          arguments: [prevAlbumId, trackId]
+                      ) ?? 0) == 0 {
+                // Keep the existing album row ID stable when this is its only track,
+                // so open AlbumDetailView panes still resolve fetchTracks(forAlbumId:) after edits.
+                targetAlbumId = prevAlbumId
+                let effectiveArtwork = artworkCachePath ?? prevAlbum.artworkCachePath
+                try db.execute(
+                    sql: "UPDATE albums SET title = ?, artistId = ?, albumArtist = ?, year = ?, artworkCachePath = ? WHERE id = ?",
+                    arguments: [effectiveAlbum, albumArtistId, effectiveAlbumArtist, resolvedYear, effectiveArtwork, targetAlbumId]
+                )
+            } else {
+                let carriedArtwork = artworkCachePath ?? previousAlbum?.artworkCachePath
+                var newAlbum = AlbumRecord(
+                    title: effectiveAlbum,
+                    artistId: albumArtistId,
+                    albumArtist: effectiveAlbumArtist,
+                    year: resolvedYear,
+                    artworkCachePath: carriedArtwork
+                )
                 try newAlbum.insert(db)
-                albumId = try AlbumRecord.filter(Column("title") == album && Column("artistId") == artistId).fetchOne(db)?.id
+                if db.lastInsertedRowID > 0 {
+                    targetAlbumId = db.lastInsertedRowID
+                } else if let fetched = try Int64.fetchOne(
+                    db,
+                    sql: "SELECT id FROM albums WHERE title = ? AND artistId IS ? AND year IS ? LIMIT 1",
+                    arguments: [effectiveAlbum, albumArtistId, resolvedYear]
+                ) {
+                    targetAlbumId = fetched
+                } else {
+                    throw DatabaseError(message: "Failed to resolve album ID for \(effectiveAlbum)")
+                }
             }
-            
-            // 3. Update track
+
+            // 3. Update track (note: tracks table stores year on albums, not tracks)
             try db.execute(sql: """
-                UPDATE tracks 
+                UPDATE tracks
                 SET title = ?, artistId = ?, albumId = ?, trackNumber = ?,
                     genre = ?, composer = ?, comment = ?, publisher = ?, isrc = ?, bpm = ?
                 WHERE id = ?
-            """, arguments: [title, artistId, albumId, trackNumber, genre, composer, comment, publisher, isrc, bpm, trackId])
+            """, arguments: [
+                effectiveTitle, trackArtistId, targetAlbumId, resolvedTrackNumber,
+                genre, composer, comment, publisher, isrc, bpm, trackId
+            ])
+
+            // 4. Prune any orphaned albums and artists created by this edit (including previousAlbumId / previousArtistId)
+            _ = (previousAlbumId, previousArtistId)
+            try cleanupOrphanedAlbumsAndArtists(in: db)
         }
     }
 
@@ -841,17 +982,7 @@ extension DatabasePool {
         let pattern = escapedFolderLikePattern(path)
         try write { db in
             try db.execute(sql: "DELETE FROM tracks WHERE filePath LIKE ? ESCAPE '\\'", arguments: [pattern])
-            // Clean up orphaned albums
-            try db.execute(sql: """
-                DELETE FROM albums 
-                WHERE id NOT IN (SELECT DISTINCT albumId FROM tracks WHERE albumId IS NOT NULL)
-            """)
-            // Clean up orphaned artists
-            try db.execute(sql: """
-                DELETE FROM artists 
-                WHERE id NOT IN (SELECT DISTINCT artistId FROM tracks WHERE artistId IS NOT NULL)
-                  AND id NOT IN (SELECT DISTINCT artistId FROM albums WHERE artistId IS NOT NULL)
-            """)
+            try cleanupOrphanedAlbumsAndArtists(in: db)
         }
     }
     

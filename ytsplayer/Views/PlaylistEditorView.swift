@@ -1,5 +1,6 @@
 import SwiftUI
 import GRDB
+import UniformTypeIdentifiers
 
 struct PlaylistEditorView: View {
     let playlistId: Int64
@@ -94,6 +95,25 @@ struct PlaylistEditorView: View {
                         .buttonStyle(.plain)
                         .disabled(tracks.isEmpty)
                         .opacity(tracks.isEmpty ? 0.5 : 1.0)
+
+                        Button(action: {
+                            playbackVM.playShuffled(tracks: tracks)
+                        }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 14, weight: .bold))
+                                Text("Shuffle")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 44)
+                            .background(Capsule().fill(Color.primary.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(tracks.isEmpty)
+                        .opacity(tracks.isEmpty ? 0.5 : 1.0)
+                        .help("Shuffle Play")
                         
                         let totalDuration = tracks.reduce(0) { $0 + $1.duration }
                         Text("\(tracks.count) tracks • \(formatTotalDuration(totalDuration))")
@@ -142,6 +162,8 @@ struct PlaylistEditorView: View {
                 }
                 .padding(.vertical, 8)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
             .overlay(
                 Group {
                     if tracks.isEmpty {
@@ -155,12 +177,29 @@ struct PlaylistEditorView: View {
                     }
                 }
             )
-            .dropDestination(for: TrackDropPayload.self) { items, location in
-                if playlistId < 0 { return false }
-                return handleDrop(items: items)
-            } isTargeted: { targeted in
-                if playlistId >= 0 { isHoveringDropZone = targeted }
-            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: isHoveringDropZone ? 2.5 : 0)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.accentColor.opacity(isHoveringDropZone ? 0.08 : 0))
+                    )
+                    .padding(6)
+                    .allowsHitTesting(false)
+            )
+            .onDrop(
+                of: [UTType.ytsplayerTrack, UTType.fileURL],
+                delegate: PlaylistUnifiedDropDelegate(
+                    playlistId: playlistId,
+                    isHoveringDropZone: $isHoveringDropZone,
+                    onTrackDrop: { payloads in
+                        _ = handleDrop(items: payloads)
+                    },
+                    onExternalFileDrop: { urls in
+                        await handleExternalFileDrop(urls: urls)
+                    }
+                )
+            )
         }
         .frame(minWidth: 500, minHeight: 600)
         .onAppear {
@@ -168,6 +207,9 @@ struct PlaylistEditorView: View {
         }
         .onChange(of: playlistManager.playlists) { _ in
             // Refresh if playlist was deleted or changed externally
+            loadPlaylist()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
             loadPlaylist()
         }
         .onChange(of: tracks) { _ in
@@ -247,6 +289,18 @@ struct PlaylistEditorView: View {
         } catch {
             print("Failed to add tracks to playlist: \(error)")
             return false
+        }
+    }
+
+    @MainActor
+    private func handleExternalFileDrop(urls: [URL]) async {
+        guard playlistId >= 0, !urls.isEmpty else { return }
+        do {
+            _ = try await LibraryScanner.shared.importExternalURLsForPlaylist(urls, intoPlaylistId: playlistId)
+            playlistManager.refreshPlaylists()
+            loadPlaylist()
+        } catch {
+            print("Failed to import dropped files to playlist: \(error)")
         }
     }
     
@@ -334,6 +388,13 @@ struct PlaylistDropDelegate: DropDelegate {
     @Binding var draggedItem: TrackViewModel?
     let isSearchActive: Bool
 
+    func validateDrop(info: DropInfo) -> Bool {
+        !info.hasItemsConforming(to: [UTType.fileURL, UTType.ytsplayerTrack]) &&
+        draggedItem != nil &&
+        !isSearchActive &&
+        playlistId >= 0
+    }
+
     func dropEntered(info: DropInfo) {
         guard !isSearchActive,
               playlistId >= 0,
@@ -356,6 +417,58 @@ struct PlaylistDropDelegate: DropDelegate {
     
     func performDrop(info: DropInfo) -> Bool {
         self.draggedItem = nil
+        return true
+    }
+}
+
+private struct PlaylistUnifiedDropDelegate: DropDelegate {
+    let playlistId: Int64
+    @Binding var isHoveringDropZone: Bool
+    let onTrackDrop: @MainActor ([TrackDropPayload]) -> Void
+    let onExternalFileDrop: @MainActor ([URL]) async -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard playlistId >= 0 else { return false }
+        return info.hasItemsConforming(to: [UTType.ytsplayerTrack, UTType.fileURL])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if playlistId >= 0 {
+            isHoveringDropZone = true
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isHoveringDropZone = false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard playlistId >= 0 else { return DropProposal(operation: .forbidden) }
+        return DropProposal(operation: .copy)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isHoveringDropZone = false
+        guard playlistId >= 0 else { return false }
+
+        let trackProviders = info.itemProviders(for: [UTType.ytsplayerTrack])
+        let fileProviders = info.itemProviders(for: [UTType.fileURL])
+        guard !trackProviders.isEmpty || !fileProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            if !trackProviders.isEmpty {
+                let payloads = await ExternalDropHelper.extractTrackPayloads(from: trackProviders)
+                if !payloads.isEmpty {
+                    onTrackDrop(payloads)
+                }
+            }
+            if !fileProviders.isEmpty {
+                let urls = await ExternalDropHelper.extractFileURLs(from: fileProviders)
+                if !urls.isEmpty {
+                    await onExternalFileDrop(urls)
+                }
+            }
+        }
         return true
     }
 }

@@ -3,6 +3,7 @@
 
 import SwiftUI
 import GRDB
+import UniformTypeIdentifiers
 
 enum AppTab: Hashable {
     case home
@@ -70,27 +71,20 @@ struct ContentView: View {
                         Label("All Playlists", systemImage: "square.grid.2x2").tag(AppTab.playlists)
                         
                         ForEach(playlistManager.playlists) { pl in
-                            Label(pl.name, systemImage: "music.note.list")
-                                .dropDestination(for: TrackDropPayload.self) { payloads, _ in
-                                    let trackIds = payloads.flatMap { $0.trackIds }
-                                    if !trackIds.isEmpty {
-                                        playlistManager.addTracks(to: pl.id, trackIds: trackIds)
-                                        return true
-                                    }
-                                    return false
-                                }
-                                .contextMenu {
-                                    Button("Open in New Window") {
-                                        openWindow(id: "PlaylistEditor", value: pl.id)
-                                    }
-                                    Button("Delete Playlist", role: .destructive) {
-                                        playlistManager.deletePlaylist(id: pl.id)
-                                        if selectedTab == .playlist(pl.id) {
-                                            selectedTab = .playlists
-                                        }
+                            SidebarPlaylistRow(
+                                playlist: pl,
+                                playlistManager: playlistManager,
+                                onOpenWindow: {
+                                    openWindow(id: "PlaylistEditor", value: pl.id)
+                                },
+                                onDelete: {
+                                    playlistManager.deletePlaylist(id: pl.id)
+                                    if selectedTab == .playlist(pl.id) {
+                                        selectedTab = .playlists
                                     }
                                 }
-                                .tag(AppTab.playlist(pl.id))
+                            )
+                            .tag(AppTab.playlist(pl.id))
                         }
                     }
                 }
@@ -283,5 +277,63 @@ struct ContentView: View {
         default:
             break
         }
+    }
+}
+
+private struct SidebarPlaylistRow: View {
+    let playlist: PlaylistViewModel
+    @ObservedObject var playlistManager: PlaylistManager
+    let onOpenWindow: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        Label(playlist.name, systemImage: "music.note.list")
+            .padding(.vertical, 2)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isDropTargeted ? Color.accentColor.opacity(0.22) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+            )
+            .onDrop(of: [UTType.ytsplayerTrack, UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleDrop(providers: providers)
+            }
+            .contextMenu {
+                Button("Open in New Window", action: onOpenWindow)
+                Button("Delete Playlist", role: .destructive, action: onDelete)
+            }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        let trackProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.ytsplayerTrack.identifier) }
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !trackProviders.isEmpty || !fileProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            if !trackProviders.isEmpty {
+                let payloads = await ExternalDropHelper.extractTrackPayloads(from: trackProviders)
+                let trackIds = payloads.flatMap { $0.trackIds }
+                if !trackIds.isEmpty {
+                    playlistManager.addTracks(to: playlist.id, trackIds: trackIds)
+                }
+            }
+            if !fileProviders.isEmpty {
+                let urls = await ExternalDropHelper.extractFileURLs(from: fileProviders)
+                if !urls.isEmpty {
+                    do {
+                        _ = try await LibraryScanner.shared.importExternalURLsForPlaylist(urls, intoPlaylistId: playlist.id)
+                        playlistManager.refreshPlaylists()
+                    } catch {
+                        print("Failed to import dropped files into playlist \(playlist.id): \(error)")
+                    }
+                }
+            }
+        }
+        return true
     }
 }

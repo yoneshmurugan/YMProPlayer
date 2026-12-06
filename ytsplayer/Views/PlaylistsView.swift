@@ -35,10 +35,34 @@ struct PlaylistsView: View {
                 LazyVGrid(columns: columns, spacing: 24) {
                     SmartPlaylistCard(title: "Favorites", systemImage: "heart.fill", color: .red)
                         .onTapGesture { openWindow(id: "PlaylistEditor", value: Int64(-1)) }
+                        .contextMenu {
+                            Button("Open in New Window") {
+                                openWindow(id: "PlaylistEditor", value: Int64(-1))
+                            }
+                            Button("Shuffle Play") {
+                                shufflePlay(playlistId: -1)
+                            }
+                        }
                     SmartPlaylistCard(title: "Top 50 Heavy Rotation", systemImage: "flame.fill", color: .orange)
                         .onTapGesture { openWindow(id: "PlaylistEditor", value: Int64(-2)) }
+                        .contextMenu {
+                            Button("Open in New Window") {
+                                openWindow(id: "PlaylistEditor", value: Int64(-2))
+                            }
+                            Button("Shuffle Play") {
+                                shufflePlay(playlistId: -2)
+                            }
+                        }
                     SmartPlaylistCard(title: "Hi-Res Audio", systemImage: "waveform", color: .purple)
                         .onTapGesture { openWindow(id: "PlaylistEditor", value: Int64(-3)) }
+                        .contextMenu {
+                            Button("Open in New Window") {
+                                openWindow(id: "PlaylistEditor", value: Int64(-3))
+                            }
+                            Button("Shuffle Play") {
+                                shufflePlay(playlistId: -3)
+                            }
+                        }
                 }
                 
                 Divider().padding(.vertical, 16)
@@ -64,6 +88,9 @@ struct PlaylistsView: View {
                                     Button("Open in New Window") {
                                         openWindow(id: "PlaylistEditor", value: playlist.id)
                                     }
+                                    Button("Shuffle Play") {
+                                        shufflePlay(playlistId: playlist.id)
+                                    }
                                     Button("Delete Playlist", role: .destructive) {
                                         playlistManager.deletePlaylist(id: playlist.id)
                                     }
@@ -80,6 +107,23 @@ struct PlaylistsView: View {
         let name = "New Playlist"
         if let id = playlistManager.createPlaylist(name: name) {
             openWindow(id: "PlaylistEditor", value: id)
+        }
+    }
+
+    private func shufflePlay(playlistId: Int64) {
+        Task {
+            let tracks = await Task.detached(priority: .userInitiated) {
+                let db = AppDatabase.shared
+                switch playlistId {
+                case -1: return (try? db.fetchFavorites()) ?? []
+                case -2: return (try? db.fetchTop50()) ?? []
+                case -3: return (try? db.fetchHiRes()) ?? []
+                default: return (try? db.fetchTracksForPlaylist(playlistId: playlistId)) ?? []
+                }
+            }.value
+            await MainActor.run {
+                AppEnvironment.shared.playbackVM.playShuffled(tracks: tracks)
+            }
         }
     }
 }

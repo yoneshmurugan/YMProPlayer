@@ -5,11 +5,20 @@ import SwiftUI
 
 struct AlbumDetailView: View {
     let album: AlbumViewModel
-    let tracks: [TrackViewModel]
+    let initialTracks: [TrackViewModel]
+    @State private var tracks: [TrackViewModel]
     let playbackVM: PlaybackViewModel
     var onClose: (() -> Void)? = nil
     
     @Environment(\.heroNamespace) private var heroNamespace
+
+    init(album: AlbumViewModel, tracks: [TrackViewModel], playbackVM: PlaybackViewModel, onClose: (() -> Void)? = nil) {
+        self.album = album
+        self.initialTracks = tracks
+        self._tracks = State(initialValue: tracks)
+        self.playbackVM = playbackVM
+        self.onClose = onClose
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -132,13 +141,23 @@ struct AlbumDetailView: View {
                 )
                 .onTapGesture {
                     playbackVM.play(track: track, queue: tracks, startIndex: index, context: .album(albumId: album.id))
-                    onClose?()
                 }
             }
             .listStyle(.plain)
         }
         .frame(minWidth: 300, minHeight: 400)
         .liquidGlassBackground(cornerRadius: 24)
+        .onAppear {
+            tracks = initialTracks
+        }
+        .onChange(of: album.id) { _ in
+            tracks = initialTracks
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
+            if let refreshed = try? AppDatabase.shared.fetchTracks(forAlbumId: album.id) {
+                tracks = refreshed
+            }
+        }
     }
 
     @ViewBuilder
@@ -170,7 +189,6 @@ struct AlbumDetailView: View {
     private func playAll() {
         guard !tracks.isEmpty else { return }
         playbackVM.play(track: tracks[0], queue: tracks, startIndex: 0)
-        onClose?()
     }
 }
 
@@ -316,6 +334,9 @@ struct AlbumTrackRow: View {
         .onHover { isHovered = $0 }
         .onAppear {
             isFavoriteLocal = track.isFavorite
+        }
+        .onChange(of: track.isFavorite) { newValue in
+            isFavoriteLocal = newValue
         }
         .contextMenu {
             Button("Play Next") {

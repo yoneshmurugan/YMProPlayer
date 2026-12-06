@@ -286,15 +286,32 @@ struct LyricsOverlayView: View {
         mdTitle = track.title
         mdArtist = track.artistName ?? ""
         mdAlbum = track.albumTitle ?? ""
+        mdArtworkData = nil
         
-        // Try to fetch full album to get album artist and year
-        if let albumTitle = track.albumTitle, let artistName = track.artistName {
-            if let artistRec = try? database.read({ try ArtistRecord.filter(Column("name") == artistName).fetchOne($0) }),
-               let albumRec = try? database.read({ try AlbumRecord.filter(Column("title") == albumTitle && Column("artistId") == artistRec.id).fetchOne($0) }) {
-                mdAlbumArtist = albumRec.albumArtist ?? ""
-                mdYear = albumRec.year.map { String($0) } ?? ""
+        // Try to fetch full album via the track's own albumId to get album artist and year
+        var resolvedAlbum: AlbumRecord? = nil
+        if track.id > 0 {
+            resolvedAlbum = try? database.read { db in
+                if let trackRec = try TrackRecord.filter(Column("id") == track.id).fetchOne(db),
+                   let albumId = trackRec.albumId {
+                    return try AlbumRecord.filter(Column("id") == albumId).fetchOne(db)
+                }
+                return nil
             }
         }
+        if resolvedAlbum == nil, let albumTitle = track.albumTitle {
+            resolvedAlbum = try? database.read { db in
+                if let artistName = track.artistName,
+                   let artistRec = try ArtistRecord.filter(Column("name") == artistName).fetchOne(db) {
+                    if let album = try AlbumRecord.filter(Column("title") == albumTitle && Column("artistId") == artistRec.id).fetchOne(db) {
+                        return album
+                    }
+                }
+                return try AlbumRecord.filter(Column("title") == albumTitle).fetchOne(db)
+            }
+        }
+        mdAlbumArtist = resolvedAlbum?.albumArtist ?? ""
+        mdYear = resolvedAlbum?.year.map { String($0) } ?? ""
         
         mdTrackNumber = track.trackNumber.map { String($0) } ?? ""
         mdGenre = track.genre ?? ""
@@ -369,33 +386,53 @@ struct LyricsOverlayView: View {
                 }
             }
             
+            var dbUpdateSucceeded = false
+            var refreshedTrack: TrackViewModel? = nil
             if success {
-                // 2. Update local DB
-                do {
-                    try self.database.updateTrackMetadata(
-                        trackId: trackId,
-                        title: title,
-                        artist: artist,
-                        album: album,
-                        albumArtist: albumArtist,
-                        year: Int(year),
-                        trackNumber: Int(trackNumber),
-                        genre: genre.isEmpty ? nil : genre,
-                        composer: composer.isEmpty ? nil : composer,
-                        comment: comment.isEmpty ? nil : comment,
-                        publisher: publisher.isEmpty ? nil : publisher,
-                        isrc: isrc.isEmpty ? nil : isrc,
-                        bpm: bpm > 0 ? Int(bpm) : nil,
-                        artworkCachePath: newArtworkFilename
-                    )
-                } catch {
-                    print("Failed to update database: \(error)")
+                if trackId > 0 {
+                    // 2. Update local DB
+                    do {
+                        try self.database.updateTrackMetadata(
+                            trackId: trackId,
+                            title: title,
+                            artist: artist,
+                            album: album,
+                            albumArtist: albumArtist,
+                            year: Int(year),
+                            trackNumber: Int(trackNumber),
+                            genre: genre.isEmpty ? nil : genre,
+                            composer: composer.isEmpty ? nil : composer,
+                            comment: comment.isEmpty ? nil : comment,
+                            publisher: publisher.isEmpty ? nil : publisher,
+                            isrc: isrc.isEmpty ? nil : isrc,
+                            bpm: bpm > 0 ? Int(bpm) : nil,
+                            artworkCachePath: newArtworkFilename
+                        )
+                        dbUpdateSucceeded = true
+                        refreshedTrack = try self.database.fetchTrack(byId: trackId)
+                    } catch {
+                        print("Failed to update database: \(error)")
+                    }
+                } else {
+                    dbUpdateSucceeded = true
                 }
             }
             
             await MainActor.run {
                 self.isSavingMetadata = false
-                if success {
+                if success && dbUpdateSucceeded {
+                    if let refreshed = refreshedTrack {
+                        if self.playbackVM.currentTrack?.id == trackId {
+                            self.playbackVM.currentTrack = refreshed
+                        }
+                        for idx in self.playbackVM.queue.indices where self.playbackVM.queue[idx].track.id == trackId {
+                            self.playbackVM.queue[idx] = QueueItem(track: refreshed)
+                        }
+                        if refreshed.albumArtworkPath != nil {
+                            self.mdArtworkData = nil
+                        }
+                    }
+                    NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
                     withAnimation { self.showSaveSuccess = true }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                         withAnimation { self.showSaveSuccess = false }

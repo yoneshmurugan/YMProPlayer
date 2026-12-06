@@ -18,6 +18,8 @@
 
 import SwiftUI
 import GRDB
+import UniformTypeIdentifiers
+import AppKit
 
 class HeroState: ObservableObject {
     @Published var selectedAlbum: AlbumViewModel? = nil
@@ -50,6 +52,7 @@ struct DetailContentView: View {
     
     @Namespace private var heroNamespace
     @StateObject private var heroState = HeroState()
+    @State private var isExternalDropTargeted = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -102,6 +105,44 @@ struct DetailContentView: View {
             )
             } // Close ZStack
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if isExternalDropTargeted {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.08))
+                        )
+                        .overlay(
+                            VStack(spacing: 8) {
+                                Image(systemName: "music.note.list")
+                                    .font(.system(size: 36, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text("Drop Audio Files or Folders to Play")
+                                    .font(.system(size: 15, weight: .semibold))
+                                Text("Hold ⌥ Option to replace current queue")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 16)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        )
+                        .padding(12)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: [.fileURL], isTargeted: $isExternalDropTargeted) { providers in
+                let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+                guard !fileProviders.isEmpty else { return false }
+                let optionHeld = NSEvent.modifierFlags.contains(.option)
+                Task { @MainActor in
+                    let urls = await Self.extractFileURLs(from: fileProviders)
+                    guard !urls.isEmpty else { return }
+                    playbackVM.handleExternalDrop(urls: urls, replaceAndPlay: optionHeld)
+                }
+                return true
+            }
             
             // ── Hero Overlay ──
             if let heroAlbum = heroState.selectedAlbum {
@@ -152,6 +193,30 @@ struct DetailContentView: View {
         .background(NowPlayingTouchBar(playbackVM: playbackVM))
         .environment(\.heroNamespace, heroNamespace)
         .environmentObject(heroState)
+    }
+
+    private static func extractFileURLs(from providers: [NSItemProvider]) async -> [URL] {
+        var urls: [URL] = []
+        for provider in providers {
+            let url: URL? = await withCheckedContinuation { continuation in
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    if let url = item as? URL {
+                        continuation.resume(returning: url)
+                    } else if let data = item as? Data,
+                              let url = URL(dataRepresentation: data, relativeTo: nil) ?? String(data: data, encoding: .utf8).flatMap({ URL(string: $0) }) {
+                        continuation.resume(returning: url)
+                    } else if let str = item as? String, let url = URL(string: str) {
+                        continuation.resume(returning: url)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            if let url {
+                urls.append(url)
+            }
+        }
+        return urls
     }
 
     private func mockView(_ title: String) -> some View {

@@ -2,6 +2,7 @@
 // ytsplayerTests
 
 import XCTest
+import CoreAudio
 @testable import YM_Pro
 
 final class PlaybackDefaultsTests: XCTestCase {
@@ -180,6 +181,193 @@ final class PlaybackDefaultsTests: XCTestCase {
             XCTAssertNil(engine.lastLoadError)
             XCTAssertEqual(engine.context.pointee.downsampleRatio, 2)
             XCTAssertEqual(engine.context.pointee.sampleRate, 96_000)
+        }
+    }
+
+    @MainActor
+    func testPlaybackViewModelShuffleToggleAndOrderPreservation() async throws {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 12)
+        vm.play(track: tracks[3], queue: tracks, startIndex: 3)
+
+        XCTAssertFalse(vm.isShuffled)
+        XCTAssertEqual(vm.queueIndex, 3)
+        XCTAssertEqual(vm.queue.map(\.track.id), tracks.map(\.id))
+
+        let activeItemId = vm.queue[3].id
+        vm.toggleShuffle()
+
+        XCTAssertTrue(vm.isShuffled)
+        XCTAssertEqual(vm.queueIndex, 0, "Enabling shuffle must keep active item at index 0")
+        XCTAssertEqual(vm.queue.first?.id, activeItemId)
+        XCTAssertEqual(vm.unshuffledQueue.map(\.track.id), tracks.map(\.id), "Original queue order must be preserved")
+        XCTAssertEqual(Set(vm.queue.map(\.id)), Set(vm.unshuffledQueue.map(\.id)))
+
+        vm.toggleShuffle()
+
+        XCTAssertFalse(vm.isShuffled)
+        XCTAssertTrue(vm.unshuffledQueue.isEmpty)
+        XCTAssertEqual(vm.queue.map(\.track.id), tracks.map(\.id), "Disabling shuffle must restore original order")
+        XCTAssertEqual(vm.queueIndex, 3, "queueIndex must realign to active item on unshuffle")
+        XCTAssertEqual(vm.queue[vm.queueIndex].id, activeItemId)
+    }
+
+    @MainActor
+    func testPlaybackViewModelPlayShuffled() {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 10)
+        vm.playShuffled(tracks: tracks)
+
+        XCTAssertTrue(vm.isShuffled)
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.queue.count, tracks.count)
+        XCTAssertEqual(vm.unshuffledQueue.map(\.track.id), tracks.map(\.id))
+        XCTAssertEqual(Set(vm.queue.map(\.track.id)), Set(tracks.map(\.id)))
+
+        let activeItemId = vm.queue[0].id
+        vm.toggleShuffle()
+        XCTAssertFalse(vm.isShuffled)
+        XCTAssertEqual(vm.queue.map(\.track.id), tracks.map(\.id))
+        XCTAssertEqual(vm.queue[vm.queueIndex].id, activeItemId)
+    }
+
+    @MainActor
+    func testPlaybackViewModelRemoveFromQueueAndClearQueue() {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 5)
+        vm.play(track: tracks[2], queue: tracks, startIndex: 2)
+        XCTAssertEqual(vm.queueIndex, 2)
+
+        // Remove item before active index -> queueIndex decrements
+        let firstItemId = vm.queue[0].id
+        vm.removeFromQueue(itemId: firstItemId)
+        XCTAssertEqual(vm.queue.count, 4)
+        XCTAssertEqual(vm.queueIndex, 1)
+        XCTAssertEqual(vm.queue[vm.queueIndex].track.id, tracks[2].id)
+
+        // Remove item after active index -> queueIndex stays unchanged
+        vm.removeFromQueue(at: 3)
+        XCTAssertEqual(vm.queue.count, 3)
+        XCTAssertEqual(vm.queueIndex, 1)
+
+        // Removing while shuffled also removes from unshuffledQueue
+        vm.toggleShuffle()
+        XCTAssertEqual(vm.queue.count, 3)
+        XCTAssertEqual(vm.unshuffledQueue.count, 3)
+        let trailingId = vm.queue[2].id
+        vm.removeFromQueue(itemId: trailingId)
+        XCTAssertEqual(vm.queue.count, 2)
+        XCTAssertEqual(vm.unshuffledQueue.count, 2)
+        XCTAssertFalse(vm.unshuffledQueue.contains(where: { $0.id == trailingId }))
+
+        // Clear queue resets everything cleanly
+        vm.clearQueue()
+        XCTAssertTrue(vm.queue.isEmpty)
+        XCTAssertTrue(vm.unshuffledQueue.isEmpty)
+        XCTAssertFalse(vm.isShuffled)
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertNil(vm.currentTrack)
+        XCTAssertFalse(vm.isPlaying)
+    }
+
+    func testRenderCallbackHandlesNonInterleavedAndMultiChannelBuffers() {
+        let ctx = AudioEngineContext_Create(1024)!
+        defer { AudioEngineContext_Destroy(ctx) }
+
+        AEC_SetIsPlaying(ctx, true)
+        AEC_SetIsBitPerfect(ctx, true)
+
+        let frames = 4
+        var inputStereo: [Float] = [
+            0.25, -0.5,
+            0.50, -0.25,
+            0.75, -0.125,
+            1.00,  0.125
+        ]
+        let written = RingBuffer_Write(ctx.pointee.ringBuffer, &inputStereo, frames)
+        XCTAssertEqual(written, frames)
+
+        // Multi-buffer non-interleaved 4-channel output (e.g. multi-channel USB DAC)
+        let ablPtr = AudioBufferList.allocate(maximumBuffers: 4)
+        defer { free(ablPtr.unsafeMutablePointer) }
+
+        var ch0 = [Float](repeating: 99, count: frames)
+        var ch1 = [Float](repeating: 99, count: frames)
+        var ch2 = [Float](repeating: 99, count: frames)
+        var ch3 = [Float](repeating: 99, count: frames)
+
+        let byteSize = UInt32(frames * MemoryLayout<Float>.size)
+        ch0.withUnsafeMutableBytes { p0 in
+            ch1.withUnsafeMutableBytes { p1 in
+                ch2.withUnsafeMutableBytes { p2 in
+                    ch3.withUnsafeMutableBytes { p3 in
+                        ablPtr[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: p0.baseAddress)
+                        ablPtr[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: p1.baseAddress)
+                        ablPtr[2] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: p2.baseAddress)
+                        ablPtr[3] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: p3.baseAddress)
+
+                        var now = AudioTimeStamp()
+                        let status = AudioDevice_RenderCallback(0, &now, nil, nil, ablPtr.unsafeMutablePointer, &now, ctx)
+                        XCTAssertEqual(status, noErr)
+                    }
+                }
+            }
+        }
+
+        XCTAssertEqual(ch0, [0.25, 0.50, 0.75, 1.00])
+        XCTAssertEqual(ch1, [-0.5, -0.25, -0.125, 0.125])
+        XCTAssertEqual(ch2, [0, 0, 0, 0], "Unused non-interleaved channel 2 must be zeroed")
+        XCTAssertEqual(ch3, [0, 0, 0, 0], "Unused non-interleaved channel 3 must be zeroed")
+    }
+
+    private static func makeTestTracks(count: Int) -> [TrackViewModel] {
+        (1...count).map { idx in
+            TrackViewModel(
+                id: Int64(idx),
+                filePath: "/nonexistent/test_track_\(idx).flac",
+                title: "Track \(idx)",
+                trackNumber: idx,
+                discNumber: 1,
+                duration: 180.0 + Double(idx),
+                sampleRate: 44_100,
+                bitDepth: 16,
+                artistName: "Artist",
+                albumTitle: "Album",
+                albumArtworkPath: nil,
+                lyrics: nil,
+                fileSize: 10_000_000,
+                bitrate: 900_000,
+                channels: 2,
+                playCount: 0,
+                isFavorite: false,
+                genre: nil,
+                composer: nil,
+                comment: nil,
+                publisher: nil,
+                isrc: nil,
+                bpm: nil
+            )
         }
     }
 

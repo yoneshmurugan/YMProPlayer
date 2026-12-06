@@ -306,6 +306,209 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(extractedLyrics, "Line 1\nLine 2")
     }
 
+    @MainActor
+    func testUpdateTrackMetadataCleansOrphansAndKeepsAlbumsPopulated() async throws {
+        let folderA = tempDir.appendingPathComponent("FolderA", isDirectory: true)
+        let folderB = tempDir.appendingPathComponent("FolderB", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folderB, withIntermediateDirectories: true)
+
+        let soloURL = folderA.appendingPathComponent("Solo.wav")
+        let duo1URL = folderB.appendingPathComponent("Duo1.wav")
+        let duo2URL = folderB.appendingPathComponent("Duo2.wav")
+
+        try Self.writeWAVWithID3Tag(
+            at: soloURL, sampleRate: 44100, bitsPerSample: 16, durationSeconds: 0.2,
+            title: "Solo Original", artist: "Old Solo Artist", album: "Old Solo Album", year: 2019
+        )
+        try Self.writeWAVWithID3Tag(
+            at: duo1URL, sampleRate: 48000, bitsPerSample: 24, durationSeconds: 0.25,
+            title: "Duo One", artist: "Old Duo Artist", album: "Old Duo Album", year: 2020
+        )
+        try Self.writeWAVWithID3Tag(
+            at: duo2URL, sampleRate: 48000, bitsPerSample: 24, durationSeconds: 0.3,
+            title: "Duo Two", artist: "Old Duo Artist", album: "Old Duo Album", year: 2020
+        )
+
+        let scanner = LibraryScanner(db: db)
+        await scanner.scan(folders: [folderA, folderB])
+        XCTAssertEqual(try db.countAllTracks(), 3)
+
+        // Verify fetchTracksTotals unfiltered and filtered
+        let allTotals = try db.fetchTracksTotals()
+        XCTAssertEqual(allTotals.count, 3)
+        XCTAssertGreaterThan(allTotals.duration, 0.5)
+        XCTAssertGreaterThan(allTotals.size, 0)
+
+        let folderATotals = try db.fetchTracksTotals(filterPath: folderA.path)
+        XCTAssertEqual(folderATotals.count, 1)
+        XCTAssertLessThan(folderATotals.size, allTotals.size)
+
+        // 1. Edit the solo-album track to a new artist & album -> old album & artist must be pruned,
+        // and the updated album must remain populated and fetchable via fetchTracks(forAlbumId:).
+        let soloTrack = try XCTUnwrap(try db.fetchTrack(byPath: soloURL.path))
+        try db.updateTrackMetadata(
+            trackId: soloTrack.id,
+            title: "Solo Renamed",
+            artist: "New Solo Artist",
+            album: "New Solo Album",
+            albumArtist: "",
+            year: 2025,
+            trackNumber: 3,
+            genre: "Ambient",
+            composer: "Composer X",
+            comment: "Updated note",
+            publisher: "Label Y",
+            isrc: "USRC12345678",
+            bpm: 120,
+            artworkCachePath: nil
+        )
+
+        let albumsAfterSoloEdit = try db.fetchAlbumViewModels()
+        XCTAssertFalse(albumsAfterSoloEdit.contains(where: { $0.title == "Old Solo Album" }))
+        let newSoloAlbum = try XCTUnwrap(albumsAfterSoloEdit.first(where: { $0.title == "New Solo Album" }))
+        XCTAssertEqual(newSoloAlbum.trackCount, 1)
+        XCTAssertEqual(newSoloAlbum.artistName, "New Solo Artist")
+        XCTAssertEqual(newSoloAlbum.year, 2025)
+
+        let newSoloAlbumTracks = try db.fetchTracks(forAlbumId: newSoloAlbum.id)
+        XCTAssertEqual(newSoloAlbumTracks.count, 1)
+        XCTAssertEqual(newSoloAlbumTracks[0].title, "Solo Renamed")
+        XCTAssertEqual(newSoloAlbumTracks[0].genre, "Ambient")
+        XCTAssertEqual(newSoloAlbumTracks[0].composer, "Composer X")
+        XCTAssertEqual(newSoloAlbumTracks[0].bpm, 120)
+
+        let orphanSoloCounts = try await db.read { dbConn in
+            (
+                albums: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM albums WHERE title = 'Old Solo Album'") ?? -1,
+                artists: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM artists WHERE name = 'Old Solo Artist'") ?? -1
+            )
+        }
+        XCTAssertEqual(orphanSoloCounts.albums, 0)
+        XCTAssertEqual(orphanSoloCounts.artists, 0)
+
+        // 2. Edit first track of 2-track album -> old album stays with 1 track, new album gets 1 track.
+        let duo1 = try XCTUnwrap(try db.fetchTrack(byPath: duo1URL.path))
+        let duo2 = try XCTUnwrap(try db.fetchTrack(byPath: duo2URL.path))
+
+        try db.updateTrackMetadata(
+            trackId: duo1.id,
+            title: "Duo One Moved",
+            artist: "New Duo Artist",
+            album: "New Duo Album",
+            albumArtist: "New Duo Artist",
+            year: 2026,
+            trackNumber: 1,
+            genre: nil, composer: nil, comment: nil, publisher: nil, isrc: nil, bpm: nil,
+            artworkCachePath: nil
+        )
+
+        let albumsAfterFirstMove = try db.fetchAlbumViewModels()
+        let remainingOldDuo = try XCTUnwrap(albumsAfterFirstMove.first(where: { $0.title == "Old Duo Album" }))
+        let createdNewDuo = try XCTUnwrap(albumsAfterFirstMove.first(where: { $0.title == "New Duo Album" }))
+        XCTAssertEqual(remainingOldDuo.trackCount, 1)
+        XCTAssertEqual(createdNewDuo.trackCount, 1)
+        XCTAssertEqual(try db.fetchTracks(forAlbumId: remainingOldDuo.id).map(\.id), [duo2.id])
+        XCTAssertEqual(try db.fetchTracks(forAlbumId: createdNewDuo.id).map(\.id), [duo1.id])
+
+        // Move second track too -> Old Duo Album & Old Duo Artist are now orphaned and pruned
+        try db.updateTrackMetadata(
+            trackId: duo2.id,
+            title: "Duo Two Moved",
+            artist: "New Duo Artist",
+            album: "New Duo Album",
+            albumArtist: "New Duo Artist",
+            year: 2026,
+            trackNumber: 2,
+            genre: nil, composer: nil, comment: nil, publisher: nil, isrc: nil, bpm: nil,
+            artworkCachePath: nil
+        )
+
+        let albumsFinal = try db.fetchAlbumViewModels()
+        XCTAssertFalse(albumsFinal.contains(where: { $0.title == "Old Duo Album" }))
+        let finalNewDuo = try XCTUnwrap(albumsFinal.first(where: { $0.title == "New Duo Album" }))
+        XCTAssertEqual(finalNewDuo.trackCount, 2)
+        XCTAssertEqual(try db.fetchTracks(forAlbumId: finalNewDuo.id).count, 2)
+
+        let orphanDuoCounts = try await db.read { dbConn in
+            (
+                albums: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM albums WHERE title = 'Old Duo Album'") ?? -1,
+                artists: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM artists WHERE name = 'Old Duo Artist'") ?? -1
+            )
+        }
+        XCTAssertEqual(orphanDuoCounts.albums, 0)
+        XCTAssertEqual(orphanDuoCounts.artists, 0)
+    }
+
+    func testExpandAudioURLsNaturalSortRecursiveAndDeduplication() throws {
+        let root = tempDir.appendingPathComponent("DropRoot", isDirectory: true)
+        let nested = root.appendingPathComponent("Disc 1", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+
+        let track10 = nested.appendingPathComponent("Track 10.wav")
+        let track2 = nested.appendingPathComponent("Track 2.wav")
+        let track1 = nested.appendingPathComponent("Track 1.wav")
+        let hidden = nested.appendingPathComponent(".hidden.wav")
+        let nonAudio = nested.appendingPathComponent("readme.txt")
+
+        for url in [track10, track2, track1, hidden] {
+            try Self.writePlainPCMWAV(at: url, sampleRate: 44100, bitsPerSample: 16, durationSeconds: 0.05)
+        }
+        try "ignore".write(to: nonAudio, atomically: true, encoding: .utf8)
+
+        // Pass both parent folder and a duplicate child URL
+        let expanded = LibraryScanner.expandAudioURLs(from: [root, track2])
+        XCTAssertEqual(
+            expanded.map(\.lastPathComponent),
+            ["Track 1.wav", "Track 2.wav", "Track 10.wav"],
+            "expandAudioURLs must recursively scan, skip hidden/non-audio files, deduplicate, and natural-sort"
+        )
+    }
+
+    @MainActor
+    func testExtractTracksEphemeralNegativeIDsAndZeroDBWrites() async throws {
+        let dropDir = tempDir.appendingPathComponent("EphemeralDrop", isDirectory: true)
+        try FileManager.default.createDirectory(at: dropDir, withIntermediateDirectories: true)
+
+        let url1 = dropDir.appendingPathComponent("01 First.wav")
+        let url2 = dropDir.appendingPathComponent("02 Second.wav")
+        try Self.writeWAVWithID3Tag(
+            at: url1, sampleRate: 48000, bitsPerSample: 24, durationSeconds: 0.1,
+            title: "Ephemeral One", artist: "Temp Artist", album: "Temp Album", year: 2025
+        )
+        try Self.writeWAVWithID3Tag(
+            at: url2, sampleRate: 96000, bitsPerSample: 24, durationSeconds: 0.1,
+            title: "Ephemeral Two", artist: "Temp Artist", album: "Temp Album", year: 2025
+        )
+
+        let scanner = LibraryScanner(db: db)
+        let result = await scanner.extractTracks(from: [dropDir])
+        defer {
+            for scoped in result.scopedURLs {
+                scoped.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        XCTAssertEqual(result.tracks.count, 2)
+        XCTAssertTrue(result.tracks.allSatisfy { $0.id < 0 }, "Ephemeral tracks must carry negative IDs")
+        XCTAssertEqual(Set(result.tracks.map(\.id)).count, 2, "Ephemeral track IDs must be unique")
+        XCTAssertEqual(result.tracks.map(\.title), ["Ephemeral One", "Ephemeral Two"])
+        XCTAssertEqual(result.tracks[0].sampleRate, 48000)
+        XCTAssertEqual(result.tracks[1].sampleRate, 96000)
+
+        // Zero SQLite writes must occur
+        let counts = try await db.read { dbConn in
+            (
+                tracks: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM tracks") ?? -1,
+                albums: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM albums") ?? -1,
+                artists: try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM artists") ?? -1
+            )
+        }
+        XCTAssertEqual(counts.tracks, 0)
+        XCTAssertEqual(counts.albums, 0)
+        XCTAssertEqual(counts.artists, 0)
+    }
+
     // MARK: - Test Schema & Fixture Helpers
 
     private static func createAppSchema(in pool: DatabasePool) throws {

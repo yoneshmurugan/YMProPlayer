@@ -13,8 +13,23 @@ import CoreMedia
 
 public let supportedAudioExtensions: Set<String> = ["flac", "mp3", "wav", "m4a", "aac", "alac"]
 
+private enum EphemeralTrackIDGenerator {
+    private static let lock = NSLock()
+    private static var nextId: Int64 = -1
+
+    static func next() -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = nextId
+        nextId -= 1
+        return id
+    }
+}
+
 @MainActor
 final class LibraryScanner: ObservableObject {
+    static let shared = LibraryScanner(db: AppDatabase.shared)
+
     @Published var isScanning: Bool = false
     @Published var progress: Double = 0.0          // 0.0 – 1.0
     @Published var scannedCount: Int = 0
@@ -25,6 +40,9 @@ final class LibraryScanner: ObservableObject {
     private let cacheDir: URL?
     private var scanTask: Task<Void, Never>?
     private var activeScanID: UUID?
+    private var retainedPlaylistScopedURLs: [URL] = []
+
+    private nonisolated static let externalSecurityBookmarksKey = "externalSecurityBookmarks"
 
     init(db: DatabasePool) {
         self.db = db
@@ -146,6 +164,231 @@ final class LibraryScanner: ObservableObject {
         let accessedFolders = Self.startSecurityScope(for: folders)
         defer { Self.stopSecurityScope(for: accessedFolders) }
         return await pruneMissingFilesInternal(in: folders)
+    }
+
+    // MARK: - External File/Folder Drops (Colibri-style)
+
+    /// Expands dropped file and folder URLs into naturally sorted, deduplicated supported audio URLs.
+    nonisolated static func expandAudioURLs(from urls: [URL]) -> [URL] {
+        expandAudioURLsInternal(from: urls, manageSecurityScope: true)
+    }
+
+    private nonisolated static func expandAudioURLsInternal(
+        from urls: [URL],
+        manageSecurityScope: Bool
+    ) -> [URL] {
+        let accessed = manageSecurityScope ? startSecurityScope(for: urls) : []
+        defer {
+            if manageSecurityScope {
+                stopSecurityScope(for: accessed)
+            }
+        }
+
+        let fm = FileManager.default
+        var collected: [URL] = []
+
+        func appendIfSupported(_ fileURL: URL) {
+            let name = fileURL.lastPathComponent
+            guard !name.hasPrefix("."),
+                  supportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) else {
+                return
+            }
+            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
+            if values?.isDirectory == true { return }
+            collected.append(fileURL.standardizedFileURL)
+        }
+
+        for rawURL in urls {
+            let url = rawURL.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                continue
+            }
+
+            if isDir.boolValue {
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) {
+                    while let next = enumerator.nextObject() as? URL {
+                        appendIfSupported(next)
+                    }
+                }
+            } else {
+                appendIfSupported(url)
+            }
+        }
+
+        collected.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        var deduplicated: [URL] = []
+        var seenPaths = Set<String>()
+        deduplicated.reserveCapacity(collected.count)
+        for url in collected {
+            if seenPaths.insert(url.path).inserted {
+                deduplicated.append(url)
+            }
+        }
+        return deduplicated
+    }
+
+    private nonisolated static func nextEphemeralTrackId() -> Int64 {
+        EphemeralTrackIDGenerator.next()
+    }
+
+    /// Extracts TrackViewModels for ephemeral playback (negative unique IDs, zero SQLite writes).
+    /// Returns the extracted tracks along with any security-scoped URLs started for caller retention.
+    func extractTracks(from urls: [URL]) async -> (tracks: [TrackViewModel], scopedURLs: [URL]) {
+        let scopedURLs = Self.startSecurityScope(for: urls)
+        let cacheDir = self.cacheDir
+
+        let tracks = await Task.detached(priority: .userInitiated) { () -> [TrackViewModel] in
+            let audioURLs = Self.expandAudioURLsInternal(from: urls, manageSecurityScope: false)
+            guard !audioURLs.isEmpty else { return [] }
+
+            var result: [TrackViewModel] = []
+            result.reserveCapacity(audioURLs.count)
+
+            for url in audioURLs {
+                if Task.isCancelled { break }
+                guard let (artistRec, albumRec, trackRec) = await Self.extractRecord(for: url, cacheDir: cacheDir) else {
+                    continue
+                }
+                let track = TrackViewModel(
+                    id: Self.nextEphemeralTrackId(),
+                    filePath: trackRec.filePath,
+                    title: trackRec.title,
+                    trackNumber: trackRec.trackNumber,
+                    discNumber: trackRec.discNumber,
+                    duration: trackRec.duration,
+                    sampleRate: trackRec.sampleRate,
+                    bitDepth: trackRec.bitDepth,
+                    artistName: artistRec.name,
+                    albumTitle: albumRec.title,
+                    albumArtworkPath: albumRec.artworkCachePath,
+                    lyrics: trackRec.lyrics,
+                    fileSize: trackRec.fileSize,
+                    bitrate: trackRec.bitrate,
+                    channels: trackRec.channels,
+                    playCount: 0,
+                    isFavorite: false,
+                    genre: trackRec.genre,
+                    composer: trackRec.composer,
+                    comment: trackRec.comment,
+                    publisher: trackRec.publisher,
+                    isrc: trackRec.isrc,
+                    bpm: trackRec.bpm
+                )
+                result.append(track)
+            }
+            return result
+        }.value
+
+        return (tracks: tracks, scopedURLs: scopedURLs)
+    }
+
+    /// Imports external audio files/folders into the library DB and adds them to the given playlist.
+    @discardableResult
+    func importExternalURLsForPlaylist(_ urls: [URL], intoPlaylistId playlistId: Int64) async throws -> Int {
+        let accessed = Self.startSecurityScope(for: urls)
+        var existingPaths = Set(retainedPlaylistScopedURLs.map { $0.standardizedFileURL.path })
+        for url in accessed {
+            let path = url.standardizedFileURL.path
+            if existingPaths.insert(path).inserted {
+                retainedPlaylistScopedURLs.append(url)
+            }
+        }
+        Self.saveExternalSecurityBookmarks(for: urls)
+
+        let cacheDir = self.cacheDir
+        let db = self.db
+
+        let importedCount = try await Task.detached(priority: .utility) { () -> Int in
+            let audioURLs = Self.expandAudioURLsInternal(from: urls, manageSecurityScope: false)
+            guard !audioURLs.isEmpty else { return 0 }
+
+            var records: [(ArtistRecord, AlbumRecord, TrackRecord)] = []
+            records.reserveCapacity(audioURLs.count)
+            for url in audioURLs {
+                if Task.isCancelled { break }
+                if let record = await Self.extractRecord(for: url, cacheDir: cacheDir) {
+                    records.append(record)
+                }
+            }
+            guard !records.isEmpty else { return 0 }
+
+            var importedTrackIds: [Int64] = []
+            importedTrackIds.reserveCapacity(records.count)
+
+            try await db.write { dbConn in
+                for (artistRec, albumRec, trackRec) in records {
+                    try Self.upsertTrackRecord(
+                        in: dbConn,
+                        artistRec: artistRec,
+                        albumRec: albumRec,
+                        trackRec: trackRec,
+                        overwriteAlbumArtwork: false
+                    )
+                    if let trackId = try Int64.fetchOne(
+                        dbConn,
+                        sql: "SELECT id FROM tracks WHERE filePath = ?",
+                        arguments: [trackRec.filePath]
+                    ) {
+                        importedTrackIds.append(trackId)
+                    }
+                }
+            }
+
+            if playlistId >= 0 && !importedTrackIds.isEmpty {
+                try db.addTracksToPlaylist(playlistId: playlistId, trackIds: importedTrackIds)
+            }
+
+            return importedTrackIds.count
+        }.value
+
+        if importedCount > 0 {
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+        }
+        return importedCount
+    }
+
+    private nonisolated static func saveExternalSecurityBookmarks(for urls: [URL]) {
+        var bookmarks = (UserDefaults.standard.dictionary(forKey: externalSecurityBookmarksKey) as? [String: Data]) ?? [:]
+        var changed = false
+        for rawURL in urls {
+            let url = rawURL.standardizedFileURL
+            if let data = try? url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                bookmarks[url.path] = data
+                changed = true
+            }
+        }
+        if changed {
+            UserDefaults.standard.set(bookmarks, forKey: externalSecurityBookmarksKey)
+        }
+    }
+
+    nonisolated static func restoreExternalSecurityBookmarks() -> [URL] {
+        guard let bookmarks = UserDefaults.standard.dictionary(forKey: externalSecurityBookmarksKey) as? [String: Data] else {
+            return []
+        }
+        var restored: [URL] = []
+        for (_, data) in bookmarks {
+            var isStale = false
+            if let url = try? URL(
+                resolvingBookmarkData: data,
+                options: .withSecurityScope,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ), url.startAccessingSecurityScopedResource() {
+                restored.append(url)
+            }
+        }
+        return restored
     }
 
     // MARK: - Incremental Scan & Stability

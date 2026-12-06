@@ -17,8 +17,13 @@ enum PlaybackContext: Equatable {
 }
 
 struct QueueItem: Identifiable, Equatable {
-    let id = UUID()
+    let id: UUID
     let track: TrackViewModel
+
+    init(id: UUID = UUID(), track: TrackViewModel) {
+        self.id = id
+        self.track = track
+    }
     
     static func == (lhs: QueueItem, rhs: QueueItem) -> Bool {
         return lhs.id == rhs.id
@@ -37,9 +42,13 @@ final class PlaybackViewModel: ObservableObject {
     @Published var currentTrack: TrackViewModel?
     @Published var queue: [QueueItem]       = []
     @Published var queueIndex: Int          = 0
+    @Published var isShuffled: Bool         = false
     @Published var isBuffering: Bool        = false
     @Published var isScrubbing: Bool        = false
     @Published var errorMessage: String?
+
+    private(set) var unshuffledQueue: [QueueItem] = []
+    private var retainedExternalScopedURLs: [URL] = []
     
     @Published var currentContext: PlaybackContext = .none
     var onQueueEnded: (() -> Void)?
@@ -211,6 +220,13 @@ final class PlaybackViewModel: ObservableObject {
     private var pendingResumeSampleRate: UInt32 = 0
     private var needsDeviceReloadOnResume: Bool = false
     private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+
+    deinit {
+        for url in retainedExternalScopedURLs {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
 
     init(halEngine: CoreAudioHALEngine, db: DatabasePool? = nil) {
         self.halEngine = halEngine
@@ -254,23 +270,301 @@ final class PlaybackViewModel: ObservableObject {
     // MARK: - Transport
 
     func play(track: TrackViewModel, queue: [TrackViewModel], startIndex: Int, context: PlaybackContext = .none) {
-        self.queue      = queue.map { QueueItem(track: $0) }
-        self.queueIndex = startIndex
+        let isSameQueue = queue.count == self.queue.count
+            && zip(queue, self.queue).allSatisfy { $0.id == $1.track.id && $0.filePath == $1.track.filePath }
+            && self.queue.indices.contains(startIndex)
+        if isSameQueue {
+            startLoadingTrack(self.queue[startIndex].track, at: startIndex, context: context)
+            return
+        }
+
+        isShuffled = false
+        unshuffledQueue = []
+        let items = queue.map { QueueItem(track: $0) }
+        playQueueItems(items, startIndex: startIndex, context: context, trackOverride: track)
+    }
+
+    private func playQueueItems(
+        _ items: [QueueItem],
+        startIndex: Int,
+        context: PlaybackContext = .none,
+        trackOverride: TrackViewModel? = nil
+    ) {
+        self.queue = items
+        guard items.indices.contains(startIndex) || trackOverride != nil else { return }
+        let targetTrack = trackOverride ?? items[startIndex].track
+        if items.allSatisfy({ $0.track.id > 0 }) && !retainedExternalScopedURLs.isEmpty {
+            halEngine.stopAndResetForClearQueue()
+            releaseExternalScopedURLs()
+        }
+        startLoadingTrack(targetTrack, at: startIndex, context: context)
+    }
+
+    private func startLoadingTrack(_ track: TrackViewModel, at index: Int, context: PlaybackContext) {
+        self.queueIndex = index
         self.currentContext = context
         pendingResumeFrame = nil
         pendingResumeSampleRate = 0
         needsDeviceReloadOnResume = false
+        loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = Task { await loadAndPlay(track: track) }
     }
     
     // MARK: - Queue Management
+
+    private static func fisherYatesShuffled<T>(_ items: [T]) -> [T] {
+        var copy = items
+        guard copy.count > 1 else { return copy }
+        for i in stride(from: copy.count - 1, through: 1, by: -1) {
+            let j = Int.random(in: 0...i)
+            if i != j {
+                copy.swapAt(i, j)
+            }
+        }
+        return copy
+    }
+
+    private func refreshGaplessScheduling() {
+        gaplessTrackEnqueued = false
+        guard isPlaying,
+              !isScrubbing,
+              UserDefaults.standard.bool(forKey: "isGaplessEnabled"),
+              playbackProgress > 0.95 else {
+            return
+        }
+        let nextIndex = queueIndex + 1
+        if nextIndex < queue.count {
+            let next = queue[nextIndex].track
+            if next.sampleRate == currentSampleRate {
+                halEngine.enqueueNextTrack(filePath: next.filePath)
+                gaplessTrackEnqueued = true
+            }
+        }
+    }
+
+    private func releaseExternalScopedURLs() {
+        for url in retainedExternalScopedURLs {
+            url.stopAccessingSecurityScopedResource()
+        }
+        retainedExternalScopedURLs = []
+    }
+
+    private func isCoveredByRetainedExternalScope(_ path: String) -> Bool {
+        retainedExternalScopedURLs.contains { scopedURL in
+            let base = scopedURL.path
+            let prefix = base.hasSuffix("/") ? base : base + "/"
+            return path == base || path.hasPrefix(prefix)
+        }
+    }
+
+    @MainActor
+    func toggleShuffle() {
+        isShuffled.toggle()
+        if isShuffled {
+            unshuffledQueue = queue
+            if !queue.isEmpty {
+                if queue.indices.contains(queueIndex) {
+                    let activeItem = queue[queueIndex]
+                    var remaining = queue
+                    remaining.remove(at: queueIndex)
+                    queue = [activeItem] + Self.fisherYatesShuffled(remaining)
+                    queueIndex = 0
+                } else {
+                    queue = Self.fisherYatesShuffled(queue)
+                    queueIndex = 0
+                }
+            } else {
+                queueIndex = 0
+            }
+        } else {
+            if !unshuffledQueue.isEmpty {
+                let activeItemId = queue.indices.contains(queueIndex) ? queue[queueIndex].id : nil
+                let activeTrack = currentTrack
+                queue = unshuffledQueue
+                unshuffledQueue = []
+                if let activeItemId, let alignedIndex = queue.firstIndex(where: { $0.id == activeItemId }) {
+                    queueIndex = alignedIndex
+                } else if let activeTrack,
+                          let alignedIndex = queue.firstIndex(where: {
+                              $0.track.id == activeTrack.id && $0.track.filePath == activeTrack.filePath
+                          }) {
+                    queueIndex = alignedIndex
+                } else {
+                    queueIndex = min(queueIndex, max(0, queue.count - 1))
+                }
+            }
+        }
+        refreshGaplessScheduling()
+    }
+
+    @MainActor
+    func playShuffled(tracks: [TrackViewModel]) {
+        guard !tracks.isEmpty else { return }
+        let originalItems = tracks.map { QueueItem(track: $0) }
+        let shuffledItems = Self.fisherYatesShuffled(originalItems)
+        unshuffledQueue = originalItems
+        isShuffled = true
+        playQueueItems(shuffledItems, startIndex: 0, context: .none)
+    }
+
+    @MainActor
+    func handleExternalDrop(urls: [URL], replaceAndPlay: Bool) {
+        guard !urls.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            await self?.handleExternalDropAsync(urls: urls, replaceAndPlay: replaceAndPlay)
+        }
+    }
+
+    @MainActor
+    private func handleExternalDropAsync(urls: [URL], replaceAndPlay: Bool) async {
+        guard !urls.isEmpty else { return }
+        let result = await LibraryScanner.shared.extractTracks(from: urls)
+        guard !result.tracks.isEmpty else {
+            for url in result.scopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+            return
+        }
+
+        let shouldReplace = replaceAndPlay || currentTrack == nil || queue.isEmpty
+        if shouldReplace {
+            loadGeneration &+= 1
+            loadTask?.cancel()
+            loadTask = nil
+            halEngine.stopAndResetForClearQueue()
+            releaseExternalScopedURLs()
+            retainedExternalScopedURLs = result.scopedURLs
+            isShuffled = false
+            unshuffledQueue = []
+            let items = result.tracks.map { QueueItem(track: $0) }
+            playQueueItems(items, startIndex: 0, context: .none)
+        } else {
+            retainedExternalScopedURLs.append(contentsOf: result.scopedURLs)
+            let newItems = result.tracks.map { QueueItem(track: $0) }
+            queue.append(contentsOf: newItems)
+            if isShuffled {
+                unshuffledQueue.append(contentsOf: newItems)
+            }
+            refreshGaplessScheduling()
+        }
+    }
+
+    @MainActor
+    func removeFromQueue(itemId: UUID) {
+        guard let index = queue.firstIndex(where: { $0.id == itemId }) else { return }
+        removeFromQueue(at: index)
+    }
+
+    @MainActor
+    func removeFromQueue(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        let wasPlayingOrBuffering = isPlaying || isBuffering
+        let removedItem = queue.remove(at: index)
+        if isShuffled {
+            unshuffledQueue.removeAll { $0.id == removedItem.id }
+        }
+
+        if queue.isEmpty {
+            clearQueue()
+            return
+        }
+
+        if index < queueIndex {
+            queueIndex -= 1
+            refreshGaplessScheduling()
+        } else if index > queueIndex {
+            refreshGaplessScheduling()
+        } else {
+            // Removing the active item
+            if index < queue.count {
+                if wasPlayingOrBuffering {
+                    startLoadingTrack(queue[index].track, at: index, context: currentContext)
+                } else {
+                    loadGeneration &+= 1
+                    loadTask?.cancel()
+                    loadTask = nil
+                    halEngine.stopAndResetForClearQueue()
+                    isPlaying = false
+                    isBuffering = false
+                    gaplessTrackEnqueued = false
+                    pendingResumeFrame = nil
+                    pendingResumeSampleRate = 0
+                    needsDeviceReloadOnResume = true
+                    queueIndex = index
+                    let nextTrack = queue[index].track
+                    currentTrack = nextTrack
+                    currentSampleRate = nextTrack.sampleRate
+                    currentBitDepth = nextTrack.bitDepth
+                    playbackProgress = 0.0
+                    currentTimeString = "0:00"
+                    totalTimeString = formatTime(nextTrack.duration)
+                    updateNowPlayingInfo()
+                }
+            } else {
+                loadGeneration &+= 1
+                loadTask?.cancel()
+                loadTask = nil
+                halEngine.stopAndResetForClearQueue()
+                isPlaying = false
+                isBuffering = false
+                gaplessTrackEnqueued = false
+                pendingResumeFrame = nil
+                pendingResumeSampleRate = 0
+                needsDeviceReloadOnResume = false
+                currentTrack = nil
+                playbackProgress = 0.0
+                currentTimeString = "0:00"
+                totalTimeString = "0:00"
+                currentSampleRate = 0
+                currentBitDepth = 0
+                queueIndex = max(0, queue.count - 1)
+                updateNowPlayingInfo()
+            }
+        }
+    }
+
+    @MainActor
+    func clearQueue() {
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        pendingResumeFrame = nil
+        pendingResumeSampleRate = 0
+        needsDeviceReloadOnResume = false
+        gaplessTrackEnqueued = false
+        halEngine.stopAndResetForClearQueue()
+        isPlaying = false
+        isBuffering = false
+        playbackProgress = 0.0
+        currentTimeString = "0:00"
+        totalTimeString = "0:00"
+        currentSampleRate = 0
+        currentBitDepth = 0
+        currentTrack = nil
+        queue = []
+        unshuffledQueue = []
+        isShuffled = false
+        queueIndex = 0
+        releaseExternalScopedURLs()
+        updateNowPlayingInfo()
+    }
     
     func playNext(_ track: TrackViewModel) {
         if queue.isEmpty {
             play(track: track, queue: [track], startIndex: 0)
         } else {
-            queue.insert(QueueItem(track: track), at: queueIndex + 1)
+            let newItem = QueueItem(track: track)
+            queue.insert(newItem, at: queueIndex + 1)
+            if isShuffled {
+                if queue.indices.contains(queueIndex),
+                   let unshuffledActiveIdx = unshuffledQueue.firstIndex(where: { $0.id == queue[queueIndex].id }) {
+                    unshuffledQueue.insert(newItem, at: unshuffledActiveIdx + 1)
+                } else {
+                    unshuffledQueue.append(newItem)
+                }
+            }
+            refreshGaplessScheduling()
         }
     }
     
@@ -278,7 +572,12 @@ final class PlaybackViewModel: ObservableObject {
         if queue.isEmpty {
             play(track: track, queue: [track], startIndex: 0)
         } else {
-            queue.append(QueueItem(track: track))
+            let newItem = QueueItem(track: track)
+            queue.append(newItem)
+            if isShuffled {
+                unshuffledQueue.append(newItem)
+            }
+            refreshGaplessScheduling()
         }
     }
     
@@ -290,6 +589,7 @@ final class PlaybackViewModel: ObservableObject {
         if let newIndex = queue.firstIndex(where: { $0.id == currentItemId }) {
             queueIndex = newIndex
         }
+        refreshGaplessScheduling()
     }
 
     func togglePlayPause() {
@@ -305,6 +605,7 @@ final class PlaybackViewModel: ObservableObject {
                     needsDeviceReloadOnResume = false
                     pendingResumeFrame = nil
                     pendingResumeSampleRate = 0
+                    loadGeneration &+= 1
                     loadTask?.cancel()
                     loadTask = Task {
                         await loadAndPlay(track: track, resumeAtFrame: frame, sourceSampleRate: sourceSR)
@@ -314,33 +615,21 @@ final class PlaybackViewModel: ObservableObject {
                     isPlaying = true
                 }
             } else if !queue.isEmpty {
-                play(track: queue[queueIndex].track, queue: queue.map { $0.track }, startIndex: queueIndex, context: currentContext)
+                startLoadingTrack(queue[queueIndex].track, at: queueIndex, context: currentContext)
             }
         }
         updateNowPlayingInfo()
     }
     
     func clearQueueAndStop() {
-        loadTask?.cancel()
-        pendingResumeFrame = nil
-        pendingResumeSampleRate = 0
-        needsDeviceReloadOnResume = false
-        let ctx = halEngine.context
-        AEC_SetIsPlaying(ctx, false)
-        isPlaying = false
-        playbackProgress = 0.0
-        currentTimeString = "0:00"
-        totalTimeString = "0:00"
-        currentTrack = nil
-        queue = []
-        queueIndex = 0
+        clearQueue()
     }
 
     func skipNext() {
         guard !queue.isEmpty else { return }
         let nextIndex = queueIndex + 1
         if nextIndex < queue.count {
-            play(track: queue[nextIndex].track, queue: queue.map { $0.track }, startIndex: nextIndex, context: currentContext)
+            startLoadingTrack(queue[nextIndex].track, at: nextIndex, context: currentContext)
         } else {
             onQueueEnded?()
         }
@@ -354,7 +643,7 @@ final class PlaybackViewModel: ObservableObject {
             seek(to: 0)
         } else {
             let prevIndex = queueIndex - 1
-            play(track: queue[prevIndex].track, queue: queue.map { $0.track }, startIndex: prevIndex, context: currentContext)
+            startLoadingTrack(queue[prevIndex].track, at: prevIndex, context: currentContext)
         }
     }
 
@@ -368,6 +657,8 @@ final class PlaybackViewModel: ObservableObject {
     // MARK: - Private
 
     private func loadAndPlay(track: TrackViewModel, resumeAtFrame: UInt64? = nil, sourceSampleRate: UInt32 = 0) async {
+        loadGeneration &+= 1
+        let myGeneration = loadGeneration
         errorMessage         = nil
         isBuffering          = true
         isPlaying            = false
@@ -425,55 +716,61 @@ final class PlaybackViewModel: ObservableObject {
         }
         
         if securityScopedURL == nil {
-            NSLog("[ytsplayer] WARNING: File is outside all library folders. Requesting user access via open panel.")
-            let granted = await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-                // NSOpenPanel must run on the main thread
-                DispatchQueue.main.async {
-                    let panel = NSOpenPanel()
-                    panel.message = "YM Pro needs permission to access this file's folder.\nPlease click \"Grant Access\" to allow playback."
-                    panel.prompt = "Grant Access"
-                    panel.canChooseFiles = false
-                    panel.canChooseDirectories = true
-                    panel.canCreateDirectories = false
-                    panel.directoryURL = URL(fileURLWithPath: effectivePath).deletingLastPathComponent()
-                    panel.begin { response in
-                        if response == .OK, let url = panel.url {
-                            continuation.resume(returning: url)
-                        } else {
-                            continuation.resume(returning: nil)
+            let alreadyAccessible = isCoveredByRetainedExternalScope(effectivePath)
+                || FileManager.default.isReadableFile(atPath: effectivePath)
+            if !alreadyAccessible {
+                NSLog("[ytsplayer] WARNING: File is outside all library folders. Requesting user access via open panel.")
+                let granted = await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+                    // NSOpenPanel must run on the main thread
+                    DispatchQueue.main.async {
+                        let panel = NSOpenPanel()
+                        panel.message = "YM Pro needs permission to access this file's folder.\nPlease click \"Grant Access\" to allow playback."
+                        panel.prompt = "Grant Access"
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.canCreateDirectories = false
+                        panel.directoryURL = URL(fileURLWithPath: effectivePath).deletingLastPathComponent()
+                        panel.begin { response in
+                            if response == .OK, let url = panel.url {
+                                continuation.resume(returning: url)
+                            } else {
+                                continuation.resume(returning: nil)
+                            }
                         }
                     }
                 }
-            }
-            
-            if let grantedURL = granted {
-                if let data = try? grantedURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
-                    var bookmarks = (UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data]) ?? [:]
-                    bookmarks[grantedURL.path] = data
-                    UserDefaults.standard.set(bookmarks, forKey: "libraryBookmarks")
+                
+                if let grantedURL = granted {
+                    if let data = try? grantedURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+                        var bookmarks = (UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data]) ?? [:]
+                        bookmarks[grantedURL.path] = data
+                        UserDefaults.standard.set(bookmarks, forKey: "libraryBookmarks")
+                    }
+                    if grantedURL.startAccessingSecurityScopedResource() {
+                        securityScopedURL = grantedURL
+                        NSLog("[ytsplayer] Security scope granted after user approval: \(grantedURL.path)")
+                    }
+                } else {
+                    NSLog("[ytsplayer] User denied access — cannot play: \(effectivePath)")
+                    if myGeneration == loadGeneration {
+                        isBuffering = false
+                        isPlaying = false
+                        errorMessage = "Access denied. Please grant permission to the folder containing this file."
+                    }
+                    return
                 }
-                if grantedURL.startAccessingSecurityScopedResource() {
-                    securityScopedURL = grantedURL
-                    NSLog("[ytsplayer] Security scope granted after user approval: \(grantedURL.path)")
-                }
-            } else {
-                NSLog("[ytsplayer] User denied access — cannot play: \(effectivePath)")
-                isBuffering = false
-                isPlaying = false
-                errorMessage = "Access denied. Please grant permission to the folder containing this file."
-                return
             }
         }
 
-        if Task.isCancelled {
-            isBuffering = false
+        if Task.isCancelled || myGeneration != loadGeneration {
+            if myGeneration == loadGeneration { isBuffering = false }
             return
         }
 
         // Enrich unscanned / fallback metadata (Finder or Hierarchy unscanned files)
         let enrichedTrack = await enrichTrackMetadataIfNeeded(track, filePath: effectivePath)
-        if Task.isCancelled {
-            isBuffering = false
+        if Task.isCancelled || myGeneration != loadGeneration {
+            if myGeneration == loadGeneration { isBuffering = false }
             return
         }
         self.currentTrack = enrichedTrack
@@ -481,7 +778,12 @@ final class PlaybackViewModel: ObservableObject {
         if enrichedTrack.bitDepth > 0 { self.currentBitDepth = enrichedTrack.bitDepth }
         if self.queue.indices.contains(self.queueIndex),
            self.queue[self.queueIndex].track.filePath == enrichedTrack.filePath {
-            self.queue[self.queueIndex] = QueueItem(track: enrichedTrack)
+            let existingId = self.queue[self.queueIndex].id
+            let updatedItem = QueueItem(id: existingId, track: enrichedTrack)
+            self.queue[self.queueIndex] = updatedItem
+            if let unshuffledIdx = self.unshuffledQueue.firstIndex(where: { $0.id == existingId }) {
+                self.unshuffledQueue[unshuffledIdx] = updatedItem
+            }
         }
         
         // Apply ReplayGain based on settings
@@ -519,10 +821,12 @@ final class PlaybackViewModel: ObservableObject {
         let targetSR = Double(enrichedTrack.sampleRate)
 
         let ok = await halEngine.loadTrack(filePath: effectivePath, expectedSampleRate: targetSR)
-        if Task.isCancelled {
-            halEngine.stopPlayback()
-            isBuffering = false
-            isPlaying = false
+        if Task.isCancelled || myGeneration != loadGeneration {
+            if myGeneration == loadGeneration {
+                halEngine.stopPlayback()
+                isBuffering = false
+                isPlaying = false
+            }
             return
         }
         isBuffering = false
@@ -545,13 +849,23 @@ final class PlaybackViewModel: ObservableObject {
                 if clampedFrame > 0 {
                     halEngine.seek(to: clampedFrame)
                     try? await Task.sleep(nanoseconds: 40_000_000)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if myGeneration == loadGeneration {
+                            halEngine.stopPlayback()
+                            isPlaying = false
+                        }
+                        return
+                    }
                     AEC_SetCurrentFrame(halEngine.context, clampedFrame)
                 }
             }
 
             AEC_SetIsPlaying(halEngine.context, true)
             isPlaying = true
-            onTrackPlayed?(enrichedTrack.id)
+            // Ephemeral tracks (id <= 0) must never trigger DB writes such as incrementPlayCount
+            if enrichedTrack.id > 0 {
+                onTrackPlayed?(enrichedTrack.id)
+            }
         } else {
             isPlaying = false
             NSLog("[ytsplayer] PlaybackViewModel: loadTrack returned false! Setting errorMessage for UI.")
@@ -570,7 +884,7 @@ final class PlaybackViewModel: ObservableObject {
             || track.albumTitle == "Unknown Album"
         guard isFallback else { return track }
 
-        if let db = self.db, let dbTrack = try? db.fetchTrack(byPath: filePath) {
+        if track.id > 0, let db = self.db, let dbTrack = try? db.fetchTrack(byPath: filePath) {
             return dbTrack
         }
 
@@ -827,7 +1141,9 @@ final class PlaybackViewModel: ObservableObject {
                     currentTrack = queue[nextIndex].track
                     // Trigger UI updates
                     updateNowPlayingInfo()
-                    onTrackPlayed?(queue[nextIndex].track.id)
+                    if queue[nextIndex].track.id > 0 {
+                        onTrackPlayed?(queue[nextIndex].track.id)
+                    }
                 }
             }
             
@@ -859,19 +1175,25 @@ final class PlaybackViewModel: ObservableObject {
 
                 self.isHogMode = self.halEngine.isHogMode
                 self.syncVolumeModeState()
+                let shouldResume = wasPlaying || self.isPlaying || self.isBuffering
                 
-                if wasPlaying, let track = self.currentTrack {
+                if shouldResume, let track = self.currentTrack {
                     // Seamlessly resume playback on the newly active device at the exact frame timestamp
                     self.needsDeviceReloadOnResume = false
                     self.pendingResumeFrame = nil
                     self.pendingResumeSampleRate = 0
+                    self.loadGeneration &+= 1
                     self.loadTask?.cancel()
                     self.loadTask = Task {
                         await self.loadAndPlay(track: track, resumeAtFrame: previousFrame, sourceSampleRate: previousSampleRate)
                     }
                 } else {
                     // If previously paused, stay paused and mark for clean reload on next Play
+                    self.loadGeneration &+= 1
+                    self.loadTask?.cancel()
+                    self.loadTask = nil
                     self.isPlaying = false
+                    self.isBuffering = false
                     if self.currentTrack != nil {
                         self.pendingResumeFrame = previousFrame
                         self.pendingResumeSampleRate = previousSampleRate
@@ -902,7 +1224,7 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func refreshCurrentTrackFromDB() {
-        guard let track = currentTrack, let db = db else { return }
+        guard let track = currentTrack, track.id > 0, let db = db else { return }
         let filePath = track.filePath
         Task.detached(priority: .utility) {
             guard let updated = try? db.fetchTrack(byPath: filePath) else { return }
@@ -911,7 +1233,12 @@ final class PlaybackViewModel: ObservableObject {
                 self.currentTrack = updated
                 if self.queue.indices.contains(self.queueIndex),
                    self.queue[self.queueIndex].track.filePath == filePath {
-                    self.queue[self.queueIndex] = QueueItem(track: updated)
+                    let existingId = self.queue[self.queueIndex].id
+                    let updatedItem = QueueItem(id: existingId, track: updated)
+                    self.queue[self.queueIndex] = updatedItem
+                    if let unshuffledIdx = self.unshuffledQueue.firstIndex(where: { $0.id == existingId }) {
+                        self.unshuffledQueue[unshuffledIdx] = updatedItem
+                    }
                 }
                 self.updateNowPlayingInfo()
             }

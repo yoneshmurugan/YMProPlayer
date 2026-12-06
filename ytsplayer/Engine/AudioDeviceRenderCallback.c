@@ -42,6 +42,8 @@ static inline void CalculatePeakingEQ(float fs, float f0, float dBgain, float Q,
     *a2 = (1.0f - alpha / A) * a0_inv;
 }
 
+#define RENDER_CHUNK_FRAMES 512
+
 OSStatus AudioDevice_RenderCallback(
     AudioObjectID           inDevice,
     const AudioTimeStamp   *inNow,
@@ -53,16 +55,60 @@ OSStatus AudioDevice_RenderCallback(
 ) {
     AudioEngineContext *ctx = (AudioEngineContext *)inClientData;
 
-    // ── Grab the output buffer pointer and frame count ──────────────────────
-    float   *outputBuffer = (float *)outOutputData->mBuffers[0].mData;
-    UInt32   byteSize     = outOutputData->mBuffers[0].mDataByteSize;
-    // Stereo interleaved float32: 2 channels × 4 bytes per sample
-    UInt32   frameCount   = byteSize / (sizeof(float) * 2);
-
-    // ── Guard: if not playing, fill with silence and return ─────────────────
-    if (!atomic_load_explicit(&ctx->isPlaying, memory_order_relaxed)) {
-        memset(outputBuffer, 0, byteSize);
+    if (!ctx || !outOutputData || outOutputData->mNumberBuffers == 0) {
         return noErr;
+    }
+
+    // ── Guard: if not playing, fill all output buffers with silence and return ──
+    if (!atomic_load_explicit(&ctx->isPlaying, memory_order_relaxed)) {
+        for (UInt32 b = 0; b < outOutputData->mNumberBuffers; b++) {
+            AudioBuffer *buf = &outOutputData->mBuffers[b];
+            if (buf->mData && buf->mDataByteSize > 0) {
+                memset(buf->mData, 0, buf->mDataByteSize);
+            }
+        }
+        return noErr;
+    }
+
+    // ── Determine output layout and frame count safely ──────────────────────
+    UInt32 numBuffers = outOutputData->mNumberBuffers;
+    UInt32 singleChannels = 0;
+    UInt32 frameCount = 0;
+
+    if (numBuffers == 1) {
+        AudioBuffer *buf0 = &outOutputData->mBuffers[0];
+        if (!buf0->mData || buf0->mDataByteSize == 0) {
+            return noErr;
+        }
+        singleChannels = buf0->mNumberChannels > 0 ? buf0->mNumberChannels : 2;
+        frameCount = buf0->mDataByteSize / (UInt32)(sizeof(float) * singleChannels);
+        if (frameCount == 0) {
+            memset(buf0->mData, 0, buf0->mDataByteSize);
+            return noErr;
+        }
+    } else {
+        bool foundValidBuffer = false;
+        UInt32 minFrames = UINT32_MAX;
+        for (UInt32 b = 0; b < numBuffers; b++) {
+            AudioBuffer *buf = &outOutputData->mBuffers[b];
+            if (!buf->mData || buf->mDataByteSize == 0) continue;
+            UInt32 bCh = buf->mNumberChannels > 0 ? buf->mNumberChannels : 1;
+            UInt32 bFrames = buf->mDataByteSize / (UInt32)(sizeof(float) * bCh);
+            if (bFrames < minFrames) {
+                minFrames = bFrames;
+            }
+            foundValidBuffer = true;
+        }
+        if (!foundValidBuffer || minFrames == 0 || minFrames == UINT32_MAX) {
+            for (UInt32 b = 0; b < numBuffers; b++) {
+                AudioBuffer *buf = &outOutputData->mBuffers[b];
+                if (buf->mData && buf->mDataByteSize > 0) {
+                    memset(buf->mData, 0, buf->mDataByteSize);
+                }
+            }
+            return noErr;
+        }
+        frameCount = minFrames;
     }
 
     // ── Apply gain scalar (used for 50ms ramp suppression during SR switch) ─
@@ -71,46 +117,34 @@ OSStatus AudioDevice_RenderCallback(
     // ── Apply software volume if NOT in bit-perfect mode ────────────────────
     bool isBitPerfect = atomic_load_explicit(&ctx->isBitPerfect, memory_order_relaxed);
     float softwareVolume = isBitPerfect ? 1.0f : atomic_load_explicit(&ctx->softwareVolume, memory_order_relaxed);
-
-    // ── Pull frames from the lock-free ring buffer ───────────────────────────
-    UInt32 framesRead = (UInt32)RingBuffer_Read(ctx->ringBuffer, outputBuffer, (size_t)frameCount);
-
-    // ── Underrun: fill remainder with silence (never drop out hard) ──────────
-    if (framesRead < frameCount) {
-        UInt32 silenceFrames = frameCount - framesRead;
-        memset(outputBuffer + (framesRead * 2), 0, silenceFrames * 2 * sizeof(float));
-    }
-
-    // ── Apply gain in-place ─────────────────────────────────────────────────
     float replayGain = atomic_load_explicit(&ctx->trackReplayGain, memory_order_relaxed);
     float finalGain = gain * softwareVolume * replayGain;
-    if (finalGain != 1.0f) {
-        UInt32 samples = frameCount * 2; // stereo
-        for (UInt32 i = 0; i < samples; i++) {
-            outputBuffer[i] *= finalGain;
-        }
-    }
-    // ── DSP: EQ & Crossfeed ─────────────────────────────────────────────────
+
+    // ── DSP Setup: EQ & Crossfeed (once per callback) ───────────────────────
     bool doEQ = atomic_load_explicit(&ctx->eqEnabled, memory_order_relaxed);
     bool doCrossfeed = atomic_load_explicit(&ctx->crossfeedEnabled, memory_order_relaxed);
-    
+
+    int delaySamples = 1;
+    float cf_bleed = 0.45f;
+    float alpha = 0.0f;
+
     if (doEQ || doCrossfeed) {
         float fs = (float)ctx->sampleRate;
         if (fs <= 0) fs = 44100.0f; // fallback
-        
+
         // 1. Update EQ Coefficients if gains changed
         if (doEQ) {
             for (int i = 0; i < 10; i++) {
                 float targetGain = atomic_load_explicit(&ctx->eqGains[i], memory_order_relaxed);
                 if (targetGain != ctx->eq_lastGains[i]) {
-                    CalculatePeakingEQ(fs, EQ_FREQS[i], targetGain, 1.41f, 
-                                       &ctx->eq_b0[i], &ctx->eq_b1[i], &ctx->eq_b2[i], 
+                    CalculatePeakingEQ(fs, EQ_FREQS[i], targetGain, 1.41f,
+                                       &ctx->eq_b0[i], &ctx->eq_b1[i], &ctx->eq_b2[i],
                                        &ctx->eq_a1[i], &ctx->eq_a2[i]);
                     ctx->eq_lastGains[i] = targetGain;
                 }
             }
         }
-        
+
         // 2. Initialize Crossfeed if needed
         if (doCrossfeed && !ctx->cf_initialized) {
             memset(ctx->cf_delayL, 0, sizeof(ctx->cf_delayL));
@@ -122,84 +156,170 @@ OSStatus AudioDevice_RenderCallback(
         }
 
         // Crossfeed parameters: 400us delay, 1000Hz lowpass
-        int delaySamples = (int)(fs * 0.0004f);
+        delaySamples = (int)(fs * 0.0004f);
         if (delaySamples > 127) delaySamples = 127;
         if (delaySamples < 1) delaySamples = 1;
-        float cf_bleed = 0.45f; // amount of bleed
 
         // Basic 1-pole lowpass for Crossfeed (1000Hz)
         float rc = 1.0f / (2.0f * (float)M_PI * 1000.0f);
         float dt = 1.0f / fs;
-        float alpha = dt / (rc + dt);
+        alpha = dt / (rc + dt);
+    }
 
-        // Process frames
-        for (UInt32 i = 0; i < frameCount; i++) {
-            float L = outputBuffer[i * 2];
-            float R = outputBuffer[i * 2 + 1];
+    // ── Render in real-time-safe stack chunks ───────────────────────────────
+    float stereoScratch[RENDER_CHUNK_FRAMES * 2];
+    UInt32 totalFramesRead = 0;
 
-            // --- CROSSFEED ---
-            if (doCrossfeed) {
-                // Read delayed samples
-                int readIdx = (ctx->cf_delayIdx - delaySamples + 128) % 128;
-                float dL = ctx->cf_delayL[readIdx];
-                float dR = ctx->cf_delayR[readIdx];
-                
-                // Write current samples to delay line
-                ctx->cf_delayL[ctx->cf_delayIdx] = L;
-                ctx->cf_delayR[ctx->cf_delayIdx] = R;
-                ctx->cf_delayIdx = (ctx->cf_delayIdx + 1) % 128;
+    for (UInt32 offset = 0; offset < frameCount; ) {
+        UInt32 chunk = frameCount - offset;
+        if (chunk > RENDER_CHUNK_FRAMES) {
+            chunk = RENDER_CHUNK_FRAMES;
+        }
 
-                // Lowpass the delayed signal
-                float lpL = ctx->cf_yl1 + alpha * (dL - ctx->cf_yl1);
-                ctx->cf_yl1 = lpL;
-                
-                float lpR = ctx->cf_yr1 + alpha * (dR - ctx->cf_yr1);
-                ctx->cf_yr1 = lpR;
+        // Pull stereo frames from the lock-free ring buffer
+        UInt32 framesRead = (UInt32)RingBuffer_Read(ctx->ringBuffer, stereoScratch, (size_t)chunk);
+        totalFramesRead += framesRead;
 
-                // Mix
-                float newL = L + lpR * cf_bleed;
-                float newR = R + lpL * cf_bleed;
-                
-                // Attenuate slightly to avoid clipping from added bleed
-                L = newL * 0.7f;
-                R = newR * 0.7f;
+        // Underrun: fill remainder of chunk with silence (never drop out hard)
+        if (framesRead < chunk) {
+            UInt32 silenceFrames = chunk - framesRead;
+            memset(stereoScratch + (framesRead * 2), 0, silenceFrames * 2 * sizeof(float));
+        }
+
+        // Apply gain in-place
+        if (finalGain != 1.0f) {
+            UInt32 samples = chunk * 2;
+            for (UInt32 i = 0; i < samples; i++) {
+                stereoScratch[i] *= finalGain;
             }
+        }
 
-            // --- EQ ---
-            if (doEQ) {
-                for (int b = 0; b < 10; b++) {
-                    if (ctx->eq_lastGains[b] == 0.0f) continue; // Skip 0dB bands
-                    
-                    float b0 = ctx->eq_b0[b], b1 = ctx->eq_b1[b], b2 = ctx->eq_b2[b];
-                    float a1 = ctx->eq_a1[b], a2 = ctx->eq_a2[b];
-                    
-                    // Left
-                    float xL = L;
-                    float yL = b0 * xL + b1 * ctx->eq_xl1[b] + b2 * ctx->eq_xl2[b] 
-                                       - a1 * ctx->eq_yl1[b] - a2 * ctx->eq_yl2[b];
-                    ctx->eq_xl2[b] = ctx->eq_xl1[b]; ctx->eq_xl1[b] = xL;
-                    ctx->eq_yl2[b] = ctx->eq_yl1[b]; ctx->eq_yl1[b] = yL;
-                    L = yL;
-                    
-                    // Right
-                    float xR = R;
-                    float yR = b0 * xR + b1 * ctx->eq_xr1[b] + b2 * ctx->eq_xr2[b] 
-                                       - a1 * ctx->eq_yr1[b] - a2 * ctx->eq_yr2[b];
-                    ctx->eq_xr2[b] = ctx->eq_xr1[b]; ctx->eq_xr1[b] = xR;
-                    ctx->eq_yr2[b] = ctx->eq_yr1[b]; ctx->eq_yr1[b] = yR;
-                    R = yR;
+        // Apply DSP: Crossfeed & EQ
+        if (doEQ || doCrossfeed) {
+            for (UInt32 i = 0; i < chunk; i++) {
+                float L = stereoScratch[i * 2];
+                float R = stereoScratch[i * 2 + 1];
+
+                // --- CROSSFEED ---
+                if (doCrossfeed) {
+                    int readIdx = (ctx->cf_delayIdx - delaySamples + 128) % 128;
+                    float dL = ctx->cf_delayL[readIdx];
+                    float dR = ctx->cf_delayR[readIdx];
+
+                    ctx->cf_delayL[ctx->cf_delayIdx] = L;
+                    ctx->cf_delayR[ctx->cf_delayIdx] = R;
+                    ctx->cf_delayIdx = (ctx->cf_delayIdx + 1) % 128;
+
+                    float lpL = ctx->cf_yl1 + alpha * (dL - ctx->cf_yl1);
+                    ctx->cf_yl1 = lpL;
+
+                    float lpR = ctx->cf_yr1 + alpha * (dR - ctx->cf_yr1);
+                    ctx->cf_yr1 = lpR;
+
+                    float newL = L + lpR * cf_bleed;
+                    float newR = R + lpL * cf_bleed;
+
+                    L = newL * 0.7f;
+                    R = newR * 0.7f;
+                }
+
+                // --- EQ ---
+                if (doEQ) {
+                    for (int b = 0; b < 10; b++) {
+                        if (ctx->eq_lastGains[b] == 0.0f) continue;
+
+                        float b0 = ctx->eq_b0[b], b1 = ctx->eq_b1[b], b2 = ctx->eq_b2[b];
+                        float a1 = ctx->eq_a1[b], a2 = ctx->eq_a2[b];
+
+                        float xL = L;
+                        float yL = b0 * xL + b1 * ctx->eq_xl1[b] + b2 * ctx->eq_xl2[b]
+                                           - a1 * ctx->eq_yl1[b] - a2 * ctx->eq_yl2[b];
+                        ctx->eq_xl2[b] = ctx->eq_xl1[b]; ctx->eq_xl1[b] = xL;
+                        ctx->eq_yl2[b] = ctx->eq_yl1[b]; ctx->eq_yl1[b] = yL;
+                        L = yL;
+
+                        float xR = R;
+                        float yR = b0 * xR + b1 * ctx->eq_xr1[b] + b2 * ctx->eq_xr2[b]
+                                           - a1 * ctx->eq_yr1[b] - a2 * ctx->eq_yr2[b];
+                        ctx->eq_xr2[b] = ctx->eq_xr1[b]; ctx->eq_xr1[b] = xR;
+                        ctx->eq_yr2[b] = ctx->eq_yr1[b]; ctx->eq_yr1[b] = yR;
+                        R = yR;
+                    }
+                }
+
+                stereoScratch[i * 2]     = L;
+                stereoScratch[i * 2 + 1] = R;
+            }
+        }
+
+        // Write rendered stereo frames out to single-buffer or multi-buffer layouts
+        if (numBuffers == 1) {
+            float *dst = (float *)outOutputData->mBuffers[0].mData;
+            if (singleChannels == 2) {
+                memcpy(dst + (offset * 2), stereoScratch, chunk * 2 * sizeof(float));
+            } else if (singleChannels == 1) {
+                for (UInt32 i = 0; i < chunk; i++) {
+                    dst[offset + i] = 0.5f * (stereoScratch[i * 2] + stereoScratch[i * 2 + 1]);
+                }
+            } else {
+                for (UInt32 i = 0; i < chunk; i++) {
+                    float *frameDst = dst + ((offset + i) * singleChannels);
+                    frameDst[0] = stereoScratch[i * 2];
+                    frameDst[1] = stereoScratch[i * 2 + 1];
+                    for (UInt32 ch = 2; ch < singleChannels; ch++) {
+                        frameDst[ch] = 0.0f;
+                    }
                 }
             }
-
-            outputBuffer[i * 2]     = L;
-            outputBuffer[i * 2 + 1] = R;
+        } else {
+            UInt32 chIdx = 0;
+            for (UInt32 b = 0; b < numBuffers; b++) {
+                AudioBuffer *buf = &outOutputData->mBuffers[b];
+                UInt32 bCh = buf->mNumberChannels > 0 ? buf->mNumberChannels : 1;
+                UInt32 requiredBytes = (offset + chunk) * bCh * (UInt32)sizeof(float);
+                if (!buf->mData || buf->mDataByteSize < requiredBytes) {
+                    chIdx += bCh;
+                    continue;
+                }
+                float *dst = (float *)buf->mData;
+                if (bCh == 1) {
+                    if (chIdx == 0) {
+                        for (UInt32 i = 0; i < chunk; i++) {
+                            dst[offset + i] = stereoScratch[i * 2];
+                        }
+                    } else if (chIdx == 1) {
+                        for (UInt32 i = 0; i < chunk; i++) {
+                            dst[offset + i] = stereoScratch[i * 2 + 1];
+                        }
+                    } else {
+                        memset(dst + offset, 0, chunk * sizeof(float));
+                    }
+                } else {
+                    for (UInt32 i = 0; i < chunk; i++) {
+                        float *frameDst = dst + ((offset + i) * bCh);
+                        for (UInt32 c = 0; c < bCh; c++) {
+                            UInt32 globalCh = chIdx + c;
+                            if (globalCh == 0) {
+                                frameDst[c] = stereoScratch[i * 2];
+                            } else if (globalCh == 1) {
+                                frameDst[c] = stereoScratch[i * 2 + 1];
+                            } else {
+                                frameDst[c] = 0.0f;
+                            }
+                        }
+                    }
+                }
+                chIdx += bCh;
+            }
         }
+
+        offset += chunk;
     }
 
     // ── Update elapsed frame counter for UI (lock-free, relaxed store) ───────
-    uint64_t prev = atomic_fetch_add_explicit(
+    atomic_fetch_add_explicit(
         &ctx->currentFramePosition,
-        (uint64_t)framesRead,
+        (uint64_t)totalFramesRead,
         memory_order_relaxed
     );
 

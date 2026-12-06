@@ -132,6 +132,7 @@ extern "C" bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata
     if (pm.contains("ARTIST") && !pm["ARTIST"].isEmpty())           copyTag(pm["ARTIST"].front(),      out->artist, sizeof(out->artist));
     if (pm.contains("ALBUM") && !pm["ALBUM"].isEmpty())             copyTag(pm["ALBUM"].front(),       out->album,  sizeof(out->album));
     if (pm.contains("ALBUMARTIST") && !pm["ALBUMARTIST"].isEmpty()) copyTag(pm["ALBUMARTIST"].front(), out->albumArtist, sizeof(out->albumArtist));
+    else if (pm.contains("ALBUM ARTIST") && !pm["ALBUM ARTIST"].isEmpty()) copyTag(pm["ALBUM ARTIST"].front(), out->albumArtist, sizeof(out->albumArtist));
     
     if (pm.contains("GENRE") && !pm["GENRE"].isEmpty())             copyTag(pm["GENRE"].front(),       out->genre, sizeof(out->genre));
     if (pm.contains("COMPOSER") && !pm["COMPOSER"].isEmpty())       copyTag(pm["COMPOSER"].front(),    out->composer, sizeof(out->composer));
@@ -352,12 +353,42 @@ extern "C" bool UpdateFLACMetadata(const char *filePath, const char *title, cons
     
     TagLib::Tag *tag = fileRef.tag();
     if (!tag) return false;
+
+    auto isNonEmpty = [](const char *s) -> bool {
+        return s != nullptr && s[0] != '\0';
+    };
+
+    // For non-FLAC formats (MP3/M4A/WAV/AIFF), update extended keys via PropertyMap
+    // before applying the core Tag fields so standard tags take precedence.
+    if (!dynamic_cast<TagLib::FLAC::File*>(fileRef.file())) {
+        TagLib::PropertyMap pm = fileRef.file()->properties();
+        auto setOrEraseProp = [&](const char *key, const char *val) {
+            if (isNonEmpty(val)) {
+                pm.replace(key, TagLib::StringList(TagLib::String(val, TagLib::String::UTF8)));
+            } else {
+                pm.erase(key);
+            }
+        };
+        setOrEraseProp("ALBUMARTIST", albumArtist);
+        setOrEraseProp("COMPOSER", composer);
+        setOrEraseProp("PUBLISHER", publisher);
+        setOrEraseProp("ISRC", isrc);
+        if (bpm > 0) {
+            pm.replace("BPM", TagLib::StringList(TagLib::String(std::to_string(bpm), TagLib::String::UTF8)));
+        } else {
+            pm.erase("BPM");
+        }
+        if (discNumber > 0) {
+            pm.replace("DISCNUMBER", TagLib::StringList(TagLib::String(std::to_string(discNumber), TagLib::String::UTF8)));
+        }
+        fileRef.file()->setProperties(pm);
+    }
     
     if (title) tag->setTitle(TagLib::String(title, TagLib::String::UTF8));
     if (artist) tag->setArtist(TagLib::String(artist, TagLib::String::UTF8));
     if (album) tag->setAlbum(TagLib::String(album, TagLib::String::UTF8));
-    if (genre) tag->setGenre(TagLib::String(genre, TagLib::String::UTF8));
-    if (comment) tag->setComment(TagLib::String(comment, TagLib::String::UTF8));
+    tag->setGenre(isNonEmpty(genre) ? TagLib::String(genre, TagLib::String::UTF8) : TagLib::String());
+    tag->setComment(isNonEmpty(comment) ? TagLib::String(comment, TagLib::String::UTF8) : TagLib::String());
     tag->setYear(year);
     tag->setTrack(trackNumber);
     
@@ -366,28 +397,22 @@ extern "C" bool UpdateFLACMetadata(const char *filePath, const char *title, cons
     if (auto *flacFile = dynamic_cast<TagLib::FLAC::File*>(fileRef.file())) {
         TagLib::Ogg::XiphComment *xiph = flacFile->xiphComment(true);
         if (xiph) {
-            if (albumArtist) {
-                xiph->removeFields("ALBUMARTIST");
-                xiph->addField("ALBUMARTIST", TagLib::String(albumArtist, TagLib::String::UTF8));
-            }
+            auto setOrRemoveXiph = [&](const char *key, const char *val) {
+                xiph->removeFields(key);
+                if (isNonEmpty(val)) {
+                    xiph->addField(key, TagLib::String(val, TagLib::String::UTF8));
+                }
+            };
+            setOrRemoveXiph("ALBUMARTIST", albumArtist);
             if (discNumber > 0) {
                 xiph->removeFields("DISCNUMBER");
                 xiph->addField("DISCNUMBER", TagLib::String(std::to_string(discNumber), TagLib::String::UTF8));
             }
-            if (composer) {
-                xiph->removeFields("COMPOSER");
-                xiph->addField("COMPOSER", TagLib::String(composer, TagLib::String::UTF8));
-            }
-            if (publisher) {
-                xiph->removeFields("PUBLISHER");
-                xiph->addField("PUBLISHER", TagLib::String(publisher, TagLib::String::UTF8));
-            }
-            if (isrc) {
-                xiph->removeFields("ISRC");
-                xiph->addField("ISRC", TagLib::String(isrc, TagLib::String::UTF8));
-            }
+            setOrRemoveXiph("COMPOSER", composer);
+            setOrRemoveXiph("PUBLISHER", publisher);
+            setOrRemoveXiph("ISRC", isrc);
+            xiph->removeFields("BPM");
             if (bpm > 0) {
-                xiph->removeFields("BPM");
                 xiph->addField("BPM", TagLib::String(std::to_string(bpm), TagLib::String::UTF8));
             }
         }

@@ -6,6 +6,7 @@
 
 import SwiftUI
 import AVFoundation
+import UniformTypeIdentifiers
 
 struct NowPlayingBar: View {
     @ObservedObject var vm: PlaybackViewModel
@@ -16,6 +17,7 @@ struct NowPlayingBar: View {
     @State private var isQueuePresented = false
     @State private var isDSPPresented = false
     @State private var isScrubberHovered = false
+    @State private var isExternalDropTargeted = false
     @StateObject private var waveform = WaveformGenerator()
     var onArtworkTap: (() -> Void)? = nil
 
@@ -207,8 +209,17 @@ struct NowPlayingBar: View {
 
             // ── RIGHT: Volume & Aux ───────────────────────────────────────
             VStack(alignment: .trailing, spacing: 5) {
-                HStack(spacing: 16) {
+                HStack(spacing: 12) {
 
+                    // Shuffle Toggle
+                    Button(action: { vm.toggleShuffle() }) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(vm.isShuffled ? Color.accentColor : Color.primary.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(vm.isShuffled ? "Shuffle: On" : "Shuffle: Off")
                         
                     // DSP Button
                     Button(action: { isDSPPresented.toggle() }) {
@@ -284,6 +295,18 @@ struct NowPlayingBar: View {
         }
         .frame(height: 88)
         .liquidGlassPill(cornerRadius: 44)
+        .overlay(
+            RoundedRectangle(cornerRadius: 44, style: .continuous)
+                .strokeBorder(Color.accentColor, lineWidth: isExternalDropTargeted ? 2.5 : 0)
+                .background(
+                    RoundedRectangle(cornerRadius: 44, style: .continuous)
+                        .fill(Color.accentColor.opacity(isExternalDropTargeted ? 0.12 : 0))
+                )
+                .allowsHitTesting(false)
+        )
+        .onDrop(of: [UTType.fileURL], isTargeted: $isExternalDropTargeted) { providers in
+            ExternalDropHelper.handleExternalAudioDrop(providers: providers, playbackVM: vm)
+        }
         .shadow(color: Color.black.opacity(0.2), radius: 30, x: 0, y: 12)
         .padding(.horizontal, 32)
         .padding(.bottom, 32)

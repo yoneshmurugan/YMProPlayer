@@ -228,12 +228,15 @@ struct TracksView: View {
                         .padding(.trailing, 16)
                 }
                     
-                let totalDuration = allTracks.reduce(0) { $0 + $1.duration }
-                let totalSize = allTracks.reduce(0) { $0 + ($1.fileSize ?? 0) }
-                let displayCount = totalTracksCount > 0 ? totalTracksCount : allTracks.count
+                let isFilteredByFolder = selectedRootFolder.wrappedValue != nil
+                let displayCount = isFilteredByFolder
+                    ? (totalTracksCount > 0 ? totalTracksCount : allTracks.count)
+                    : (libraryVM.totalTrackCount > 0 ? libraryVM.totalTrackCount : (totalTracksCount > 0 ? totalTracksCount : allTracks.count))
+                let totalDuration = libraryVM.totalTrackDuration
+                let totalSize = libraryVM.totalTrackSize
                 Text("\(displayCount) tracks • \(formatTotalDuration(totalDuration)) • \(formatSize(totalSize))")
                     .font(.system(size: 12))
-                        .foregroundStyle(.primary.opacity(0.4))
+                    .foregroundStyle(.primary.opacity(0.4))
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -378,6 +381,9 @@ struct TracksView: View {
         }
         .onAppear {
             loadTracks(for: selectedRootFolder.wrappedValue, forceRefresh: false)
+            if libraryVM.totalTrackCount == 0 {
+                libraryVM.refreshTracksTotals()
+            }
         }
         .onChange(of: sortOrder) { _ in
             loadTracks(for: selectedRootFolder.wrappedValue, forceRefresh: true)
@@ -644,7 +650,7 @@ struct TracksView: View {
     
     private func handlePrimaryAction(for items: Set<TrackViewModel.ID>) {
         if let firstId = items.first, let idx = allTracks.firstIndex(where: { $0.id == firstId }) {
-            let queueEnd = min(idx + 10, allTracks.count - 1)
+            let queueEnd = min(idx + 39, allTracks.count - 1)
             let slice = allTracks[idx...queueEnd]
             let queuedTracks = Array(slice)
             playbackVM.play(track: allTracks[idx], queue: queuedTracks, startIndex: 0, context: .allTracks)

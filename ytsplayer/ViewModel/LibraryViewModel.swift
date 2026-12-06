@@ -48,6 +48,9 @@ final class LibraryViewModel: ObservableObject {
     @Published var isLoading: Bool          = true
     @Published var scanProgress: Double     = 0.0
     @Published var isScanning: Bool         = false
+    @Published var totalTrackCount: Int     = 0
+    @Published var totalTrackDuration: Double = 0
+    @Published var totalTrackSize: Int64    = 0
     @Published var libraryFolders: [URL]    = [] {
         didSet { updateWatcherStatus() }
     }
@@ -59,6 +62,7 @@ final class LibraryViewModel: ObservableObject {
     private var needsFullRescan: Bool = false
     private var retryCountsByPath: [String: Int] = [:]
     private var unstableRetryTask: Task<Void, Never>?
+    private var retainedExternalScopedURLs: [URL] = []
 
     init(db: DatabasePool) {
         self.db      = db
@@ -67,6 +71,7 @@ final class LibraryViewModel: ObservableObject {
         loadAlbums()
         observeScanner()
         observeWatcher()
+        observeLibraryDidUpdate()
     }
     
     private func updateWatcherStatus() {
@@ -177,7 +182,7 @@ final class LibraryViewModel: ObservableObject {
         Task {
             isLoading = true
             let currentSort = sortOrder
-            let result = await Task.detached(priority: .userInitiated) { [db] () -> (albums: [AlbumViewModel], artists: [ArtistViewModel], quickPicks: [TrackViewModel], mostPlayedTracks: [TrackViewModel], mostPlayedAlbums: [AlbumViewModel], mostPlayedArtists: [ArtistViewModel], recentAlbums: [AlbumViewModel], recentArtists: [ArtistViewModel]) in
+            let result = await Task.detached(priority: .userInitiated) { [db] () -> (albums: [AlbumViewModel], artists: [ArtistViewModel], quickPicks: [TrackViewModel], mostPlayedTracks: [TrackViewModel], mostPlayedAlbums: [AlbumViewModel], mostPlayedArtists: [ArtistViewModel], recentAlbums: [AlbumViewModel], recentArtists: [ArtistViewModel], totals: (count: Int, duration: Double, size: Int64)) in
                 var loaded: [AlbumViewModel] = []
                 switch currentSort {
                 case .mostPlayed:
@@ -207,8 +212,9 @@ final class LibraryViewModel: ObservableObject {
                 let mostPlayedArtists = (try? db.fetchMostPlayedArtists(limit: 15)) ?? []
                 let recentAlbums = (try? db.fetchRecentAlbums(limit: 15)) ?? []
                 let recentArtists = (try? db.fetchRecentArtists(limit: 15)) ?? []
+                let totals = (try? db.fetchTracksTotals()) ?? (count: 0, duration: 0.0, size: Int64(0))
                 
-                return (loaded, artists, quickPicks, mostPlayedTracks, mostPlayedAlbums, mostPlayedArtists, recentAlbums, recentArtists)
+                return (loaded, artists, quickPicks, mostPlayedTracks, mostPlayedAlbums, mostPlayedArtists, recentAlbums, recentArtists, totals)
             }.value
             
             DispatchQueue.main.async {
@@ -220,9 +226,34 @@ final class LibraryViewModel: ObservableObject {
                 self.mostPlayedArtists = result.mostPlayedArtists
                 self.recentAlbums = result.recentAlbums
                 self.recentArtists = result.recentArtists
+                self.totalTrackCount = result.totals.count
+                self.totalTrackDuration = result.totals.duration
+                self.totalTrackSize = result.totals.size
                 self.isLoading = false
             }
         }
+    }
+
+    func refreshTracksTotals() {
+        Task {
+            let totals = await Task.detached(priority: .userInitiated) { [db] in
+                (try? db.fetchTracksTotals()) ?? (count: 0, duration: 0.0, size: Int64(0))
+            }.value
+            await MainActor.run {
+                self.totalTrackCount = totals.count
+                self.totalTrackDuration = totals.duration
+                self.totalTrackSize = totals.size
+            }
+        }
+    }
+
+    private func observeLibraryDidUpdate() {
+        NotificationCenter.default.publisher(for: .libraryDidUpdate)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshTracksTotals()
+            }
+            .store(in: &scannerCancellables)
     }
     
     func refreshMostPlayed() {
@@ -310,6 +341,8 @@ final class LibraryViewModel: ObservableObject {
             }
             saveFoldersToUserDefaults()
         }
+
+        retainedExternalScopedURLs = LibraryScanner.restoreExternalSecurityBookmarks()
     }
     
     private func saveFoldersToUserDefaults() {
@@ -381,6 +414,9 @@ final class LibraryViewModel: ObservableObject {
                 mostPlayedArtists.removeAll()
                 recentAlbums.removeAll()
                 recentArtists.removeAll()
+                totalTrackCount = 0
+                totalTrackDuration = 0
+                totalTrackSize = 0
                 NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
             }
         }

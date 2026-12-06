@@ -2,11 +2,18 @@
 // ytsplayer
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct NowPlayingInspectorView: View {
     @ObservedObject var vm: PlaybackViewModel
     var onArtworkTap: (() -> Void)? = nil
     @State private var draggedItem: QueueItem?
+    @State private var isContainerDropTargeted = false
+    @State private var isRowDropTargeted = false
+
+    private var isExternalDropTargeted: Bool {
+        isContainerDropTargeted || isRowDropTargeted
+    }
     
     private var artworkURL: URL? {
         guard let path = vm.currentTrack?.albumArtworkPath else { return nil }
@@ -97,11 +104,21 @@ struct NowPlayingInspectorView: View {
                 
                 // Up Next Queue
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Up Next")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal)
-                        .padding(.top, 8)
+                    HStack {
+                        Text("Up Next")
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("Clear Queue") {
+                            vm.clearQueue()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(vm.queue.isEmpty ? Color.secondary.opacity(0.4) : Color.secondary)
+                        .disabled(vm.queue.isEmpty)
+                    }
+                    .padding(.horizontal)
+                    .padding(.top, 8)
                     
                     if vm.queue.isEmpty {
                         Text("Queue is empty")
@@ -115,15 +132,30 @@ struct NowPlayingInspectorView: View {
                                 if startIndex < vm.queue.count {
                                     ForEach(Array(vm.queue[startIndex...].enumerated()), id: \.element.id) { index, queueItem in
                                         let upcomingTrack = queueItem.track
-                                        InspectorQueueRow(track: upcomingTrack, index: index + 1)
-                                            .onTapGesture {
+                                        InspectorQueueRow(
+                                            track: upcomingTrack,
+                                            index: index + 1,
+                                            onSelect: {
                                                 vm.play(track: upcomingTrack, queue: vm.queue.map { $0.track }, startIndex: startIndex + index, context: vm.currentContext)
-                                            }
-                                            .onDrag {
+                                            },
+                                            onRemove: {
+                                                vm.removeFromQueue(itemId: queueItem.id)
+                                            },
+                                            onDragStarted: {
                                                 self.draggedItem = queueItem
                                                 return NSItemProvider(object: queueItem.id.uuidString as NSString)
                                             }
-                                            .onDrop(of: [.plainText], delegate: QueueDropDelegate(item: queueItem, items: vm.queue, playbackVM: vm, draggedItem: $draggedItem))
+                                        )
+                                        .onDrop(
+                                            of: [UTType.plainText, UTType.fileURL],
+                                            delegate: QueueDropDelegate(
+                                                item: queueItem,
+                                                items: vm.queue,
+                                                playbackVM: vm,
+                                                draggedItem: $draggedItem,
+                                                isExternalDropTargeted: $isRowDropTargeted
+                                            )
+                                        )
                                     }
                                 } else {
                                     Text("End of Queue")
@@ -178,6 +210,19 @@ struct NowPlayingInspectorView: View {
                 .clipShape(Rectangle())
             }
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.accentColor, lineWidth: isExternalDropTargeted ? 2.5 : 0)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor.opacity(isExternalDropTargeted ? 0.1 : 0))
+                )
+                .padding(4)
+                .allowsHitTesting(false)
+        )
+        .onDrop(of: [UTType.fileURL], isTargeted: $isContainerDropTargeted) { providers in
+            ExternalDropHelper.handleExternalAudioDrop(providers: providers, playbackVM: vm)
+        }
     }
     
     private var fallbackArtwork: some View {
@@ -197,39 +242,63 @@ struct NowPlayingInspectorView: View {
 struct InspectorQueueRow: View {
     let track: TrackViewModel
     let index: Int
+    var onSelect: () -> Void = {}
+    var onRemove: (() -> Void)? = nil
+    var onDragStarted: (() -> NSItemProvider)? = nil
     @State private var isHovered = false
     
     var body: some View {
-        HStack(spacing: 12) {
-            Text("\(index)")
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(.secondary.opacity(0.5))
-                .frame(width: 20, alignment: .trailing)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+        HStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Text("\(index)")
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary.opacity(0.5))
+                    .frame(width: 20, alignment: .trailing)
                 
-                if let artist = track.artistName {
-                    Text(artist)
-                        .font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+                    
+                    if let artist = track.artistName {
+                        Text(artist)
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
+                
+                Spacer()
+                
+                Text(formatTime(track.duration))
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(.secondary.opacity(0.7))
             }
-            
-            Spacer()
-            
-            Text(formatTime(track.duration))
-                .font(.system(size: 11, design: .rounded))
-                .foregroundStyle(.secondary.opacity(0.7))
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1.0 : 0.0)
+                .help("Remove from Queue")
+            }
                 
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 14))
                 .foregroundColor(.secondary.opacity(0.5))
-                .padding(.leading, 4)
+                .padding(.leading, 2)
+                .contentShape(Rectangle())
+                .onDrag {
+                    onDragStarted?() ?? NSItemProvider()
+                }
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 8)
@@ -242,7 +311,11 @@ struct InspectorQueueRow: View {
                 isHovered = hovering
             }
         }
-        .contentShape(Rectangle())
+        .contextMenu {
+            if let onRemove {
+                Button("Remove from Queue", role: .destructive, action: onRemove)
+            }
+        }
     }
     
     private func formatTime(_ time: Double) -> String {
