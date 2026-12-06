@@ -6,16 +6,22 @@ import SwiftUI
 struct AlbumDetailView: View {
     let album: AlbumViewModel
     let initialTracks: [TrackViewModel]
-    @State private var tracks: [TrackViewModel]
+    @State private var refreshedOverride: (albumId: Int64, tracks: [TrackViewModel])? = nil
     let playbackVM: PlaybackViewModel
     var onClose: (() -> Void)? = nil
     
     @Environment(\.heroNamespace) private var heroNamespace
 
+    private var tracks: [TrackViewModel] {
+        if let refreshedOverride, refreshedOverride.albumId == album.id {
+            return refreshedOverride.tracks
+        }
+        return initialTracks
+    }
+
     init(album: AlbumViewModel, tracks: [TrackViewModel], playbackVM: PlaybackViewModel, onClose: (() -> Void)? = nil) {
         self.album = album
         self.initialTracks = tracks
-        self._tracks = State(initialValue: tracks)
         self.playbackVM = playbackVM
         self.onClose = onClose
     }
@@ -147,15 +153,13 @@ struct AlbumDetailView: View {
         }
         .frame(minWidth: 300, minHeight: 400)
         .liquidGlassBackground(cornerRadius: 24)
-        .onAppear {
-            tracks = initialTracks
-        }
         .onChange(of: album.id) { _ in
-            tracks = initialTracks
+            refreshedOverride = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
-            if let refreshed = try? AppDatabase.shared.fetchTracks(forAlbumId: album.id) {
-                tracks = refreshed
+            let currentAlbumId = album.id
+            if let refreshed = try? AppDatabase.shared.fetchTracks(forAlbumId: currentAlbumId) {
+                refreshedOverride = (albumId: currentAlbumId, tracks: refreshed)
             }
         }
     }

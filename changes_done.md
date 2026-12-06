@@ -177,7 +177,7 @@ This document tracks major features and architectural improvements that have bee
 
 **43. Persistent Album Detail Pane**
 * **Status:** Completed
-* **Details:** Removed `onClose?()` from `AlbumTrackRow` tap and `playAll()` in `AlbumDetailView` so clicking a track or Play All keeps the detail pane open (closing only via the `xmark.circle.fill` button). Converted `tracks` to `@State`, synced it on `.onAppear`/`.onChange(of: album.id)`, and added a `.libraryDidUpdate` listener to reload tracks via `AppDatabase.shared.fetchTracks(forAlbumId: album.id)`.
+* **Details:** Removed `onClose?()` from `AlbumTrackRow` tap and `playAll()` in `AlbumDetailView` so clicking a track or Play All keeps the detail pane open (closing only via the `xmark.circle.fill` button). Replaced stale `@State` track caching with a computed `tracks` property backed by an `albumId`-keyed `refreshedOverride` updated on `.libraryDidUpdate` via `AppDatabase.shared.fetchTracks(forAlbumId:)` so switching directly between open albums renders the new tracks immediately.
 
 **44. Full-DB Track Totals, 40-Track Double-Click Queue & Shuffle Playback**
 * **Status:** Completed
