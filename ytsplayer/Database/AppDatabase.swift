@@ -1265,6 +1265,12 @@ extension DatabasePool {
             """, arguments: [Date().timeIntervalSince1970, trackId])
         }
     }
+
+    func fetchTotalPlayCount() throws -> Int {
+        try read { db in
+            try Int.fetchOne(db, sql: "SELECT COALESCE(SUM(playCount), 0) FROM tracks") ?? 0
+        }
+    }
     
     private func resolveOrInsertArtistId(named name: String, in db: Database) throws -> Int64 {
         if let existing = try ArtistRecord.filter(Column("name") == name).fetchOne(db), let id = existing.id {

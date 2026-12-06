@@ -14,6 +14,8 @@ struct SignalPathPopoverView: View {
 
     @State private var outputDevices: [AudioDevice] = CoreAudioController.shared.getAvailableOutputDevices()
     @State private var isDevicePickerExpanded = false
+    @State private var didCopyCard = false
+    @State private var copyFeedbackTask: Task<Void, Never>? = nil
     @Environment(\.dismiss) private var dismiss
 
     var onOpenEqualizer: (() -> Void)? = nil
@@ -259,6 +261,10 @@ struct SignalPathPopoverView: View {
         .onAppear {
             outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
         }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .audioDeviceDidChange)) { _ in
             outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
         }
@@ -290,7 +296,64 @@ struct SignalPathPopoverView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+
+            shareCardMenu
+        }
+    }
+
+    private var shareCardMenu: some View {
+        Menu {
+            Button {
+                if SignalPathCardExporter.copyToPasteboard(playbackVM: playbackVM) {
+                    showCopiedFeedback()
+                }
+            } label: {
+                Label("Copy Setup Image", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                _ = SignalPathCardExporter.saveToFile(playbackVM: playbackVM)
+            } label: {
+                Label("Save Setup Image…", systemImage: "square.and.arrow.down")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: didCopyCard ? "checkmark" : "square.and.arrow.up")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(didCopyCard ? "Copied" : "Share Card")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            }
+            .foregroundStyle(didCopyCard ? Color.green : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                (didCopyCard ? Color.green : Color.primary).opacity(didCopyCard ? 0.14 : 0.06),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke((didCopyCard ? Color.green : Color.primary).opacity(didCopyCard ? 0.35 : 0.10), lineWidth: 0.75)
+            )
+            .contentShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Share Signal Path Setup Card")
+    }
+
+    private func showCopiedFeedback() {
+        copyFeedbackTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            didCopyCard = true
+        }
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                didCopyCard = false
+            }
         }
     }
 
@@ -450,11 +513,6 @@ struct SignalPathPopoverView: View {
     }
 
     private func formatSampleRate(_ hz: Double) -> String {
-        guard hz > 0 else { return "–" }
-        let kHz = hz / 1000.0
-        if abs(kHz - kHz.rounded()) < 0.01 {
-            return "\(Int(kHz.rounded())) kHz"
-        }
-        return String(format: "%.1f kHz", kHz)
+        SignalPathFormatting.formatSampleRate(hz)
     }
 }

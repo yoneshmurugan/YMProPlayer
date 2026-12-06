@@ -30,7 +30,24 @@ struct SettingsView: View {
     @AppStorage("outputDeviceID") private var selectedDeviceID: String = ""
     @EnvironmentObject var themeManager: ThemeManager
 
-    @State private var selectedTab: String = "appearance"
+    @State private var selectedTab: String
+    @State private var showWhatsNew = false
+
+    private var currentAppVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+    }
+
+    init(
+        libraryVM: LibraryViewModel,
+        playbackVM: PlaybackViewModel,
+        halEngine: CoreAudioHALEngine,
+        initialTab: String = "appearance"
+    ) {
+        self.libraryVM = libraryVM
+        self.playbackVM = playbackVM
+        self.halEngine = halEngine
+        self._selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -56,10 +73,11 @@ struct SettingsView: View {
                 Text("Appearance").tag("appearance")
                 Text("Library").tag("library")
                 Text("Audio").tag("audio")
+                Text("Support").tag("support")
                 Text("About").tag("about")
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal, 60)
+            .padding(.horizontal, 36)
             .padding(.bottom, 16)
             
             Divider()
@@ -69,6 +87,7 @@ struct SettingsView: View {
                 case "appearance": appearanceTab
                 case "library": libraryTab
                 case "audio": audioTab
+                case "support": supportTab
                 case "about": aboutTab
                 default: appearanceTab
                 }
@@ -120,6 +139,18 @@ struct SettingsView: View {
                 libraryVM.addFolder(url: url)
                 libraryVM.startScan()
             }
+        }
+        .sheet(isPresented: $showWhatsNew) {
+            WhatsNewSheetView(
+                version: currentAppVersion,
+                onContinue: {
+                    showWhatsNew = false
+                },
+                onSupport: {
+                    showWhatsNew = false
+                    selectedTab = "support"
+                }
+            )
         }
     }
     
@@ -339,6 +370,10 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
     
+    private var supportTab: some View {
+        SupportSettingsView(accent: themeManager.accentColor.color)
+    }
+
     private var aboutTab: some View {
         ScrollView {
             VStack(spacing: 0) {
@@ -375,9 +410,8 @@ struct SettingsView: View {
                                     )
                                 )
                             
-                            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
                             let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
-                            Text("Version \(appVersion)  ·  Build \(buildNumber)")
+                            Text("Version \(currentAppVersion)  ·  Build \(buildNumber)")
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 12)
@@ -445,17 +479,22 @@ struct SettingsView: View {
                 Divider()
                     .padding(.horizontal, 24)
                     .padding(.vertical, 20)
-
-                // ── Support & Tip Jar ─────────────────────────────────────
-                AboutTipJarCard(accent: themeManager.accentColor.color)
-                    .padding(.horizontal, 20)
-
-                Divider()
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
                 
                 // ── Feedback & Support ────────────────────────────────────
-                HStack(spacing: 16) {
+                HStack(spacing: 12) {
+                    Button(action: {
+                        showWhatsNew = true
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "doc.text")
+                            Text("What's New")
+                        }
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+
                     Button(action: {
                         if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
                             NSWorkspace.shared.open(url)
@@ -466,7 +505,7 @@ struct SettingsView: View {
                             Text("Rate on the App Store")
                         }
                         .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
@@ -482,7 +521,7 @@ struct SettingsView: View {
                             Text("Report Bug / Feedback")
                         }
                         .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
@@ -671,134 +710,328 @@ struct AboutFeatureCard: View {
     }
 }
 
-// MARK: - Voluntary Tip Jar (StoreKit 2 + Direct-Distribution Sponsor Guard)
+// MARK: - Editorial Support & Tip Jar Tab (StoreKit 2 + Direct-Distribution Guard)
 
-private struct AboutTipJarCard: View {
+private struct SupportSettingsView: View {
     let accent: Color
     @ObservedObject private var tipJar = TipJarManager.shared
+    @State private var totalTracksPlayed: Int = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "heart.circle.fill")
-                    .font(.system(size: 18))
-                    .foregroundStyle(accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Support YM Pro")
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                    Text("100% free & MIT open source forever. Optional tips support Apple fees and DAC testing.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                // Editorial Story Card
+                HStack(alignment: .top, spacing: 18) {
+                    if let icon = NSImage(named: "AppIcon") {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 60, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .shadow(color: accent.opacity(0.25), radius: 10, y: 4)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Text("Independent software, built for the love of sound.")
+                                .font(.system(size: 19, weight: .bold, design: .rounded))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Spacer(minLength: 8)
+
+                            if tipJar.totalTipsCount > 0 {
+                                Text("Active Supporter · Backed \(tipJar.totalTipsCount)x")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3.5)
+                                    .background(accent.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(accent)
+                            }
+                        }
+
+                        Text("YM Pro is engineered solo without venture funding, telemetry, or subscriptions — just direct CoreAudio HAL access so your collection sounds the way it was mastered.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("Bit-Perfect mode, Hog Mode, AutoEq, and future updates will always remain completely free. Optional contributions directly fund the annual $99 Apple Developer membership, physical USB DACs for hardware testing, and the time needed to keep improving YM Pro.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("— Yonesh")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary.opacity(0.8))
+                            .padding(.top, 2)
+                    }
                 }
+                .padding(18)
+                .background(
+                    LinearGradient(
+                        colors: [accent.opacity(0.11), Color.primary.opacity(0.03)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+
+                // Where Support Goes (3-pillar transparency strip)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("WHERE SUPPORT GOES")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 12) {
+                        supportPillarCard(
+                            icon: "person.badge.shield.checkmark",
+                            title: "Apple Developer",
+                            subtitle: "$99/yr Store & Notarization"
+                        )
+                        supportPillarCard(
+                            icon: "hifispeaker.2",
+                            title: "DAC Hardware",
+                            subtitle: "Real USB & Headphone Testing"
+                        )
+                        supportPillarCard(
+                            icon: "chevron.left.forwardslash.chevron.right",
+                            title: "Open Source",
+                            subtitle: "Ongoing Maintenance"
+                        )
+                    }
+                }
+
+                // Contribution Tiers (3 equal-width conversion cards)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("CONTRIBUTION TIERS")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .tracking(0.8)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("One-time via Mac App Store · No subscription")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    if totalTracksPlayed > 0 {
+                        Text("You've played \(totalTracksPlayed) tracks in YM Pro")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(Array(TipJarManager.tiers.enumerated()), id: \.element.id) { index, tier in
+                            supportTierCard(tier: tier, isFeatured: index == 1)
+                        }
+                    }
+                }
+
+                if let message = tipJar.statusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: tipJar.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                        Text(message)
+                            .font(.system(size: 12))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if tipJar.productsByID.isEmpty && !tipJar.isLoadingProducts {
+                            Button("Retry") {
+                                Task { await tipJar.loadProducts(force: true) }
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .buttonStyle(.link)
+                        }
+                    }
+                    .padding(12)
+                    .background(
+                        (tipJar.statusIsError ? Color.orange : accent).opacity(0.1),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .foregroundStyle(tipJar.statusIsError ? Color.orange : accent)
+                }
+
+                // Zero-pressure goodwill footer
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cannot contribute financially right now?")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Text("Sharing YM Pro with another listener or leaving an honest rating helps the project reach more people.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Button {
+                        if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Text("Rate App")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+
+                    #if DIRECT_DISTRIBUTION
+                    Button {
+                        NSWorkspace.shared.open(TipJarManager.directSponsorURL)
+                    } label: {
+                        Text("GitHub Sponsors")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accent)
+                    #endif
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+            }
+            .padding(24)
+        }
+        .task {
+            async let productsLoad: Void = tipJar.loadProducts()
+            async let playCountLoad: Int = Task.detached(priority: .utility) {
+                (try? AppDatabase.shared.fetchTotalPlayCount()) ?? 0
+            }.value
+
+            totalTracksPlayed = await playCountLoad
+            _ = await productsLoad
+        }
+    }
+
+    private func supportPillarCard(icon: String, title: String, subtitle: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func supportTierCard(tier: TipTierDescriptor, isFeatured: Bool) -> some View {
+        let product = tipJar.product(for: tier)
+        let isPurchasing = tipJar.purchasingProductID == tier.id
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center) {
+                Image(systemName: tier.icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isFeatured ? accent : .primary.opacity(0.8))
+                    .frame(width: 30, height: 30)
+                    .background((isFeatured ? accent : Color.primary).opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
                 Spacer()
-                if tipJar.totalTipsCount > 0 {
-                    Label("\(tipJar.totalTipsCount)×", systemImage: "sparkles")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+
+                if isFeatured {
+                    Text("Most Chosen")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
                         .background(accent.opacity(0.16), in: Capsule())
                         .foregroundStyle(accent)
                 }
             }
 
-            VStack(spacing: 8) {
-                ForEach(TipJarManager.tiers) { tier in
-                    let product = tipJar.product(for: tier)
-                    let isPurchasing = tipJar.purchasingProductID == tier.id
+            VStack(alignment: .leading, spacing: 4) {
+                Text(product?.displayName ?? tier.fallbackTitle)
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
 
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(accent.opacity(0.14))
-                                .frame(width: 32, height: 32)
-                            Image(systemName: tier.icon)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(accent)
-                        }
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(product?.displayName ?? tier.fallbackTitle)
-                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                            Text(product?.description ?? tier.fallbackSubtitle)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        Button {
-                            Task {
-                                await tipJar.purchase(tier)
-                            }
-                        } label: {
-                            Group {
-                                if isPurchasing {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Text(product?.displayPrice ?? "Unavailable")
-                                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                                }
-                            }
-                            .frame(minWidth: 68)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                product != nil ? accent : Color.primary.opacity(0.12),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(product != nil ? Color.white : Color.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(product == nil || tipJar.purchasingProductID != nil)
-                    }
-                    .padding(10)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
+                Text(product?.description ?? tier.fallbackSubtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 42, alignment: .topLeading)
             }
 
-            if let message = tipJar.statusMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: tipJar.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 11))
-                    Text(message)
-                        .font(.system(size: 11))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    if tipJar.productsByID.isEmpty && !tipJar.isLoadingProducts {
-                        Button("Retry") {
-                            Task { await tipJar.loadProducts(force: true) }
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .buttonStyle(.link)
-                    }
-                }
-                .foregroundStyle(tipJar.statusIsError ? Color.orange : accent)
-            }
+            Spacer(minLength: 4)
 
-            #if DIRECT_DISTRIBUTION
             Button {
-                NSWorkspace.shared.open(TipJarManager.directSponsorURL)
+                Task {
+                    await tipJar.purchase(tier)
+                }
             } label: {
-                Label("Sponsor on GitHub", systemImage: "heart.fill")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                Group {
+                    if isPurchasing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if let product {
+                        Text("Contribute \(product.displayPrice)")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                    } else {
+                        Text(tipJar.isLoadingProducts ? "Loading…" : "Unavailable")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(
+                    product != nil
+                        ? (isFeatured ? accent : Color.primary.opacity(0.12))
+                        : Color.primary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .foregroundStyle(
+                    product != nil
+                        ? (isFeatured ? Color.white : Color.primary)
+                        : Color.secondary
+                )
             }
-            .buttonStyle(.bordered)
-            .tint(accent)
-            #endif
+            .buttonStyle(.plain)
+            .disabled(product == nil || tipJar.purchasingProductID != nil)
         }
         .padding(14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: .infinity, minHeight: 196, alignment: .topLeading)
+        .background(
+            isFeatured ? accent.opacity(0.07) : Color.primary.opacity(0.035),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(accent.opacity(0.22), lineWidth: 1)
+                .stroke(
+                    isFeatured ? accent.opacity(0.45) : Color.primary.opacity(0.1),
+                    lineWidth: isFeatured ? 1.25 : 1
+                )
         )
-        .task {
-            await tipJar.loadProducts()
-        }
     }
 }

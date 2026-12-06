@@ -22,21 +22,21 @@ final class TipJarManager: ObservableObject {
     static let tiers: [TipTierDescriptor] = [
         TipTierDescriptor(
             id: "com.yonesh.ympro.mac.tip.coffee",
-            icon: "cup.and.saucer.fill",
-            fallbackTitle: "Buy Me a Coffee",
-            fallbackSubtitle: "Fuel bug fixes & maintenance"
+            icon: "cup.and.saucer",
+            fallbackTitle: "Coffee",
+            fallbackSubtitle: "A small gesture of encouragement for ongoing updates and fixes."
         ),
         TipTierDescriptor(
             id: "com.yonesh.ympro.mac.tip.dac",
-            icon: "hifispeaker.fill",
+            icon: "hifispeaker.2",
             fallbackTitle: "Hi-Res Supporter",
-            fallbackSubtitle: "Back CoreAudio HAL & DSP work"
+            fallbackSubtitle: "Helps cover annual Apple Developer fees and CoreAudio testing."
         ),
         TipTierDescriptor(
             id: "com.yonesh.ympro.mac.tip.patron",
-            icon: "sparkles",
+            icon: "waveform.circle",
             fallbackTitle: "Audiophile Patron",
-            fallbackSubtitle: "Help fund test DACs & releases"
+            fallbackSubtitle: "Directly funds USB DAC hardware testing and new engine features."
         )
     ]
 
@@ -148,7 +148,7 @@ final class TipJarManager: ObservableObject {
     func recordSuccessfulTip(productName: String) {
         totalTipsCount += 1
         userDefaults.set(totalTipsCount, forKey: Self.tipsCountKey)
-        statusMessage = "Thank you so much for supporting YM Pro (\(productName))!"
+        statusMessage = "Thank you for backing YM Pro (\(productName)). Your support keeps this project free and independent."
         statusIsError = false
     }
 

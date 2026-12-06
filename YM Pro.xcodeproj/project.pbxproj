@@ -9,7 +9,9 @@
 /* Begin PBXBuildFile section */
 		00810469676C045B440BDDC6 /* PlaybackViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E134E7DB8CB1FC45B55D2587 /* PlaybackViewModel.swift */; };
 		02A7A4B6A17114412D028F0A /* hires.png in Resources */ = {isa = PBXBuildFile; fileRef = 889A84984E77A80E81F2422E /* hires.png */; };
+		054BB60DFA29C6C3B0E07387 /* SignalPathCardRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E15843E6FA39A175820D45F /* SignalPathCardRenderer.swift */; };
 		0A4F319DBF8C46150E879405 /* AppDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61919E47E4C262214B089F45 /* AppDatabase.swift */; };
+		0AA2C0642A19E85B55A98A0C /* WhatsNewSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41D77B9592111ABD2C88A87F /* WhatsNewSheetView.swift */; };
 		0ABBD1F1D4871550AB97AEB5 /* PlaylistPortabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D41E31BEF9A9A45DB610B707 /* PlaylistPortabilityTests.swift */; };
 		0AE622E0B88025B3417B4069 /* PlaybackDefaultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B20E16CB3F05323B168DD0B /* PlaybackDefaultsTests.swift */; };
 		0D3B635FF8B75F1369C24D7B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D4B7F9E2B05E3FCD91FF1771 /* Assets.xcassets */; };
@@ -133,6 +135,7 @@
 		3722A4A0A782BCD0263B7255 /* AudioDeviceRenderCallback.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = AudioDeviceRenderCallback.c; sourceTree = "<group>"; };
 		3AA3746921016FB0A7967066 /* FolderNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderNode.swift; sourceTree = "<group>"; };
 		3B31E615833331A8DB981C7D /* FLACDecoderWorker.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = FLACDecoderWorker.c; sourceTree = "<group>"; };
+		41D77B9592111ABD2C88A87F /* WhatsNewSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewSheetView.swift; sourceTree = "<group>"; };
 		42A82CB847C27B8ABF1A3687 /* PlaylistManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistManager.swift; sourceTree = "<group>"; };
 		46098959A179314291117FA0 /* ImageDownsampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageDownsampler.swift; sourceTree = "<group>"; };
 		4BF9C05B41C9A07B3654DD95 /* TestTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestTable.swift; sourceTree = "<group>"; };
@@ -164,6 +167,7 @@
 		9B8852DAF930802CF49EC0E4 /* TipJarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipJarTests.swift; sourceTree = "<group>"; };
 		9B92A648F3BAE9A1CF1D4FCE /* LibraryScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryScanner.swift; sourceTree = "<group>"; };
 		9DDC3F8ECDD606A9826A8DC6 /* FLACDecoderWorker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FLACDecoderWorker.h; sourceTree = "<group>"; };
+		9E15843E6FA39A175820D45F /* SignalPathCardRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignalPathCardRenderer.swift; sourceTree = "<group>"; };
 		A619ED194344FCEA5D5D2C36 /* ArtistDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtistDetailView.swift; sourceTree = "<group>"; };
 		A79CDE38367083399B50D9AE /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A965E926564E6F5FAB9150CC /* ytsplayer.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ytsplayer.entitlements; sourceTree = "<group>"; };
@@ -374,9 +378,11 @@
 				18EA526B232720C482FAE9E6 /* QueueView.swift */,
 				C1C1F3B1F88EBB707D645916 /* SearchView.swift */,
 				DC8E69BA1FF0469964FEEB5A /* SettingsView.swift */,
+				9E15843E6FA39A175820D45F /* SignalPathCardRenderer.swift */,
 				FF8299882B1C57115FF413F9 /* SignalPathPopoverView.swift */,
 				98DFBFC3C94E7FDFF00E2FEC /* SmartPlaylistEditorSheet.swift */,
 				4ED52DDFBF41815E6D0017B1 /* TracksView.swift */,
+				41D77B9592111ABD2C88A87F /* WhatsNewSheetView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -643,6 +649,7 @@
 				3492A26B16DD2B945C1CAD0A /* QueueView.swift in Sources */,
 				69B8C6685A4C47CF53E9F9F7 /* SearchView.swift in Sources */,
 				952BC305B45ADB3A27373822 /* SettingsView.swift in Sources */,
+				054BB60DFA29C6C3B0E07387 /* SignalPathCardRenderer.swift in Sources */,
 				3A7A86F058424C1DECE84F9A /* SignalPathPopoverView.swift in Sources */,
 				EBE571D3692A443AC2353BEE /* SmartPlaylistEditorSheet.swift in Sources */,
 				BB8A862F03E52F5BC011E2F0 /* TestTable.swift in Sources */,
@@ -650,6 +657,7 @@
 				1901646F46E221197510A051 /* TipJarManager.swift in Sources */,
 				FA97C68BC7F557B058F65908 /* TrackDropPayload.swift in Sources */,
 				F1E9CEE1623FBBF207CC8711 /* TracksView.swift in Sources */,
+				0AA2C0642A19E85B55A98A0C /* WhatsNewSheetView.swift in Sources */,
 				9AB2ABF645FF69EAD08DA39B /* ytsplayerApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

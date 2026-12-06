@@ -30,6 +30,10 @@ struct ContentView: View {
     @State private var selectedTab: AppTab? = .home
     @State private var showFullScreenPlayer = false
     @State private var showSettings = false
+    @State private var showWhatsNew = false
+    @State private var pendingSupportFromWhatsNew = false
+    @State private var whatsNewCheckTask: Task<Void, Never>? = nil
+    @State private var settingsSelectedTab = "appearance"
     @State private var showFolderPicker = false
     @State private var isAllPlaylistsDropTargeted = false
     @AppStorage("showNowPlayingInspector") private var showInspector = false
@@ -37,6 +41,11 @@ struct ContentView: View {
     @EnvironmentObject var themeManager: ThemeManager
 
     @AppStorage("introFinished") private var introFinished = false
+    @AppStorage("lastSeenWhatsNewVersion") private var lastSeenWhatsNewVersion = ""
+
+    private var currentAppVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+    }
     init(halEngine: CoreAudioHALEngine, db: DatabasePool, playbackVM: PlaybackViewModel) {
         self.halEngine = halEngine
         self.db = db
@@ -46,7 +55,8 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        Group {
+            NavigationSplitView {
             // ── Sidebar ────────────────────────────────────────────────────
             VStack(spacing: 0) {
                 List(selection: $selectedTab) {
@@ -62,7 +72,10 @@ struct ContentView: View {
                         Label("Artists", systemImage: "music.mic").tag(AppTab.artists)
                         Label("Tracks", systemImage: "music.note.list").tag(AppTab.tracks)
                         Label("Hierarchy", systemImage: "folder").tag(AppTab.hierarchy)
-                        Button(action: { showSettings = true }) {
+                        Button(action: {
+                            settingsSelectedTab = "appearance"
+                            showSettings = true
+                        }) {
                             Label("Settings", systemImage: "gearshape")
                         }
                         .buttonStyle(.plain)
@@ -112,11 +125,15 @@ struct ContentView: View {
                 Divider()
                     .background(Color.primary.opacity(0.1))
                 
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
+                    SidebarSupportButton(accent: themeManager.accentColor.color) {
+                        settingsSelectedTab = "support"
+                        showSettings = true
+                    }
+
                     SidebarOutputStatusCard(playbackVM: playbackVM, halEngine: halEngine)
 
-                    let versionString = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
-                    Text("YM Pro v\(versionString)")
+                    Text("YM Pro v\(currentAppVersion)")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundStyle(.tertiary)
                 }
@@ -208,11 +225,20 @@ struct ContentView: View {
         }
 
         .sheet(isPresented: $showSettings) {
-            SettingsView(libraryVM: libraryVM, playbackVM: playbackVM, halEngine: halEngine)
-                .frame(width: 500, height: 400)
+            SettingsView(
+                libraryVM: libraryVM,
+                playbackVM: playbackVM,
+                halEngine: halEngine,
+                initialTab: settingsSelectedTab
+            )
+            .id(settingsSelectedTab)
+            .frame(width: 740, height: 590)
         }
         .background(
-            Button("") { showSettings = true }
+            Button("") {
+                settingsSelectedTab = "appearance"
+                showSettings = true
+            }
                 .keyboardShortcut(",", modifiers: .command)
                 .hidden()
         )
@@ -227,6 +253,16 @@ struct ContentView: View {
             playbackVM.onQueueEnded = {
                 handleQueueEnded()
             }
+            scheduleWhatsNewCheckIfNeeded()
+        }
+        .onChange(of: introFinished) { _, isFinished in
+            if isFinished {
+                scheduleWhatsNewCheckIfNeeded()
+            }
+        }
+        .onDisappear {
+            whatsNewCheckTask?.cancel()
+            whatsNewCheckTask = nil
         }
 
         .fileImporter(
@@ -247,6 +283,58 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSearch)) { _ in
             selectedTab = .search
+        }
+        }
+        .sheet(
+            isPresented: $showWhatsNew,
+            onDismiss: {
+                if pendingSupportFromWhatsNew {
+                    pendingSupportFromWhatsNew = false
+                    settingsSelectedTab = "support"
+                    showSettings = true
+                }
+            }
+        ) {
+            WhatsNewSheetView(
+                version: currentAppVersion,
+                onContinue: {
+                    showWhatsNew = false
+                },
+                onSupport: {
+                    pendingSupportFromWhatsNew = true
+                    showWhatsNew = false
+                }
+            )
+        }
+    }
+
+    private func scheduleWhatsNewCheckIfNeeded() {
+        guard introFinished,
+              !showSettings,
+              !showWhatsNew,
+              !showFullScreenPlayer,
+              !showFolderPicker,
+              !playbackVM.isPlaying,
+              lastSeenWhatsNewVersion != currentAppVersion else {
+            return
+        }
+
+        whatsNewCheckTask?.cancel()
+        whatsNewCheckTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled,
+                  introFinished,
+                  !showSettings,
+                  !showWhatsNew,
+                  !showFullScreenPlayer,
+                  !showFolderPicker,
+                  !playbackVM.isPlaying,
+                  lastSeenWhatsNewVersion != currentAppVersion else {
+                return
+            }
+            // Mark version as seen immediately when presenting so dismissing early never re-triggers.
+            lastSeenWhatsNewVersion = currentAppVersion
+            showWhatsNew = true
         }
     }
 
@@ -515,5 +603,56 @@ private struct SidebarPlaylistRow: View {
             }
         }
         return true
+    }
+}
+
+private struct SidebarSupportButton: View {
+    let accent: Color
+    let action: () -> Void
+    @ObservedObject private var tipJar = TipJarManager.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image("Logo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Support YM Pro")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(tipJar.totalTipsCount > 0 ? "Active Supporter · Free forever" : "Free forever · Tip jar")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isHovered ? accent.opacity(0.12) : Color.primary.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isHovered ? accent.opacity(0.35) : Color.primary.opacity(0.09), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { isHovered = $0 }
+        .help("Support independent development of YM Pro")
     }
 }
