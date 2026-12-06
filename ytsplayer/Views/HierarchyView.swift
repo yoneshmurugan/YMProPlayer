@@ -2,6 +2,7 @@
 // ytsplayer
 
 import SwiftUI
+import AppKit
 
 struct HierarchyItem: Identifiable, Equatable {
     let id: String
@@ -23,6 +24,7 @@ struct HierarchyView: View {
     @State private var isScanning = false
     @State private var selectedItemIds: Set<String> = []
     @State private var folderLoadTask: Task<Void, Never>? = nil
+    @State private var showFolderPicker = false
     
     @AppStorage("isHierarchyGridView") private var isGridView = true
     
@@ -79,8 +81,22 @@ struct HierarchyView: View {
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
-                    .padding(.trailing, 16)
+                    .padding(.trailing, 12)
                 }
+
+                Button(action: { showFolderPicker = true }) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Color.primary.opacity(0.8))
+                        .frame(width: 28, height: 26)
+                        .background(Color.primary.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Add Folder…")
+                .accessibilityLabel("Add Folder…")
+                .padding(.trailing, 8)
                 
                 // View Toggles (Grid / List)
                 HStack(spacing: 0) {
@@ -123,11 +139,18 @@ struct HierarchyView: View {
             } else if items.isEmpty {
                 VStack(spacing: 16) {
                     Spacer()
-                    Image(systemName: "folder.badge.minus")
+                    Image(systemName: currentPath == nil ? "folder.badge.plus" : "folder.badge.minus")
                         .font(.system(size: 50))
                         .foregroundStyle(.primary.opacity(0.2))
-                    Text("Folder is empty")
+                    Text(currentPath == nil ? "No music folders added" : "Folder is empty")
                         .foregroundStyle(.secondary)
+                    if currentPath == nil {
+                        Button("Add Folder…") {
+                            showFolderPicker = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                    }
                     Spacer()
                 }
             } else {
@@ -158,6 +181,8 @@ struct HierarchyView: View {
                                     isSelected: selectedItemIds.contains(item.id),
                                     selectedItemIds: selectedItemIds,
                                     allItems: items,
+                                    libraryVM: libraryVM,
+                                    playbackVM: playbackVM,
                                     onToggleSelection: {
                                         if selectedItemIds.contains(item.id) {
                                             selectedItemIds.remove(item.id)
@@ -181,6 +206,8 @@ struct HierarchyView: View {
                                     isSelected: selectedItemIds.contains(item.id),
                                     selectedItemIds: selectedItemIds,
                                     allItems: items,
+                                    libraryVM: libraryVM,
+                                    playbackVM: playbackVM,
                                     onToggleSelection: {
                                         if selectedItemIds.contains(item.id) {
                                             selectedItemIds.remove(item.id)
@@ -213,6 +240,19 @@ struct HierarchyView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
             scanCurrentFolder(showSpinner: false)
+        }
+        .fileImporter(
+            isPresented: $showFolderPicker,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result {
+                for url in urls {
+                    _ = url.startAccessingSecurityScopedResource()
+                    libraryVM.addFolder(url: url)
+                }
+                libraryVM.startScan()
+            }
         }
     }
     
@@ -368,12 +408,226 @@ struct HierarchyView: View {
     }
 }
 
+// MARK: - Shared Item Actions & Context Menu
+private struct HierarchyItemContextMenuModifier: ViewModifier {
+    let item: HierarchyItem
+    let isSelected: Bool
+    let selectedItemIds: Set<String>
+    let allItems: [HierarchyItem]
+    let libraryVM: LibraryViewModel
+    let playbackVM: PlaybackViewModel
+    let onToggleSelection: () -> Void
+
+    @EnvironmentObject var playlistManager: PlaylistManager
+    @Environment(\.openWindow) var openWindow
+
+    private var activeItems: [HierarchyItem] {
+        if selectedItemIds.contains(item.id) && selectedItemIds.count > 1 {
+            return allItems.filter { selectedItemIds.contains($0.id) }
+        }
+        return [item]
+    }
+
+    private var regularPlaylists: [PlaylistViewModel] {
+        playlistManager.playlists.filter { !$0.isSmart }
+    }
+
+    func body(content: Content) -> some View {
+        content.contextMenu {
+            Button(isSelected ? "Deselect" : "Select") {
+                onToggleSelection()
+            }
+            Divider()
+
+            if item.isDirectory {
+                Button("Play") {
+                    performPlay(shuffled: false)
+                }
+                Button("Shuffle Play") {
+                    performPlay(shuffled: true)
+                }
+                Button("Play Next") {
+                    performPlayNext()
+                }
+                Button("Add to Queue") {
+                    performAddToQueue()
+                }
+                Divider()
+            } else {
+                Button("Play Next") {
+                    performPlayNext()
+                }
+                Button("Add to Queue") {
+                    performAddToQueue()
+                }
+                Divider()
+            }
+
+            Menu("Add to Playlist") {
+                Button("New Playlist…") {
+                    performAddToPlaylist(targetPlaylistId: nil)
+                }
+                if !regularPlaylists.isEmpty {
+                    Divider()
+                    ForEach(regularPlaylists) { playlist in
+                        Button(playlist.name) {
+                            performAddToPlaylist(targetPlaylistId: playlist.id)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+            Button("Show in Finder") {
+                let urls = activeItems.map { URL(fileURLWithPath: $0.url.path) }
+                if !urls.isEmpty {
+                    NSWorkspace.shared.activateFileViewerSelecting(urls)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func collectActionTracks() async -> [TrackViewModel] {
+        let targets = activeItems
+        var collected: [TrackViewModel] = []
+        var seenPaths = Set<String>()
+
+        for target in targets {
+            if target.isDirectory {
+                let folderTracks = await libraryVM.collectTracksForFolderAction(folderURL: target.url)
+                for track in folderTracks where seenPaths.insert(track.filePath).inserted {
+                    collected.append(track)
+                }
+            } else if let tId = target.trackId, let track = try? AppEnvironment.shared.db.fetchTrack(byId: tId) {
+                if seenPaths.insert(track.filePath).inserted {
+                    collected.append(track)
+                }
+            } else if let track = libraryVM.fetchTrack(byPath: target.url.path) {
+                if seenPaths.insert(track.filePath).inserted {
+                    collected.append(track)
+                }
+            } else {
+                let extracted = await LibraryScanner.shared.extractTracks(from: [target.url])
+                for track in extracted.tracks where seenPaths.insert(track.filePath).inserted {
+                    collected.append(track)
+                }
+            }
+        }
+        return collected
+    }
+
+    private func playbackContextForActiveItems() -> PlaybackContext {
+        if activeItems.count == 1, let single = activeItems.first, single.isDirectory {
+            return .hierarchy(folderUrl: single.url)
+        }
+        return .none
+    }
+
+    private func performPlay(shuffled: Bool) {
+        Task { @MainActor in
+            let tracks = await collectActionTracks()
+            guard let first = tracks.first else { return }
+            if shuffled {
+                playbackVM.playShuffled(tracks: tracks)
+            } else {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: playbackContextForActiveItems())
+            }
+        }
+    }
+
+    private func performPlayNext() {
+        Task { @MainActor in
+            let tracks = await collectActionTracks()
+            guard let first = tracks.first else { return }
+            if playbackVM.queue.isEmpty {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: playbackContextForActiveItems())
+            } else {
+                // Reverse insertion keeps [T1, T2, ...] in order immediately after the current track.
+                for track in tracks.reversed() {
+                    playbackVM.playNext(track)
+                }
+            }
+        }
+    }
+
+    private func performAddToQueue() {
+        Task { @MainActor in
+            let tracks = await collectActionTracks()
+            guard let first = tracks.first else { return }
+            if playbackVM.queue.isEmpty {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: playbackContextForActiveItems())
+            } else {
+                for track in tracks {
+                    playbackVM.enqueue(track)
+                }
+            }
+        }
+    }
+
+    private func performAddToPlaylist(targetPlaylistId: Int64?) {
+        Task { @MainActor in
+            let tracks = await collectActionTracks()
+            guard !tracks.isEmpty else { return }
+
+            let unindexedURLs = tracks.filter { $0.id <= 0 }.map { URL(fileURLWithPath: $0.filePath) }
+            if !unindexedURLs.isEmpty {
+                _ = try? await LibraryScanner.shared.importExternalURLsForPlaylist(unindexedURLs, intoPlaylistId: -1)
+            }
+
+            var resolvedIds: [Int64] = []
+            resolvedIds.reserveCapacity(tracks.count)
+            for track in tracks {
+                if track.id > 0 {
+                    resolvedIds.append(track.id)
+                } else if let dbTrack = libraryVM.fetchTrack(byPath: track.filePath) {
+                    resolvedIds.append(dbTrack.id)
+                }
+            }
+            guard !resolvedIds.isEmpty else { return }
+
+            if let existingId = targetPlaylistId {
+                playlistManager.addTracks(to: existingId, trackIds: resolvedIds)
+                openWindow(id: "PlaylistEditor", value: existingId)
+            } else if let newId = playlistManager.createPlaylist(name: "New Playlist") {
+                playlistManager.addTracks(to: newId, trackIds: resolvedIds)
+                openWindow(id: "PlaylistEditor", value: newId)
+            }
+        }
+    }
+}
+
+@MainActor
+private func hierarchyActiveTrackIds(
+    item: HierarchyItem,
+    selectedItemIds: Set<String>,
+    allItems: [HierarchyItem],
+    libraryVM: LibraryViewModel
+) -> [Int64] {
+    var trackIds: [Int64] = []
+    let activeItems = selectedItemIds.contains(item.id) && selectedItemIds.count > 1
+        ? allItems.filter { selectedItemIds.contains($0.id) }
+        : [item]
+
+    for i in activeItems {
+        if let tId = i.trackId {
+            trackIds.append(tId)
+        } else if i.isDirectory {
+            let matching = libraryVM.fetchTracksRecursively(inFolder: i.url.path).map(\.id)
+            trackIds.append(contentsOf: matching)
+        }
+    }
+    return trackIds
+}
+
 // MARK: - Grid Item
 struct HierarchyGridItem: View, Equatable {
     let item: HierarchyItem
     let isSelected: Bool
     let selectedItemIds: Set<String>
     let allItems: [HierarchyItem]
+    let libraryVM: LibraryViewModel
+    let playbackVM: PlaybackViewModel
     let onToggleSelection: () -> Void
     
     static func == (lhs: HierarchyGridItem, rhs: HierarchyGridItem) -> Bool {
@@ -386,9 +640,6 @@ struct HierarchyGridItem: View, Equatable {
     }
     
     @State private var isHovered = false
-    @EnvironmentObject var playlistManager: PlaylistManager
-    @Environment(\.openWindow) var openWindow
-    @EnvironmentObject var playbackVM: PlaybackViewModel
     
     var body: some View {
         VStack(spacing: 12) {
@@ -423,46 +674,17 @@ struct HierarchyGridItem: View, Equatable {
         }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .contextMenu {
-            Button(isSelected ? "Deselect" : "Select") {
-                onToggleSelection()
-            }
-            Divider()
-            if !item.isDirectory {
-                Button("Play Next") {
-                    if let tId = item.trackId, let track = getTrack(by: tId) {
-                        playbackVM.playNext(track)
-                    }
-                }
-                Button("Add to Queue") {
-                    if let tId = item.trackId, let track = getTrack(by: tId) {
-                        playbackVM.enqueue(track)
-                    }
-                }
-                Divider()
-            }
-            Menu("Add to Playlist") {
-                Button("New Playlist...") {
-                    let tIds = getActiveTrackIds()
-                    if !tIds.isEmpty, let id = playlistManager.createPlaylist(name: "New Playlist") {
-                        playlistManager.addTracks(to: id, trackIds: tIds)
-                        openWindow(id: "PlaylistEditor", value: id)
-                    }
-                }
-                if !playlistManager.playlists.isEmpty {
-                    Divider()
-                    ForEach(playlistManager.playlists) { playlist in
-                        Button(playlist.name) {
-                            let tIds = getActiveTrackIds()
-                            if !tIds.isEmpty {
-                                playlistManager.addTracks(to: playlist.id, trackIds: tIds)
-                                openWindow(id: "PlaylistEditor", value: playlist.id)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        .modifier(
+            HierarchyItemContextMenuModifier(
+                item: item,
+                isSelected: isSelected,
+                selectedItemIds: selectedItemIds,
+                allItems: allItems,
+                libraryVM: libraryVM,
+                playbackVM: playbackVM,
+                onToggleSelection: onToggleSelection
+            )
+        )
         .draggable(createDragPayload()) {
             HierarchyDragPreview(
                 item: item,
@@ -470,33 +692,9 @@ struct HierarchyGridItem: View, Equatable {
             )
         }
     }
-    
-    // Helper to fetch track details for playbackVM queues if needed
-    private func getTrack(by id: Int64) -> TrackViewModel? {
-        return try? AppEnvironment.shared.db.fetchTrack(byId: id)
-    }
-
-    private func getActiveTrackIds() -> [Int64] {
-        var trackIds: [Int64] = []
-        let activeItems = selectedItemIds.contains(item.id) && selectedItemIds.count > 1
-            ? allItems.filter { selectedItemIds.contains($0.id) }
-            : [item]
-            
-        for i in activeItems {
-            if let tId = i.trackId {
-                trackIds.append(tId)
-            } else if i.isDirectory {
-                let prefix = i.url.path
-                let allTracks = (try? AppEnvironment.shared.db.fetchTrackViewModelsPage(limit: 999999, offset: 0, filterPath: prefix)) ?? []
-                let matching = allTracks.map { $0.id }
-                trackIds.append(contentsOf: matching)
-            }
-        }
-        return trackIds
-    }
 
     private func createDragPayload() -> TrackDropPayload {
-        return TrackDropPayload(trackIds: getActiveTrackIds())
+        TrackDropPayload(trackIds: hierarchyActiveTrackIds(item: item, selectedItemIds: selectedItemIds, allItems: allItems, libraryVM: libraryVM))
     }
     
     private var fallbackIcon: some View {
@@ -516,6 +714,8 @@ struct HierarchyListItem: View, Equatable {
     let isSelected: Bool
     let selectedItemIds: Set<String>
     let allItems: [HierarchyItem]
+    let libraryVM: LibraryViewModel
+    let playbackVM: PlaybackViewModel
     let onToggleSelection: () -> Void
     
     static func == (lhs: HierarchyListItem, rhs: HierarchyListItem) -> Bool {
@@ -528,9 +728,6 @@ struct HierarchyListItem: View, Equatable {
     }
     
     @State private var isHovered = false
-    @EnvironmentObject var playlistManager: PlaylistManager
-    @Environment(\.openWindow) var openWindow
-    @EnvironmentObject var playbackVM: PlaybackViewModel
     
     var body: some View {
         HStack(spacing: 16) {
@@ -567,46 +764,17 @@ struct HierarchyListItem: View, Equatable {
         .background(isHovered || isSelected ? Color.primary.opacity(isSelected ? 0.15 : 0.05) : Color.clear)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .contextMenu {
-            Button(isSelected ? "Deselect" : "Select") {
-                onToggleSelection()
-            }
-            Divider()
-            if !item.isDirectory {
-                Button("Play Next") {
-                    if let tId = item.trackId, let track = getTrack(by: tId) {
-                        playbackVM.playNext(track)
-                    }
-                }
-                Button("Add to Queue") {
-                    if let tId = item.trackId, let track = getTrack(by: tId) {
-                        playbackVM.enqueue(track)
-                    }
-                }
-                Divider()
-            }
-            Menu("Add to Playlist") {
-                Button("New Playlist...") {
-                    let tIds = getActiveTrackIds()
-                    if !tIds.isEmpty, let id = playlistManager.createPlaylist(name: "New Playlist") {
-                        playlistManager.addTracks(to: id, trackIds: tIds)
-                        openWindow(id: "PlaylistEditor", value: id)
-                    }
-                }
-                if !playlistManager.playlists.isEmpty {
-                    Divider()
-                    ForEach(playlistManager.playlists) { playlist in
-                        Button(playlist.name) {
-                            let tIds = getActiveTrackIds()
-                            if !tIds.isEmpty {
-                                playlistManager.addTracks(to: playlist.id, trackIds: tIds)
-                                openWindow(id: "PlaylistEditor", value: playlist.id)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        .modifier(
+            HierarchyItemContextMenuModifier(
+                item: item,
+                isSelected: isSelected,
+                selectedItemIds: selectedItemIds,
+                allItems: allItems,
+                libraryVM: libraryVM,
+                playbackVM: playbackVM,
+                onToggleSelection: onToggleSelection
+            )
+        )
         .draggable(createDragPayload()) {
             HierarchyDragPreview(
                 item: item,
@@ -615,32 +783,8 @@ struct HierarchyListItem: View, Equatable {
         }
     }
     
-    // Helper to fetch track details for playbackVM queues if needed
-    private func getTrack(by id: Int64) -> TrackViewModel? {
-        return try? AppEnvironment.shared.db.fetchTrack(byId: id)
-    }
-    
-    private func getActiveTrackIds() -> [Int64] {
-        var trackIds: [Int64] = []
-        let activeItems = selectedItemIds.contains(item.id) && selectedItemIds.count > 1
-            ? allItems.filter { selectedItemIds.contains($0.id) }
-            : [item]
-            
-        for i in activeItems {
-            if let tId = i.trackId {
-                trackIds.append(tId)
-            } else if i.isDirectory {
-                let prefix = i.url.path
-                let allTracks = (try? AppEnvironment.shared.db.fetchTrackViewModelsPage(limit: 999999, offset: 0, filterPath: prefix)) ?? []
-                let matching = allTracks.map { $0.id }
-                trackIds.append(contentsOf: matching)
-            }
-        }
-        return trackIds
-    }
-    
     private func createDragPayload() -> TrackDropPayload {
-        return TrackDropPayload(trackIds: getActiveTrackIds())
+        TrackDropPayload(trackIds: hierarchyActiveTrackIds(item: item, selectedItemIds: selectedItemIds, allItems: allItems, libraryVM: libraryVM))
     }
     
     private var fallbackIcon: some View {

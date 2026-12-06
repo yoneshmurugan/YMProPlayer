@@ -183,7 +183,9 @@ final class PlaybackViewModel: ObservableObject {
             UserDefaults.standard.set(eqEnabled, forKey: "dspEqEnabled")
             if eqEnabled {
                 self.isBitPerfect = false
-                self.setHogMode(false)
+                if self.isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
+                    self.setHogMode(false)
+                }
             }
         }
     }
@@ -194,7 +196,9 @@ final class PlaybackViewModel: ObservableObject {
             UserDefaults.standard.set(crossfeedEnabled, forKey: "dspCrossfeedEnabled")
             if crossfeedEnabled {
                 self.isBitPerfect = false
-                self.setHogMode(false)
+                if self.isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
+                    self.setHogMode(false)
+                }
             }
         }
     }
@@ -206,6 +210,64 @@ final class PlaybackViewModel: ObservableObject {
             }
             UserDefaults.standard.set(eqGains, forKey: "dspEqGains")
         }
+    }
+
+    @Published var eqPreampDB: Float = {
+        let raw = (UserDefaults.standard.object(forKey: "dspEqPreampDB") as? NSNumber)?.floatValue ?? 0.0
+        return EQPresetStore.clampPreamp(raw)
+    }() {
+        didSet {
+            let clamped = EQPresetStore.clampPreamp(eqPreampDB)
+            if eqPreampDB != clamped {
+                eqPreampDB = clamped
+                return
+            }
+            halEngine.setEQPreamp(db: clamped)
+            UserDefaults.standard.set(clamped, forKey: "dspEqPreampDB")
+        }
+    }
+
+    @Published var activeEQPresetName: String = UserDefaults.standard.string(forKey: "dspEqPresetName") ?? "Flat" {
+        didSet {
+            UserDefaults.standard.set(activeEQPresetName, forKey: "dspEqPresetName")
+        }
+    }
+
+    @Published private(set) var activeReplayGainDB: Double? = nil
+
+    var usesSoftwareVolume: Bool {
+        !isBitPerfect && !usesHardwareVolumeControl
+    }
+
+    var currentDownsampleRatio: Int {
+        Int(halEngine.currentDownsampleRatio)
+    }
+
+    var currentDeviceName: String {
+        halEngine.currentDeviceName
+    }
+
+    var currentHardwareSampleRate: Double {
+        halEngine.currentHardwareSampleRate
+    }
+
+    func applyEQPreset(_ preset: EQPreset) {
+        eqGains = EQPresetStore.normalizeGains(preset.gains)
+        eqPreampDB = EQPresetStore.clampPreamp(preset.preampDB)
+        activeEQPresetName = preset.displayTitle
+        if !eqEnabled {
+            eqEnabled = true
+        }
+    }
+
+    func resetEQToFlat() {
+        eqGains = Array(repeating: 0.0, count: 10)
+        eqPreampDB = 0.0
+        activeEQPresetName = "Flat"
+    }
+
+    func applyAutoPreamp() {
+        eqPreampDB = EQPresetStore.autoPreampDB(for: eqGains)
     }
     
     let halEngine: CoreAudioHALEngine
@@ -246,6 +308,7 @@ final class PlaybackViewModel: ObservableObject {
         
         self.halEngine.eqEnabled = self.eqEnabled
         self.halEngine.crossfeedEnabled = self.crossfeedEnabled
+        self.halEngine.setEQPreamp(db: self.eqPreampDB)
         for (index, gain) in self.eqGains.enumerated() {
             self.halEngine.setEQBandGain(index: index, gainDB: gain)
         }
@@ -513,6 +576,7 @@ final class PlaybackViewModel: ObservableObject {
                 pendingResumeSampleRate = 0
                 needsDeviceReloadOnResume = false
                 currentTrack = nil
+                activeReplayGainDB = nil
                 playbackProgress = 0.0
                 currentTimeString = "0:00"
                 totalTimeString = "0:00"
@@ -542,6 +606,7 @@ final class PlaybackViewModel: ObservableObject {
         currentSampleRate = 0
         currentBitDepth = 0
         currentTrack = nil
+        activeReplayGainDB = nil
         queue = []
         unshuffledQueue = []
         isShuffled = false
@@ -789,6 +854,7 @@ final class PlaybackViewModel: ObservableObject {
         // Apply ReplayGain based on settings
         let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "album"
         var gainScalar: Float = 1.0
+        var appliedReplayGainDB: Double? = nil
         if rgMode != "off" {
             // Extract metadata on a background thread so disk I/O doesn't hang UI
             let metaResult = await Task.detached { () -> (Bool, Double, Double) in
@@ -812,9 +878,11 @@ final class PlaybackViewModel: ObservableObject {
                 // Convert dB to linear scalar (10^(dB/20))
                 if targetGain != 0.0 {
                     gainScalar = Float(pow(10.0, targetGain / 20.0))
+                    appliedReplayGainDB = targetGain
                 }
             }
         }
+        self.activeReplayGainDB = appliedReplayGainDB
         AEC_SetTrackReplayGain(halEngine.context, gainScalar)
         
         // CoreAudioHALEngine prefers decoder-parsed ctx->sampleRate (> 0) over expectedSampleRate

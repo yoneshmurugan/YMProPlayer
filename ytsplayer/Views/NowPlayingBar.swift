@@ -16,6 +16,9 @@ struct NowPlayingBar: View {
     @State private var isFavoriteLocal = false
     @State private var isQueuePresented = false
     @State private var isDSPPresented = false
+    @State private var isFormatSignalPathPresented = false
+    @State private var isModeSignalPathPresented = false
+    @State private var isEQModalPresented = false
     @State private var isScrubberHovered = false
     @State private var isExternalDropTargeted = false
     @StateObject private var waveform = WaveformGenerator()
@@ -61,20 +64,32 @@ struct NowPlayingBar: View {
                             .minimumScaleFactor(0.8)
                     }
                     
-                    // Badges (Moved from center to under artist)
+                    // Badges (Moved from center to under artist) — clickable to inspect Signal Path
                     if vm.currentSampleRate > 0 {
-                        HStack(spacing: 4) {
-                            if vm.currentBitDepth >= 24 {
-                                badge(text: "Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                        Button(action: { isFormatSignalPathPresented.toggle() }) {
+                            HStack(spacing: 4) {
+                                if vm.currentBitDepth >= 24 {
+                                    badge(text: "Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                                }
+                                let ext = (vm.currentTrack?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
+                                if !ext.isEmpty { badge(text: ext) }
+                                let kHz = vm.currentSampleRate / 1000
+                                let rateStr = "\(kHz)kHz"
+                                badge(text: rateStr)
+                                if vm.currentBitDepth > 0 {
+                                    badge(text: "\(vm.currentBitDepth)-bit")
+                                }
                             }
-                            let ext = (vm.currentTrack?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
-                            if !ext.isEmpty { badge(text: ext) }
-                            let kHz = vm.currentSampleRate / 1000
-                            let rateStr = "\(kHz)kHz"
-                            badge(text: rateStr)
-                            if vm.currentBitDepth > 0 {
-                                badge(text: "\(vm.currentBitDepth)-bit")
-                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Inspect Live Signal Path & Output Device")
+                        .popover(isPresented: $isFormatSignalPathPresented, arrowEdge: .top) {
+                            SignalPathPopoverView(
+                                playbackVM: vm,
+                                onOpenEqualizer: { isEQModalPresented = true }
+                            )
                         }
                         .padding(.top, 2)
                     }
@@ -231,8 +246,11 @@ struct NowPlayingBar: View {
                     .focusable(false)
                     .help("DSP Settings (EQ & Crossfeed)")
                     .popover(isPresented: $isDSPPresented, arrowEdge: .top) {
-                        DSPSettingsView()
-                            .environmentObject(vm)
+                        DSPSettingsView(onOpenStudio: {
+                            isDSPPresented = false
+                            isEQModalPresented = true
+                        })
+                        .environmentObject(vm)
                     }
                     
                     // Mini-Player Toggle
@@ -278,13 +296,25 @@ struct NowPlayingBar: View {
                 }
                 
                 if vm.isHogMode || vm.isBitPerfect {
-                    HStack(spacing: 6) {
-                        if vm.isHogMode {
-                            modePill(title: "Hog Mode", color: .orange)
+                    Button(action: { isModeSignalPathPresented.toggle() }) {
+                        HStack(spacing: 6) {
+                            if vm.isHogMode {
+                                modePill(title: "Hog Mode", color: .orange)
+                            }
+                            if vm.isBitPerfect {
+                                modePill(title: "Bit-Perfect", color: Color(red: 0.78, green: 0.52, blue: 1.0))
+                            }
                         }
-                        if vm.isBitPerfect {
-                            modePill(title: "Bit-Perfect", color: Color(red: 0.78, green: 0.52, blue: 1.0))
-                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help("Inspect Live Signal Path & Output Settings")
+                    .popover(isPresented: $isModeSignalPathPresented, arrowEdge: .top) {
+                        SignalPathPopoverView(
+                            playbackVM: vm,
+                            onOpenEqualizer: { isEQModalPresented = true }
+                        )
                     }
                     .animation(.easeInOut(duration: 0.2), value: vm.isHogMode)
                     .animation(.easeInOut(duration: 0.2), value: vm.isBitPerfect)
@@ -310,6 +340,12 @@ struct NowPlayingBar: View {
         .shadow(color: Color.black.opacity(0.2), radius: 30, x: 0, y: 12)
         .padding(.horizontal, 32)
         .padding(.bottom, 32)
+        .sheet(isPresented: $isEQModalPresented) {
+            EQModalView(playbackVM: vm)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openEqualizerStudio)) { _ in
+            isEQModalPresented = true
+        }
     }
 
     // MARK: - Sub-views
@@ -523,122 +559,117 @@ final class WaveformGenerator: ObservableObject {
     }
 }
 
-// MARK: - DSP Settings View
+// MARK: - DSP Quick Popover View
 struct DSPSettingsView: View {
     @EnvironmentObject var playbackVM: PlaybackViewModel
-    
-    let eqLabels = ["31.5", "63", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
-    
+    var onOpenStudio: () -> Void = {}
+
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("DSP Settings")
-                    .font(.headline)
+                Label("DSP Quick Controls", systemImage: "dial.max")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
                 Spacer()
-            }
-            .padding(.bottom, 10)
-            
-            // Crossfeed Toggle
-            Toggle(isOn: $playbackVM.crossfeedEnabled) {
-                VStack(alignment: .leading) {
-                    Text("Bauer Crossfeed")
-                        .font(.subheadline)
-                        .fontWeight(.medium)
-                    Text("Reduces headphone listening fatigue by simulating stereo speaker crosstalk.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                if playbackVM.eqEnabled || playbackVM.crossfeedEnabled {
+                    Text("ACTIVE")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
                 }
             }
-            .toggleStyle(SwitchToggleStyle())
-            
-            Divider()
-            
-            // EQ Toggle
-            HStack {
+
+            Divider().opacity(0.4)
+
+            // Master EQ Quick Toggle + Active Preset Summary
+            VStack(alignment: .leading, spacing: 10) {
                 Toggle(isOn: $playbackVM.eqEnabled) {
-                    Text("10-Band Graphic Equalizer")
-                        .font(.subheadline)
-                        .fontWeight(.medium)
-                }
-                .toggleStyle(SwitchToggleStyle())
-                
-                Spacer()
-                
-                Button("Reset") {
-                    playbackVM.eqGains = Array(repeating: 0.0, count: 10)
-                }
-                .font(.caption)
-                .foregroundColor(.accentColor)
-                .disabled(!playbackVM.eqEnabled)
-            }
-            
-            // EQ Sliders
-            HStack(spacing: 12) {
-                ForEach(0..<10, id: \.self) { index in
-                    VStack {
-                        Text(String(format: "%+d", Int(playbackVM.eqGains[index])))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundColor(.secondary)
-                            .frame(height: 12)
-                        
-                        // Custom vertical slider approach
-                        GeometryReader { proxy in
-                            ZStack(alignment: .bottom) {
-                                Rectangle()
-                                    .fill(Color.gray.opacity(0.2))
-                                    .frame(width: 4)
-                                    .cornerRadius(2)
-                                
-                                let normalized = (playbackVM.eqGains[index] + 12.0) / 24.0
-                                
-                                Rectangle()
-                                    .fill(playbackVM.eqEnabled ? Color.accentColor : Color.gray)
-                                    .frame(width: 4, height: CGFloat(normalized) * proxy.size.height)
-                                    .cornerRadius(2)
-                                
-                                Circle()
-                                    .fill(Color.white)
-                                    .shadow(radius: 1)
-                                    .frame(width: 14, height: 14)
-                                    .offset(y: -CGFloat(normalized) * proxy.size.height + 7)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        guard playbackVM.eqEnabled else { return }
-                                        let percent = 1.0 - (value.location.y / proxy.size.height)
-                                        let clampedPercent = max(0.0, min(1.0, percent))
-                                        let db = Float(clampedPercent * 24.0 - 12.0)
-                                        // Snap to 0 if close
-                                        playbackVM.eqGains[index] = abs(db) < 0.5 ? 0.0 : db
-                                    }
-                            )
-                        }
-                        
-                        Text(eqLabels[index])
-                            .font(.system(size: 9))
-                            .foregroundColor(.secondary)
-                            .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("10-Band Graphic Equalizer")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        Text("Preset: \(playbackVM.activeEQPresetName) · Preamp \(String(format: "%+.1f dB", playbackVM.eqPreampDB))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-            }
-            .frame(height: 150)
-            .opacity(playbackVM.eqEnabled ? 1.0 : 0.5)
-            
-            if playbackVM.eqEnabled || playbackVM.crossfeedEnabled {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle")
-                        .foregroundColor(.yellow)
-                    Text("DSP is active. Output is no longer Bit-Perfect.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                // Compact 10-band mini sparkline preview
+                HStack(alignment: .center, spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach(0..<10, id: \.self) { index in
+                            let gain = index < playbackVM.eqGains.count ? playbackVM.eqGains[index] : 0.0
+                            let norm = CGFloat((max(-12, min(12, gain)) + 12.0) / 24.0)
+                            ZStack(alignment: .bottom) {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.12))
+                                    .frame(width: 4, height: 26)
+                                Capsule()
+                                    .fill(playbackVM.eqEnabled ? Color.accentColor : Color.gray.opacity(0.6))
+                                    .frame(width: 4, height: max(4, norm * 26))
+                            }
+                        }
+                    }
+
+                    Spacer()
+
+                    Button("Flat") {
+                        playbackVM.resetEQToFlat()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(playbackVM.activeEQPresetName == "Flat" && abs(playbackVM.eqPreampDB) < 0.05 && playbackVM.eqGains.allSatisfy { abs($0) < 0.05 })
                 }
-                .padding(.top, 10)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            // Crossfeed Quick Toggle
+            Toggle(isOn: $playbackVM.crossfeedEnabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Bauer Crossfeed")
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    Text("Simulates stereo speaker crosstalk for headphones")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Button(action: onOpenStudio) {
+                HStack {
+                    Image(systemName: "slider.vertical.3")
+                    Text("Open Equalizer Studio…")
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Text("⌘E")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+
+            if playbackVM.eqEnabled || playbackVM.crossfeedEnabled {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.blue)
+                    Text("DSP active — Bit-Perfect & Hog Mode bypassed.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .padding()
-        .frame(width: 380)
+        .padding(14)
+        .frame(width: 300)
     }
 }
 

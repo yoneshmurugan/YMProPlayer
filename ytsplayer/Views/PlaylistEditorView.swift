@@ -19,6 +19,27 @@ struct PlaylistEditorView: View {
     @State private var draggedItem: TrackViewModel?
     @State private var searchQuery: String = ""
     @State private var displayedTracks: [TrackViewModel] = []
+    @State private var showEditRulesSheet = false
+
+    private var currentPlaylist: PlaylistViewModel? {
+        playlistManager.playlists.first(where: { $0.id == playlistId })
+    }
+
+    private var isBuiltInSmart: Bool {
+        playlistId < 0
+    }
+
+    private var isCustomSmart: Bool {
+        currentPlaylist?.isSmart == true
+    }
+
+    private var isSmartPlaylist: Bool {
+        isBuiltInSmart || isCustomSmart
+    }
+
+    private var canModifyTracks: Bool {
+        playlistId >= 0 && !isSmartPlaylist
+    }
     
     var body: some View {
         VStack(spacing: 0) {
@@ -42,7 +63,7 @@ struct PlaylistEditorView: View {
                 .shadow(color: .black.opacity(0.4), radius: 16, y: 8)
                 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("PLAYLIST")
+                    Text(isSmartPlaylist ? "SMART PLAYLIST" : "PLAYLIST")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.purple)
                         .kerning(1.2)
@@ -52,9 +73,9 @@ struct PlaylistEditorView: View {
                         .font(.system(size: 28, weight: .bold))
                         .padding(.vertical, 4)
                         .textFieldStyle(.plain)
-                        .disabled(playlistId < 0)
+                        .disabled(isBuiltInSmart)
                         
-                        if playlistId >= 0 {
+                        if !isBuiltInSmart {
                             Button(action: savePlaylistName) {
                                 HStack {
                                     if showSavedCheckmark {
@@ -79,7 +100,7 @@ struct PlaylistEditorView: View {
                         }
                     }
                     
-                    HStack(spacing: 16) {
+                    HStack(spacing: 12) {
                         Button(action: {
                             if let first = tracks.first {
                                 playbackVM.play(track: first, queue: tracks, startIndex: 0, context: .allTracks)
@@ -114,11 +135,45 @@ struct PlaylistEditorView: View {
                         .disabled(tracks.isEmpty)
                         .opacity(tracks.isEmpty ? 0.5 : 1.0)
                         .help("Shuffle Play")
+
+                        if isCustomSmart {
+                            Button(action: { showEditRulesSheet = true }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "slider.horizontal.3")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("Edit Rules…")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 14)
+                                .frame(height: 36)
+                                .background(Capsule().fill(Color.indigo.opacity(0.65)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button(action: {
+                            let exportTitle = playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Playlist" : playlistName
+                            PlaylistExportImportUI.exportPlaylist(name: exportTitle, playlistId: playlistId, preloadedTracks: tracks)
+                        }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("Export Playlist…")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .background(Capsule().fill(Color.primary.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
                         
                         let totalDuration = tracks.reduce(0) { $0 + $1.duration }
                         Text("\(tracks.count) tracks • \(formatTotalDuration(totalDuration))")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
                             
                         Spacer()
                         
@@ -168,9 +223,9 @@ struct PlaylistEditorView: View {
                 Group {
                     if tracks.isEmpty {
                         VStack(spacing: 12) {
-                            Image(systemName: "square.and.arrow.down")
+                            Image(systemName: isSmartPlaylist ? "sparkles" : "square.and.arrow.down")
                                 .font(.system(size: 40))
-                            Text("Drag and drop songs here")
+                            Text(isSmartPlaylist ? "No tracks match the current rules" : "Drag and drop songs here")
                                 .font(.title3)
                         }
                         .foregroundColor(isHoveringDropZone ? .accentColor : .secondary)
@@ -190,7 +245,7 @@ struct PlaylistEditorView: View {
             .onDrop(
                 of: [UTType.ytsplayerTrack, UTType.fileURL],
                 delegate: PlaylistUnifiedDropDelegate(
-                    playlistId: playlistId,
+                    allowsDrops: canModifyTracks,
                     isHoveringDropZone: $isHoveringDropZone,
                     onTrackDrop: { payloads in
                         _ = handleDrop(items: payloads)
@@ -217,6 +272,14 @@ struct PlaylistEditorView: View {
         }
         .onChange(of: searchQuery) { _ in
             updateDisplayedTracks()
+        }
+        .sheet(isPresented: $showEditRulesSheet) {
+            if let pl = currentPlaylist, pl.isSmart {
+                SmartPlaylistEditorSheet(existingPlaylist: pl) { _ in
+                    loadPlaylist()
+                }
+                .environmentObject(playlistManager)
+            }
         }
         .confirmationDialog("Delete Playlist", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
@@ -246,13 +309,15 @@ struct PlaylistEditorView: View {
         
         guard let pl = playlistManager.playlists.first(where: { $0.id == playlistId }) else { return }
         
-        // Only update if it's different to prevent resetting while typing (if an external refresh happens)
-        if originalPlaylistName != pl.name || playlistName.isEmpty {
+        // Only update if it's different and user is not actively editing a dirty name
+        if playlistName.isEmpty || (playlistName == originalPlaylistName && originalPlaylistName != pl.name) {
             playlistName = pl.name
+            originalPlaylistName = pl.name
+        } else if originalPlaylistName.isEmpty {
             originalPlaylistName = pl.name
         }
         
-        tracks = (try? db.fetchTracksForPlaylist(playlistId: playlistId)) ?? []
+        tracks = (try? db.fetchTracks(forPlaylistId: playlistId)) ?? []
     }
     
     private func updateDisplayedTracks() {
@@ -278,6 +343,7 @@ struct PlaylistEditorView: View {
     }
     
     private func handleDrop(items: [TrackDropPayload]) -> Bool {
+        guard canModifyTracks else { return false }
         let allTrackIds = items.flatMap { $0.trackIds }
         guard !allTrackIds.isEmpty else { return false }
         
@@ -294,7 +360,7 @@ struct PlaylistEditorView: View {
 
     @MainActor
     private func handleExternalFileDrop(urls: [URL]) async {
-        guard playlistId >= 0, !urls.isEmpty else { return }
+        guard canModifyTracks, !urls.isEmpty else { return }
         do {
             _ = try await LibraryScanner.shared.importExternalURLsForPlaylist(urls, intoPlaylistId: playlistId)
             playlistManager.refreshPlaylists()
@@ -312,20 +378,20 @@ struct PlaylistEditorView: View {
             isPlaying: playbackVM.currentTrack?.id == track.id,
             onPlayNext: { playbackVM.playNext(track) },
             onEnqueue: { playbackVM.enqueue(track) },
-            showDragHandle: searchQuery.isEmpty,
+            showDragHandle: searchQuery.isEmpty && canModifyTracks,
             enableExportDrag: false,
-            onDragStarted: {
+            onDragStarted: canModifyTracks ? {
                 self.draggedItem = track
                 return NSItemProvider(object: track.id.description as NSString)
-            }
+            } : nil
         )
         .equatable()
         .onTapGesture {
             playbackVM.play(track: track, queue: displayedTracks, startIndex: index)
         }
-        .onDrop(of: [.plainText], delegate: PlaylistDropDelegate(item: track, items: $tracks, playlistId: playlistId, draggedItem: $draggedItem, isSearchActive: !searchQuery.isEmpty))
+        .onDrop(of: [.plainText], delegate: PlaylistDropDelegate(item: track, items: $tracks, canReorder: canModifyTracks, draggedItem: $draggedItem, isSearchActive: !searchQuery.isEmpty))
         .contextMenu {
-            if playlistId >= 0 {
+            if canModifyTracks {
                 Button("Remove from Playlist", role: .destructive) {
                     removeTrack(track)
                 }
@@ -384,7 +450,7 @@ struct PlaylistEditorView: View {
 struct PlaylistDropDelegate: DropDelegate {
     let item: TrackViewModel
     @Binding var items: [TrackViewModel]
-    let playlistId: Int64
+    let canReorder: Bool
     @Binding var draggedItem: TrackViewModel?
     let isSearchActive: Bool
 
@@ -392,12 +458,12 @@ struct PlaylistDropDelegate: DropDelegate {
         !info.hasItemsConforming(to: [UTType.fileURL, UTType.ytsplayerTrack]) &&
         draggedItem != nil &&
         !isSearchActive &&
-        playlistId >= 0
+        canReorder
     }
 
     func dropEntered(info: DropInfo) {
         guard !isSearchActive,
-              playlistId >= 0,
+              canReorder,
               let draggedItem,
               draggedItem.id != item.id,
               let from = items.firstIndex(where: { $0.id == draggedItem.id }),
@@ -412,28 +478,29 @@ struct PlaylistDropDelegate: DropDelegate {
     }
     
     func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard canReorder else { return DropProposal(operation: .forbidden) }
         return DropProposal(operation: .move)
     }
     
     func performDrop(info: DropInfo) -> Bool {
         self.draggedItem = nil
-        return true
+        return canReorder
     }
 }
 
 private struct PlaylistUnifiedDropDelegate: DropDelegate {
-    let playlistId: Int64
+    let allowsDrops: Bool
     @Binding var isHoveringDropZone: Bool
     let onTrackDrop: @MainActor ([TrackDropPayload]) -> Void
     let onExternalFileDrop: @MainActor ([URL]) async -> Void
 
     func validateDrop(info: DropInfo) -> Bool {
-        guard playlistId >= 0 else { return false }
+        guard allowsDrops else { return false }
         return info.hasItemsConforming(to: [UTType.ytsplayerTrack, UTType.fileURL])
     }
 
     func dropEntered(info: DropInfo) {
-        if playlistId >= 0 {
+        if allowsDrops {
             isHoveringDropZone = true
         }
     }
@@ -443,13 +510,13 @@ private struct PlaylistUnifiedDropDelegate: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard playlistId >= 0 else { return DropProposal(operation: .forbidden) }
+        guard allowsDrops else { return DropProposal(operation: .forbidden) }
         return DropProposal(operation: .copy)
     }
 
     func performDrop(info: DropInfo) -> Bool {
         isHoveringDropZone = false
-        guard playlistId >= 0 else { return false }
+        guard allowsDrops else { return false }
 
         let trackProviders = info.itemProviders(for: [UTType.ytsplayerTrack])
         let fileProviders = info.itemProviders(for: [UTType.fileURL])

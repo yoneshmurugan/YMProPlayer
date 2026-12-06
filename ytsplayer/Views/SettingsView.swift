@@ -333,7 +333,9 @@ struct SettingsView: View {
                                     )
                                 )
                             
-                            Text("Version 2.2.2  ·  Build 14")
+                            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+                            let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
+                            Text("Version \(appVersion)  ·  Build \(buildNumber)")
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 12)

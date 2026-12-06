@@ -109,6 +109,195 @@ struct ArtistViewModel: Identifiable, Equatable {
     let trackCount: Int
 }
 
+// MARK: - Smart Playlist Models
+
+enum SmartMatchMode: String, Codable, Equatable, Hashable, CaseIterable {
+    case all
+    case any
+
+    var displayName: String {
+        switch self {
+        case .all: return "All"
+        case .any: return "Any"
+        }
+    }
+}
+
+enum SmartRuleField: String, Codable, Equatable, Hashable, CaseIterable {
+    case genre
+    case artist
+    case album
+    case title
+    case year
+    case format
+    case sampleRate
+    case bitDepth
+    case playCount
+    case isFavorite
+    case dateAddedDays
+    case filePath
+
+    var displayName: String {
+        switch self {
+        case .genre: return "Genre"
+        case .artist: return "Artist"
+        case .album: return "Album"
+        case .title: return "Title"
+        case .year: return "Year"
+        case .format: return "Format"
+        case .sampleRate: return "Sample Rate"
+        case .bitDepth: return "Bit Depth"
+        case .playCount: return "Play Count"
+        case .isFavorite: return "Favorite"
+        case .dateAddedDays: return "Date Added (Days Ago)"
+        case .filePath: return "Folder / File Path"
+        }
+    }
+
+    var isBoolean: Bool {
+        self == .isFavorite
+    }
+
+    var isNumeric: Bool {
+        switch self {
+        case .year, .sampleRate, .bitDepth, .playCount, .dateAddedDays:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var availableOperators: [SmartRuleOperator] {
+        if isBoolean {
+            return [.isTrue, .isFalse]
+        } else if isNumeric {
+            return [.atLeast, .atMost, .greaterThan, .lessThan, .equals, .notEquals]
+        } else if self == .format {
+            return [.equals, .notEquals, .contains]
+        } else {
+            return [.contains, .equals, .notEquals]
+        }
+    }
+
+    var defaultOperator: SmartRuleOperator {
+        availableOperators.first ?? .contains
+    }
+}
+
+enum SmartRuleOperator: String, Codable, Equatable, Hashable, CaseIterable {
+    case contains
+    case equals
+    case notEquals
+    case greaterThan
+    case lessThan
+    case atLeast
+    case atMost
+    case isTrue
+    case isFalse
+
+    var displayName: String {
+        switch self {
+        case .contains: return "contains"
+        case .equals: return "is"
+        case .notEquals: return "is not"
+        case .greaterThan: return ">"
+        case .lessThan: return "<"
+        case .atLeast: return ">="
+        case .atMost: return "<="
+        case .isTrue: return "is true"
+        case .isFalse: return "is false"
+        }
+    }
+}
+
+enum SmartSortField: String, Codable, Equatable, Hashable, CaseIterable {
+    case title
+    case artist
+    case album
+    case dateAdded
+    case playCount
+    case sampleRate
+    case year
+
+    var displayName: String {
+        switch self {
+        case .title: return "Title"
+        case .artist: return "Artist"
+        case .album: return "Album"
+        case .dateAdded: return "Date Added"
+        case .playCount: return "Play Count"
+        case .sampleRate: return "Sample Rate"
+        case .year: return "Year"
+        }
+    }
+}
+
+struct SmartPlaylistRule: Identifiable, Codable, Equatable, Hashable {
+    var id: UUID
+    var field: SmartRuleField
+    var op: SmartRuleOperator
+    var value: String
+
+    init(
+        id: UUID = UUID(),
+        field: SmartRuleField,
+        op: SmartRuleOperator,
+        value: String = ""
+    ) {
+        self.id = id
+        self.field = field
+        self.op = op
+        self.value = value
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, field, op, value
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.field = try container.decode(SmartRuleField.self, forKey: .field)
+        self.op = try container.decode(SmartRuleOperator.self, forKey: .op)
+        self.value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+    }
+}
+
+struct SmartPlaylistDefinition: Codable, Equatable, Hashable {
+    var matchMode: SmartMatchMode
+    var rules: [SmartPlaylistRule]
+    var sortBy: SmartSortField
+    var sortAscending: Bool
+    var limit: Int?
+
+    init(
+        matchMode: SmartMatchMode = .all,
+        rules: [SmartPlaylistRule] = [],
+        sortBy: SmartSortField = .title,
+        sortAscending: Bool = true,
+        limit: Int? = nil
+    ) {
+        self.matchMode = matchMode
+        self.rules = rules
+        self.sortBy = sortBy
+        self.sortAscending = sortAscending
+        self.limit = limit
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case matchMode, rules, sortBy, sortAscending, limit
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.matchMode = try container.decodeIfPresent(SmartMatchMode.self, forKey: .matchMode) ?? .all
+        self.rules = try container.decodeIfPresent([SmartPlaylistRule].self, forKey: .rules) ?? []
+        self.sortBy = try container.decodeIfPresent(SmartSortField.self, forKey: .sortBy) ?? .title
+        self.sortAscending = try container.decodeIfPresent(Bool.self, forKey: .sortAscending) ?? true
+        self.limit = try container.decodeIfPresent(Int.self, forKey: .limit)
+    }
+}
+
 // MARK: - Playlist DTOs
 
 struct PlaylistViewModel: Identifiable, Hashable {
@@ -118,6 +307,28 @@ struct PlaylistViewModel: Identifiable, Hashable {
     let trackCount: Int
     let totalDuration: Double
     let firstArtworkCachePath: String?
+    let isSmart: Bool
+    let smartDefinition: SmartPlaylistDefinition?
+
+    init(
+        id: Int64,
+        name: String,
+        createdAt: Date,
+        trackCount: Int,
+        totalDuration: Double,
+        firstArtworkCachePath: String?,
+        isSmart: Bool = false,
+        smartDefinition: SmartPlaylistDefinition? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.trackCount = trackCount
+        self.totalDuration = totalDuration
+        self.firstArtworkCachePath = firstArtworkCachePath
+        self.isSmart = isSmart
+        self.smartDefinition = smartDefinition
+    }
 }
 
 // MARK: - Database Setup
@@ -179,6 +390,10 @@ enum AppDatabase {
     }
 
     // MARK: - Schema Migrations
+
+    static func migrate(_ pool: DatabasePool) throws {
+        try migrator.migrate(pool)
+    }
 
     private static var migrator: DatabaseMigrator {
         var m = DatabaseMigrator()
@@ -294,6 +509,27 @@ enum AppDatabase {
             }
         }
 
+        m.registerMigration("v9_smart_playlists") { db in
+            try db.alter(table: "playlists") { t in
+                t.add(column: "isSmart", .integer).notNull().defaults(to: 0)
+                t.add(column: "smartRulesJSON", .text)
+            }
+            try db.alter(table: "tracks") { t in
+                t.add(column: "addedAt", .double)
+            }
+            try db.execute(sql: """
+                UPDATE tracks SET addedAt = CAST(strftime('%s', 'now') AS REAL) WHERE addedAt IS NULL;
+                DROP TRIGGER IF EXISTS tracks_au;
+                CREATE TRIGGER tracks_au AFTER UPDATE OF title ON tracks BEGIN
+                    INSERT INTO tracks_fts(tracks_fts, rowid, title) VALUES ('delete', old.id, old.title);
+                    INSERT INTO tracks_fts(rowid, title) VALUES (new.id, new.title);
+                END;
+                CREATE TRIGGER IF NOT EXISTS tracks_set_added_at AFTER INSERT ON tracks WHEN new.addedAt IS NULL BEGIN
+                    UPDATE tracks SET addedAt = CAST(strftime('%s', 'now') AS REAL) WHERE id = new.id;
+                END;
+            """)
+        }
+
 
         return m
     }
@@ -308,11 +544,7 @@ extension DatabasePool {
 
     private func escapedFolderLikePattern(_ path: String) -> String {
         let prefix = path.hasSuffix("/") ? path : path + "/"
-        let escaped = prefix
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
-        return "\(escaped)%"
+        return "\(escapeSQLLike(prefix))%"
     }
 
     func countAllTracks(filterPath: String? = nil) throws -> Int {
@@ -816,6 +1048,24 @@ extension DatabasePool {
         }
     }
 
+    func fetchTracksRecursively(inFolder path: String) throws -> [TrackViewModel] {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let pattern = escapedFolderLikePattern(normalized)
+        return try read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT tracks.*, artists.name AS artistName,
+                       albums.title AS albumTitle, albums.artworkCachePath
+                FROM tracks
+                LEFT JOIN artists ON artists.id = tracks.artistId
+                LEFT JOIN albums  ON albums.id  = tracks.albumId
+                WHERE tracks.filePath LIKE ? ESCAPE '\\'
+            """, arguments: [pattern])
+            return mapTrackRows(rows).sorted {
+                $0.filePath.localizedStandardCompare($1.filePath) == .orderedAscending
+            }
+        }
+    }
+
     // MARK: - Play Metrics
     
     func incrementPlayCount(forTrackId trackId: Int64) throws {
@@ -1020,7 +1270,7 @@ extension DatabasePool {
     func fetchPlaylists() throws -> [PlaylistViewModel] {
         try read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT p.id, p.name, p.createdAt,
+                SELECT p.id, p.name, p.createdAt, p.isSmart, p.smartRulesJSON,
                        COUNT(pt.id) AS trackCount,
                        COALESCE(SUM(t.duration), 0) AS totalDuration,
                        (SELECT a.artworkCachePath FROM playlist_tracks pt2
@@ -1035,14 +1285,41 @@ extension DatabasePool {
                 ORDER BY p.createdAt DESC
             """)
             
-            return rows.map { r in
-                PlaylistViewModel(
+            let decoder = JSONDecoder()
+            return try rows.map { r in
+                let isSmart = (r["isSmart"] as Int? ?? 0) != 0
+                let jsonString = r["smartRulesJSON"] as String?
+                let definition: SmartPlaylistDefinition? = if isSmart, let jsonData = jsonString?.data(using: .utf8) {
+                    try? decoder.decode(SmartPlaylistDefinition.self, from: jsonData)
+                } else {
+                    nil
+                }
+
+                if isSmart, let definition {
+                    let matched = try evaluateSmartPlaylist(definition, in: db)
+                    let totalDuration = matched.reduce(0.0) { $0 + $1.duration }
+                    let firstArt = matched.first(where: { $0.albumArtworkPath != nil })?.albumArtworkPath
+                    return PlaylistViewModel(
+                        id: r["id"],
+                        name: r["name"],
+                        createdAt: r["createdAt"],
+                        trackCount: matched.count,
+                        totalDuration: totalDuration,
+                        firstArtworkCachePath: firstArt,
+                        isSmart: true,
+                        smartDefinition: definition
+                    )
+                }
+
+                return PlaylistViewModel(
                     id: r["id"],
                     name: r["name"],
                     createdAt: r["createdAt"],
                     trackCount: r["trackCount"],
                     totalDuration: r["totalDuration"],
-                    firstArtworkCachePath: r["firstArtworkCachePath"]
+                    firstArtworkCachePath: r["firstArtworkCachePath"],
+                    isSmart: isSmart,
+                    smartDefinition: definition
                 )
             }
         }
@@ -1148,6 +1425,241 @@ extension DatabasePool {
             """)
             return mapTrackRows(rows)
         }
+    }
+
+    // MARK: - Custom Rule-Based Smart Playlists
+
+    func createSmartPlaylist(name: String, definition: SmartPlaylistDefinition) throws -> Int64 {
+        let data = try JSONEncoder().encode(definition)
+        let json = String(data: data, encoding: .utf8) ?? "{}"
+        return try write { db in
+            try db.execute(
+                sql: "INSERT INTO playlists (name, createdAt, isSmart, smartRulesJSON) VALUES (?, ?, 1, ?)",
+                arguments: [name, Date(), json]
+            )
+            return db.lastInsertedRowID
+        }
+    }
+
+    func updateSmartPlaylist(id: Int64, name: String, definition: SmartPlaylistDefinition) throws {
+        let data = try JSONEncoder().encode(definition)
+        let json = String(data: data, encoding: .utf8) ?? "{}"
+        try write { db in
+            try db.execute(
+                sql: "UPDATE playlists SET name = ?, isSmart = 1, smartRulesJSON = ? WHERE id = ?",
+                arguments: [name, json, id]
+            )
+        }
+    }
+
+    func previewSmartPlaylistCount(definition: SmartPlaylistDefinition) throws -> Int {
+        try read { db in
+            let built = buildSmartPlaylistQuery(definition, selectClause: "SELECT tracks.id")
+            let countSQL = "SELECT COUNT(*) FROM (\(built.sql))"
+            return try Int.fetchOne(db, sql: countSQL, arguments: StatementArguments(built.arguments)) ?? 0
+        }
+    }
+
+    func evaluateSmartPlaylist(_ definition: SmartPlaylistDefinition) throws -> [TrackViewModel] {
+        try read { db in
+            try evaluateSmartPlaylist(definition, in: db)
+        }
+    }
+
+    func fetchTracks(forSmartPlaylistId id: Int64) throws -> [TrackViewModel] {
+        try read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT isSmart, smartRulesJSON FROM playlists WHERE id = ?",
+                arguments: [id]
+            ) else {
+                return []
+            }
+            let isSmart = (row["isSmart"] as Int? ?? 0) != 0
+            guard isSmart,
+                  let json = row["smartRulesJSON"] as String?,
+                  let data = json.data(using: .utf8),
+                  let definition = try? JSONDecoder().decode(SmartPlaylistDefinition.self, from: data) else {
+                return []
+            }
+            return try evaluateSmartPlaylist(definition, in: db)
+        }
+    }
+
+    func fetchTracks(forPlaylistId id: Int64) throws -> [TrackViewModel] {
+        switch id {
+        case -1: return try fetchFavorites()
+        case -2: return try fetchTop50()
+        case -3: return try fetchHiRes()
+        default:
+            let isSmart: Bool = try read { db in
+                (try Int.fetchOne(db, sql: "SELECT isSmart FROM playlists WHERE id = ?", arguments: [id]) ?? 0) != 0
+            }
+            if isSmart {
+                return try fetchTracks(forSmartPlaylistId: id)
+            }
+            return try fetchTracksForPlaylist(playlistId: id)
+        }
+    }
+
+    private func evaluateSmartPlaylist(_ definition: SmartPlaylistDefinition, in db: Database) throws -> [TrackViewModel] {
+        let built = buildSmartPlaylistQuery(
+            definition,
+            selectClause: """
+                SELECT tracks.*, artists.name AS artistName,
+                       albums.title AS albumTitle, albums.artworkCachePath
+                """
+        )
+        let rows = try Row.fetchAll(db, sql: built.sql, arguments: StatementArguments(built.arguments))
+        return mapTrackRows(rows)
+    }
+
+    private func buildSmartPlaylistQuery(
+        _ definition: SmartPlaylistDefinition,
+        selectClause: String
+    ) -> (sql: String, arguments: [DatabaseValueConvertible]) {
+        var sql = """
+            \(selectClause)
+            FROM tracks
+            LEFT JOIN artists ON artists.id = tracks.artistId
+            LEFT JOIN albums  ON albums.id  = tracks.albumId
+        """
+        var arguments: [DatabaseValueConvertible] = []
+
+        var clauses: [String] = []
+        for rule in definition.rules {
+            if let builtRule = buildSmartRuleClause(rule) {
+                clauses.append(builtRule.clause)
+                arguments.append(contentsOf: builtRule.arguments)
+            }
+        }
+
+        if !clauses.isEmpty {
+            let joiner = definition.matchMode == .all ? " AND " : " OR "
+            sql += " WHERE (" + clauses.joined(separator: joiner) + ")"
+        }
+
+        let order = definition.sortAscending ? "ASC" : "DESC"
+        switch definition.sortBy {
+        case .title:
+            sql += " ORDER BY tracks.title COLLATE NOCASE \(order)"
+        case .artist:
+            sql += " ORDER BY artists.name COLLATE NOCASE \(order), albums.title COLLATE NOCASE ASC, tracks.discNumber ASC, tracks.trackNumber ASC"
+        case .album:
+            sql += " ORDER BY albums.title COLLATE NOCASE \(order), tracks.discNumber ASC, tracks.trackNumber ASC"
+        case .dateAdded:
+            sql += " ORDER BY COALESCE(tracks.addedAt, 0) \(order), tracks.id \(order)"
+        case .playCount:
+            sql += " ORDER BY tracks.playCount \(order), tracks.lastPlayedAt \(order), tracks.title COLLATE NOCASE ASC"
+        case .sampleRate:
+            sql += " ORDER BY tracks.sampleRate \(order), tracks.bitDepth \(order), tracks.title COLLATE NOCASE ASC"
+        case .year:
+            sql += " ORDER BY COALESCE(albums.year, 0) \(order), albums.title COLLATE NOCASE ASC, tracks.discNumber ASC, tracks.trackNumber ASC"
+        }
+
+        if let limit = definition.limit, limit > 0 {
+            sql += " LIMIT ?"
+            arguments.append(limit)
+        }
+
+        return (sql: sql, arguments: arguments)
+    }
+
+    private func buildSmartRuleClause(_ rule: SmartPlaylistRule) -> (clause: String, arguments: [DatabaseValueConvertible])? {
+        let trimmed = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch rule.field {
+        case .isFavorite:
+            switch rule.op {
+            case .isTrue:
+                return ("tracks.isFavorite = 1", [])
+            case .isFalse:
+                return ("COALESCE(tracks.isFavorite, 0) = 0", [])
+            case .equals:
+                let truthy = ["true", "1", "yes"].contains(trimmed.lowercased())
+                return (truthy ? "tracks.isFavorite = 1" : "COALESCE(tracks.isFavorite, 0) = 0", [])
+            case .notEquals:
+                let truthy = ["true", "1", "yes"].contains(trimmed.lowercased())
+                return (truthy ? "COALESCE(tracks.isFavorite, 0) = 0" : "tracks.isFavorite = 1", [])
+            default:
+                return nil
+            }
+
+        case .format:
+            let ext = trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !ext.isEmpty else { return nil }
+            let escapedExt = escapeSQLLike(ext)
+            switch rule.op {
+            case .equals:
+                return ("LOWER(tracks.filePath) LIKE ? ESCAPE '\\'", ["%.\(escapedExt)"])
+            case .notEquals:
+                return ("LOWER(tracks.filePath) NOT LIKE ? ESCAPE '\\'", ["%.\(escapedExt)"])
+            case .contains:
+                return ("LOWER(tracks.filePath) LIKE ? ESCAPE '\\'", ["%.\(escapedExt)%"])
+            default:
+                return nil
+            }
+
+        case .genre, .artist, .album, .title, .filePath:
+            let columnExpr: String
+            switch rule.field {
+            case .genre: columnExpr = "COALESCE(tracks.genre, '')"
+            case .artist: columnExpr = "COALESCE(artists.name, '')"
+            case .album: columnExpr = "COALESCE(albums.title, '')"
+            case .title: columnExpr = "COALESCE(tracks.title, '')"
+            case .filePath: columnExpr = "COALESCE(tracks.filePath, '')"
+            default: return nil
+            }
+
+            switch rule.op {
+            case .contains:
+                return ("LOWER(\(columnExpr)) LIKE ? ESCAPE '\\'", ["%\(escapeSQLLike(trimmed.lowercased()))%"])
+            case .equals:
+                return ("LOWER(\(columnExpr)) = LOWER(?)", [trimmed])
+            case .notEquals:
+                return ("LOWER(\(columnExpr)) != LOWER(?)", [trimmed])
+            default:
+                return nil
+            }
+
+        case .year, .sampleRate, .bitDepth, .playCount, .dateAddedDays:
+            guard let numericValue = Double(trimmed) else { return nil }
+
+            let columnExpr: String
+            switch rule.field {
+            case .year: columnExpr = "albums.year"
+            case .sampleRate: columnExpr = "tracks.sampleRate"
+            case .bitDepth: columnExpr = "tracks.bitDepth"
+            case .playCount: columnExpr = "tracks.playCount"
+            case .dateAddedDays:
+                columnExpr = "((CAST(strftime('%s', 'now') AS REAL) - COALESCE(tracks.addedAt, CAST(strftime('%s', 'now') AS REAL))) / 86400.0)"
+            default:
+                return nil
+            }
+
+            if rule.field == .year && rule.op == .notEquals {
+                return ("(albums.year IS NULL OR albums.year != ?)", [numericValue])
+            }
+
+            let sqlOp: String
+            switch rule.op {
+            case .equals: sqlOp = "="
+            case .notEquals: sqlOp = "!="
+            case .greaterThan: sqlOp = ">"
+            case .lessThan: sqlOp = "<"
+            case .atLeast: sqlOp = ">="
+            case .atMost: sqlOp = "<="
+            default: return nil
+            }
+            return ("\(columnExpr) \(sqlOp) ?", [numericValue])
+        }
+    }
+
+    private func escapeSQLLike(_ input: String) -> String {
+        input
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
     }
     
 

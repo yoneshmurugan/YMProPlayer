@@ -191,4 +191,31 @@ This document tracks major features and architectural improvements that have bee
 * **Status:** Completed
 * **Details:** Added `LibraryScanner.expandAudioURLs(from:)` (recursive folder scan skipping hidden files, natural `localizedStandardCompare` sort, deduplication), `extractTracks(from:)` (negative ephemeral track IDs with zero SQLite writes and retained security-scoped URLs), and `importExternalURLsForPlaylist(_:intoPlaylistId:)` (DB import + persisted security bookmarks + playlist append). Wired `PlaybackViewModel.handleExternalDrop(urls:replaceAndPlay:)`, `removeFromQueue(itemId:)`, `removeFromQueue(at:)`, and `clearQueue()` (guarding ephemeral `track.id <= 0` against DB writes). Added `.fileURL` drop targets with `⌥ Option`/idle replace-vs-append across `DetailContentView`, `NowPlayingBar`, `QueueView`, and `NowPlayingInspectorView`, plus unified `.ytsplayerTrack`/`.fileURL` drops in `PlaylistEditorView` and `ContentView` sidebar playlists and Clear Queue / Remove from Queue controls in `QueueView` and `NowPlayingInspectorView`. Verified all `23/23` unit tests pass (`** TEST SUCCEEDED **`) across `LibraryScannerTests` (9), `PlaybackDefaultsTests` (9), and `RingBufferTests` (5) via `xcodebuild test`.
 
+## Version 2.3.1
+
+**47. Album Detail Corner Clipping & Version 2.3.1 Bump**
+* **Status:** Completed
+* **Details:** Fixed sharp top corner bleed in `AlbumDetailView.swift` and `DetailContentView.swift` by clipping `artworkView` before its `RoundedRectangle(cornerRadius: 12, style: .continuous)` mask, clipping the top header with `UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24, style: .continuous)`, and clipping both the root `AlbumDetailView` container and `DetailContentView` material backdrop to `RoundedRectangle(cornerRadius: 24, style: .continuous)`. Bumped `MARKETING_VERSION` to `"2.3.1"` and `CURRENT_PROJECT_VERSION` to `"15"` across `project.yml`, `YM Pro.xcodeproj/project.pbxproj`, `ContentView.swift`, `SettingsView.swift`, and `ytsplayerApp.swift`, and added `File -> Add Music Folder…` (`⌘O`) and `Playback -> Equalizer Studio…` (`⌘E`) menu commands.
+
+**48. Sidebar Output & Live Audiophile Signal Path Card + Popover**
+* **Status:** Completed
+* **Details:** Removed the bottom-left `"Add Folders"` button from `ContentView.swift` and replaced it with `SidebarOutputStatusCard` (isolated from 1s `playbackProgress` ticks) displaying the active output device, live sample rate/bit depth, and mode badge. Created `SignalPathPopoverView.swift` presenting a 6-stage live pipeline (`Source Format`, `ReplayGain`, `EQ & Preamp / Crossfeed`, `Sample Rate Conversion`, `Volume Control`, `CoreAudio HAL Output`) with overall lossless quality header, Quick Output Device Switcher, and Bit-Perfect / Hog Mode toggles, triggered from both the sidebar card and clickable format/mode pill clusters in `NowPlayingBar.swift`.
+
+**49. Playlist Export & Import (`.m3u` / `.m3u8` / `.pls`)**
+* **Status:** Completed
+* **Details:** Added `PlaylistPortability.swift` implementing UTF-8 Extended `.m3u8` export (`exportM3U8`) with absolute or relative paths and `.m3u`/`.m3u8`/`.pls` import (`importPlaylist`) handling `file://` URIs, percent-encoding, relative/absolute resolution, DB track matching, `LibraryScanner` import for unindexed disk tracks preserving order, and missing-path reporting. Wired `"Import Playlist…"`, `"Export Playlist…"`, and `.onDrop(of: [.fileURL])` across `PlaylistsView.swift`, `PlaylistEditorView.swift`, and `ContentView.swift` sidebar playlists.
+
+**50. Hierarchy Folder Queue Actions & Toolbar `+` Button**
+* **Status:** Completed
+* **Details:** Added `DatabasePool.fetchTracksRecursively(inFolder:)` (escaping SQLite `LIKE` wildcards `\`, `%`, `_` and natural-sorting via `localizedStandardCompare`) and `LibraryViewModel.collectTracksForFolderAction(folderURL:)` (DB tracks merged with `LibraryScanner.shared.extractTracks` for unindexed disk files). Added a compact `+` (`"Add Folder…"`) toolbar button with `.fileImporter` in `HierarchyView.swift` plus unified folder `.contextMenu` actions (**Play**, **Shuffle Play**, **Play Next**, **Add to Queue**, **Add to Playlist**, **Show in Finder**) across both `HierarchyGridItem` and `HierarchyListItem`.
+
+**51. Custom Rule-Based Smart Playlists & FTS5 Trigger Fix**
+* **Status:** Completed
+* **Details:** Added `SmartMatchMode` (`all`/`any`), `SmartRuleField`, `SmartRuleOperator`, `SmartSortField`, `SmartPlaylistRule`, and `SmartPlaylistDefinition` alongside migration `v9_smart_playlists` in `AppDatabase.swift`, parameterized SQL evaluation (`evaluateSmartPlaylist`, `previewSmartPlaylistCount`, `createSmartPlaylist`, `updateSmartPlaylist`, dynamic counts in `fetchPlaylists`), and `PlaylistManager` bindings. Fixed a critical SQLite FTS5 trigger ordering interaction in `v9_smart_playlists` by scoping `tracks_au` to `AFTER UPDATE OF title ON tracks` so `tracks_set_added_at` updating `addedAt` on insert never fires `tracks_au` prior to `tracks_ai`. Built `SmartPlaylistEditorSheet.swift` and integrated Smart Playlist management into `PlaylistsView.swift` and `PlaylistEditorView.swift`.
+
+**52. Bundled AutoEq Fixed-10-Band Presets, Preamp, Sample-Rate DSP Fix & EQ Studio Modal**
+* **Status:** Completed
+* **Details:** Added atomic `_Atomic float eqPreampDB`, `float eq_lastSampleRate`, and `AudioEngine_GetEQPreampDB`/`AudioEngine_SetEQPreampDB` in `AudioEngineContext.h`, and updated `AudioDevice_RenderCallback` (`AudioDeviceRenderCallback.c`) to apply `eqPreampDB` headroom gain when `doEQ` is enabled and recalculate all 10 peaking EQ biquad coefficients (and reset delay lines) whenever sample rate changes even with constant gains. Bundled 87 curated 10-band presets in `ytsplayer/Resources/AutoEQPresets.json`, implemented `EQPresetStore.swift` (bundle loading, search, custom preset persistence, `autoPreampDB`, EqualizerAPO `.txt` import) and `PlaybackViewModel` EQ/Preamp/SignalPath APIs, and built `EQModalView.swift` (`"Equalizer Studio…"`) replacing cramped inline sliders in `NowPlayingBar.swift`. Verified all `35/35` tests pass (`** TEST SUCCEEDED **`) across `EQDSPTests` (5), `FolderRecursionTests` (1), `LibraryScannerTests` (9), `PlaybackDefaultsTests` (9), `PlaylistPortabilityTests` (3), `RingBufferTests` (5), and `SmartPlaylistTests` (3) via `xcodebuild test`.
+
+
 

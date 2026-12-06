@@ -1,76 +1,83 @@
 # YM Pro - Future Roadmap & Feature Plan
 
-This document outlines potential future enhancements for YM Pro to elevate it from a great local music player to an industry-leading audiophile application. The features are ranked by priority, focusing on core audio quality and user experience first.
+This document outlines the finalized next-milestone features and longer-term roadmap for YM Pro.
 
+---
 
+## 🎯 Next Milestone (Aligned & Planned)
+
+**0. Album Detail Corner Radius UI Fix**
+* **Description:** Fix sharp top corners on the right-side `AlbumDetailView` pane and its material backdrop/artwork clipping (`RoundedRectangle(..., style: .continuous)`), matching the rounded corners of the album grid cards.
+
+**1. Sidebar Output & Live Audiophile Signal Path Popover (replacing `Add Folders`)**
+* **Description:** Remove the bottom-left `Add Folders` button from the sidebar (`Settings -> Library`, `LibraryView` empty state, and `HierarchyView` `+` handle folder addition) and replace it with a sleek **Live Output & Signal Path Card** showing the active output device, sample rate/bit depth, and mode badge.
+* **Signal Path Popover:** Clicking either the Sidebar card or the format/quality badges in `NowPlayingBar` opens a Roon/Audirvana-style **Signal Path Popover** showing real stages (`Source -> ReplayGain -> EQ & Preamp / Crossfeed -> Integer Downsample -> Volume -> CoreAudio HAL Output`), overall lossless quality badge, Quick Output Device Switcher, and Bit-Perfect / Hog Mode toggles.
+
+**2. Playlist Export & Import (`.m3u` / `.m3u8` / `.pls`)**
+* **Description:** Standard Extended UTF-8 `.m3u8` export (`#EXTM3U` / `#EXTINF`) and `.m3u`/`.m3u8`/`.pls` import (via file picker and drag-and-drop), resolving DB tracks by path, indexing valid external on-disk tracks via `LibraryScanner`, and reporting missing paths.
+
+**3. Hierarchy Folder Queue & Playlist Actions**
+* **Description:** Right-clicking any folder in `HierarchyView` (Grid & List) recursively collects nested audio tracks in natural path order and exposes **Play**, **Shuffle Play**, **Play Next**, **Add to Queue**, **Add to Playlist**, and **Show in Finder**.
+
+**4. Custom Smart Playlists (Rule Builder)**
+* **Description:** SQLite-backed dynamic rule builder (`Match ALL / ANY` across Genre, Artist, Album, Year, Format/Codec, Sample Rate, Bit Depth, Play Count, Favorite, Date Added, Folder Path + Sort By & Track Limit) updating automatically alongside built-in Favorites, Top 50, and Hi-Res Smart Playlists.
+
+**5. Bundled AutoEq Headphone Presets, Preamp & Dedicated EQ Modal**
+* **Description:** Add atomic `eqPreampDB` headroom gain and sample-rate coefficient invalidation (`eq_lastSampleRate`) in Core Audio DSP, bundle a searchable AutoEq Fixed-10-Band Headphone Preset dataset (`31.5 Hz – 16 kHz` + recommended Preamp) plus custom user presets, and present controls in a dedicated EQ Setup Modal.
+
+---
 
 ## 🔴 High Priority (Core Audio & UX Needs)
 
-**1. Fortify Gapless Transition Scrubbing State Machine**
-* **Description:** Refine the state machine in `PlaybackViewModel` and the HAL engine so that seeking (scrubbing) during a cross-track transition doesn't freeze the playback thread.
-* **Why it matters:** Ensures the app feels robust and unbreakable when users rapidly skip or scrub exactly when a track is changing.
+**6. Audiophile 32-Band Parametric EQ Studio**
+* **Description:** Upgrade the C/C++ DSP layer to 64-bit (`float64`) arbitrary Parametric EQ filters (`Peak`, `Low/High Shelf`, `HPF`, `LPF`, `Bandpass`, `Notch`), interactive frequency-response curve graph, full parametric AutoEq + EqualizerAPO `.txt` profile import, and per-device auto-preset switching.
 
-**2. ReplayGain Calculator & Editor**
-* **Description:** Build a dedicated C/C++ audio analysis integration to calculate ReplayGain loudness values for tracks/albums, and write the tags back to the physical FLAC files. (Note: Basic ID3/FLAC metadata editing is already complete in the UI).
-* **Why it matters:** Eliminates the need for users to rely on external tools like Foobar2000 to normalize volume levels.
+**7. Fortify Gapless Transition Scrubbing State Machine**
+* **Description:** Refine the state machine in `PlaybackViewModel` and the HAL engine so that seeking (scrubbing) during a cross-track transition never freezes or stalls the playback thread.
+
+**8. ReplayGain Calculator & Writer**
+* **Description:** Build a dedicated C/C++ loudness analysis integration to calculate ReplayGain (`REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN`) and write tags back to physical FLAC/audio files.
+
+**9. Repeat Modes, Sleep Timer & Player Keyboard Shortcuts**
+* **Description:** Add `Repeat Off / Repeat Queue / Repeat One`, fade-out Sleep Timer (`15m / 30m / 60m / End of Track`), and responsive player shortcuts (`Space`, `←/→` seek, etc.).
+
+**10. Batch / Album-Wide Metadata & Artwork Editor**
+* **Description:** Allow editing Artist, Album, Album Artist, Year, Genre, and Artwork across multiple selected tracks or an entire album at once.
+
+---
 
 ## 🟡 Medium Priority (Engagement & Advanced Tools)
 
-**3. Drag & Drop Library Import**
-* **Description:** Add native macOS drag-and-drop support so users can drag folders or FLAC files directly from Finder onto the app window to add them to the library.
-* **Why it matters:** Standard Mac behavior that users expect; faster than using the folder picker.
+**11. DLNA & AirPlay 2 Casting**
+* **Description:** Built-in protocol support to cast audio streams to networked AV receivers, smart TVs, or HomePods.
 
-**4. Add Folders to Queue**
-* **Description:** Allow users to right-click an entire folder from a hierarchy view and add all contained tracks directly to the playing queue.
-* **Why it matters:** Crucial for users who prefer organizing and listening to music strictly by folder hierarchy rather than by ID3 tags like Albums/Artists.
-**5. DLNA & AirPlay 2 Casting**
-* **Description:** Built-in protocol support to cast the high-res audio stream directly to networked AV receivers, smart TVs, or HomePods.
-* **Why it matters:** Expanding playback beyond the Mac's physical audio jacks.
-
-**6. Smart Playlists & Dynamic Filters**
-* **Description:** Playlists that auto-populate based on rules (e.g., "Added in the last 30 days", "Play count > 50", "Genre = Jazz").
-* **Why it matters:** Helps power users rediscover their massive libraries without manual playlist curation.
-
-**7. Last.fm / ListenBrainz Scrobbling**
+**12. Last.fm / ListenBrainz Scrobbling**
 * **Description:** Background syncing of listening history to tracking services.
-* **Why it matters:** Highly requested feature by music enthusiasts who want to maintain historical statistics of their listening habits.
 
+**13. Audio Upsampling / Resampling (SoXR / CoreAudio)**
+* **Description:** Add optional audiophile-grade DSP upsampling before sending audio to the DAC.
 
-
-**9. Playlist Export and Import**
-* **Description:** Allow users to export and import M3U or standard playlist formats.
-* **Why it matters:** Ensures playlist portability across different devices and players.
-
-**10. Predefined Headphone EQs**
-* **Description:** Ship with AutoEQ presets for popular audiophile headphones.
-* **Why it matters:** A massive quality of life upgrade for headphone listeners.
-
-**11. Audio Upsampling / Resampling**
-* **Description:** Add DSP options for high-quality upsampling (e.g., 44.1kHz to 192kHz) before sending to the DAC.
-* **Why it matters:** Highly requested by audiophiles wanting to feed their DACs with specific, consistent high-resolution streams.
+---
 
 ## 🟢 Low Priority (Nice-to-Haves & Ecosystem)
 
-**12. Sleep Timer**
-* **Description:** A quick menu option to fade out and pause playback after 15/30/60 minutes.
-* **Why it matters:** Perfect for bedtime listening.
+**14. Built-in Format Converter**
+* **Description:** Export FLAC albums as ALAC, MP3, or AAC to a target folder.
 
-**13. Built-in Format Converter**
-* **Description:** Right-click a FLAC album and export it as ALAC, MP3, or AAC to a target folder.
-* **Why it matters:** Useful for users syncing music to older iPods or devices with limited storage that don't support high-res FLAC.
+**15. Companion Mobile Remote Control App (iOS & Android)**
+* **Description:** Connect over local Wi-Fi to control playback and browse the queue from the couch.
 
-**14. Companion Mobile Remote Control App (iOS & Android)**
-* **Description:** A lightweight companion app that connects to the Mac via local Wi-Fi to pause, play, and browse the queue.
-* **Why it matters:** Allows users listening on living room stereo systems to control their Mac from the couch.
+**16. External Streaming Integrations (Qobuz / Tidal / Apple Music)**
+* **Description:** Unify supported streaming APIs alongside the local FLAC library.
 
-**15. External Streaming Integrations (Apple Music/Tidal/Qobuz)**
-* **Description:** Add API connections for audiophile streaming services like Qobuz, Tidal, or Apple Music (non-DRM) alongside the local library.
-* **Why it matters:** Merges the convenience of streaming with the uncompromising quality of the local FLAC engine.
+**17. Home Assistant & Music Assistant Integration**
+* **Description:** Local API/provider integration for smart-home automation.
 
-**16. Home Assistant & Music Assistant Integration**
-* **Description:** Build a plugin or local API endpoint that allows YM Pro to be controlled by Home Assistant or act as a provider for Music Assistant.
-* **Why it matters:** Huge value for smart-home power users who want to automate playback or cast to different zones using HA.
+**18. Windows / Cross-Platform Port**
+* **Description:** Evaluate open-sourcing or porting core engine logic to Windows.
 
-**17. Windows / Cross-Platform Port**
-* **Description:** Evaluate open-sourcing the core logic for a Windows C++/C# build to meet high demand from Windows audiophiles.
-* **Why it matters:** Captures the massive Windows market currently relying on Foobar2000.
+---
+
+## ✅ Recently Shipped
+* **Colibri-Style Drag & Drop:** Finder files & folders drop ephemerally onto Player / Bar / Queue / Inspector (with `⌥ Option` / idle replace-and-play vs append + Clear/Remove controls) or import onto playlists.
+* **Playlist & Queue Shuffle:** Fisher-Yates shuffle across `NowPlayingBar`, `PlaylistEditorView`, and Playlist context menus, plus 40-track double-click queue window and full-DB track header totals.

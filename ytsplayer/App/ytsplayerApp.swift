@@ -8,6 +8,11 @@ import SwiftUI
 import GRDB
 import AppKit
 
+extension Notification.Name {
+    static let openAddMusicFolder = Notification.Name("ytsplayer.openAddMusicFolder")
+    static let openEqualizerStudio = Notification.Name("ytsplayer.openEqualizerStudio")
+}
+
 @MainActor
 class AppEnvironment: ObservableObject {
     static let shared = AppEnvironment()
@@ -177,15 +182,21 @@ struct ytsplayerApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
-            // Remove default new-window command
-            CommandGroup(replacing: .newItem) {}
+            // File menu: Add Music Folder… (replaces default New Window)
+            CommandGroup(replacing: .newItem) {
+                Button("Add Music Folder…") {
+                    NotificationCenter.default.post(name: .openAddMusicFolder, object: nil)
+                }
+                .keyboardShortcut("o", modifiers: [.command])
+            }
             
             // Ensure "About YM Pro" is in the app menu
             CommandGroup(replacing: .appInfo) {
                 Button("About YM Pro") {
+                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
                     NSApplication.shared.orderFrontStandardAboutPanel(options: [
                         .applicationName: "YM Pro",
-                        .applicationVersion: "2.2"
+                        .applicationVersion: version
                     ])
                 }
             }
@@ -239,6 +250,13 @@ struct ytsplayerApp: App {
                 Button(AppEnvironment.shared.playbackVM.isBitPerfect ? "Disable Bit-Perfect" : "Enable Bit-Perfect") {
                     AppEnvironment.shared.playbackVM.isBitPerfect.toggle()
                 }
+                
+                Divider()
+                
+                Button("Equalizer Studio…") {
+                    NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
+                }
+                .keyboardShortcut("e", modifiers: [.command])
             }
         }
         

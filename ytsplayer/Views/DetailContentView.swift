@@ -158,6 +158,7 @@ struct DetailContentView: View {
                 )
                 .layoutPriority(1)
                 .background(themeManager.glassIntensity.material) // Strong background behind the hero
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .transition(.move(edge: .trailing).combined(with: .opacity)) // Slide in from trailing
                 .zIndex(100)
             }

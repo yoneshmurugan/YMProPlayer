@@ -30,6 +30,11 @@
 static const float EQ_FREQS[10] = { 31.5f, 63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f };
 
 static inline void CalculatePeakingEQ(float fs, float f0, float dBgain, float Q, float* b0, float* b1, float* b2, float* a1, float* a2) {
+    if (fs <= 0.0f || f0 >= fs * 0.499f) {
+        *b0 = 1.0f; *b1 = 0.0f; *b2 = 0.0f;
+        *a1 = 0.0f; *a2 = 0.0f;
+        return;
+    }
     float A = powf(10.0f, dBgain / 40.0f);
     float w0 = 2.0f * (float)M_PI * f0 / fs;
     float alpha = sinf(w0) / (2.0f * Q);
@@ -124,6 +129,13 @@ OSStatus AudioDevice_RenderCallback(
     bool doEQ = atomic_load_explicit(&ctx->eqEnabled, memory_order_relaxed);
     bool doCrossfeed = atomic_load_explicit(&ctx->crossfeedEnabled, memory_order_relaxed);
 
+    if (doEQ) {
+        float preampDB = atomic_load_explicit(&ctx->eqPreampDB, memory_order_relaxed);
+        if (preampDB != 0.0f) {
+            finalGain *= powf(10.0f, preampDB / 20.0f);
+        }
+    }
+
     int delaySamples = 1;
     float cf_bleed = 0.45f;
     float alpha = 0.0f;
@@ -132,17 +144,25 @@ OSStatus AudioDevice_RenderCallback(
         float fs = (float)ctx->sampleRate;
         if (fs <= 0) fs = 44100.0f; // fallback
 
-        // 1. Update EQ Coefficients if gains changed
+        // 1. Update EQ Coefficients if gains or sample rate changed
         if (doEQ) {
+            bool sampleRateChanged = (fs != ctx->eq_lastSampleRate);
             for (int i = 0; i < 10; i++) {
                 float targetGain = atomic_load_explicit(&ctx->eqGains[i], memory_order_relaxed);
-                if (targetGain != ctx->eq_lastGains[i]) {
+                if (targetGain != ctx->eq_lastGains[i] || sampleRateChanged) {
                     CalculatePeakingEQ(fs, EQ_FREQS[i], targetGain, 1.41f,
                                        &ctx->eq_b0[i], &ctx->eq_b1[i], &ctx->eq_b2[i],
                                        &ctx->eq_a1[i], &ctx->eq_a2[i]);
                     ctx->eq_lastGains[i] = targetGain;
+                    if (sampleRateChanged) {
+                        ctx->eq_xl1[i] = 0.0f; ctx->eq_xl2[i] = 0.0f;
+                        ctx->eq_yl1[i] = 0.0f; ctx->eq_yl2[i] = 0.0f;
+                        ctx->eq_xr1[i] = 0.0f; ctx->eq_xr2[i] = 0.0f;
+                        ctx->eq_yr1[i] = 0.0f; ctx->eq_yr2[i] = 0.0f;
+                    }
                 }
             }
+            ctx->eq_lastSampleRate = fs;
         }
 
         // 2. Initialize Crossfeed if needed

@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var showFullScreenPlayer = false
     @State private var showSettings = false
     @State private var showFolderPicker = false
+    @State private var isAllPlaylistsDropTargeted = false
     @AppStorage("showNowPlayingInspector") private var showInspector = false
     @State private var isFullScreen: Bool = false
     @EnvironmentObject var themeManager: ThemeManager
@@ -68,7 +69,21 @@ struct ContentView: View {
                     }
                     
                     Section("Playlists") {
-                        Label("All Playlists", systemImage: "square.grid.2x2").tag(AppTab.playlists)
+                        Label("All Playlists", systemImage: "square.grid.2x2")
+                            .padding(.vertical, 2)
+                            .padding(.horizontal, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isAllPlaylistsDropTargeted ? Color.accentColor.opacity(0.22) : Color.clear)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(isAllPlaylistsDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                            )
+                            .onDrop(of: [UTType.fileURL], isTargeted: $isAllPlaylistsDropTargeted) { providers in
+                                handlePlaylistSectionDrop(providers: providers)
+                            }
+                            .tag(AppTab.playlists)
                         
                         ForEach(playlistManager.playlists) { pl in
                             SidebarPlaylistRow(
@@ -97,33 +112,17 @@ struct ContentView: View {
                 Divider()
                     .background(Color.primary.opacity(0.1))
                 
-                VStack(spacing: 12) {
-                    Button(action: {
-                        showFolderPicker = true
-                    }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder.badge.plus")
-                                .font(.system(size: 20))
-                                .foregroundStyle(.primary)
-                            
-                            Text("Add Folders")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.primary)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color(NSColor.controlBackgroundColor).opacity(0.5))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                    }
-                    
-                    Text("YM Pro v2.1")
+                VStack(spacing: 10) {
+                    SidebarOutputStatusCard(playbackVM: playbackVM, halEngine: halEngine)
+
+                    let versionString = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+                    Text("YM Pro v\(versionString)")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundStyle(.tertiary)
                 }
-                .padding(.bottom, 20)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
                 .background(Color.clear)
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
@@ -242,6 +241,32 @@ struct ContentView: View {
                 libraryVM.startScan()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openAddMusicFolder)) { _ in
+            showFolderPicker = true
+        }
+    }
+
+    private func handlePlaylistSectionDrop(providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            let urls = await ExternalDropHelper.extractFileURLs(from: fileProviders)
+            let playlistURLs = urls.filter {
+                PlaylistPortability.supportedPlaylistExtensions.contains($0.pathExtension.lowercased())
+            }
+            guard !playlistURLs.isEmpty else { return }
+
+            for url in playlistURLs {
+                do {
+                    _ = try await PlaylistPortability.importPlaylist(from: url)
+                } catch {
+                    print("Failed to import dropped playlist \(url.lastPathComponent): \(error)")
+                }
+            }
+            playlistManager.refreshPlaylists()
+        }
+        return true
     }
     
     private func handleQueueEnded() {
@@ -280,6 +305,139 @@ struct ContentView: View {
     }
 }
 
+private struct SidebarOutputStatusCard: View {
+    // Plain references (NOT @ObservedObject) so ContentView and this card never
+    // re-evaluate on 1-second playbackProgress timer ticks.
+    let playbackVM: PlaybackViewModel
+    let halEngine: CoreAudioHALEngine
+
+    @State private var isSignalPathPresented = false
+    @State private var deviceName: String = ""
+    @State private var sampleRate: Int = 0
+    @State private var bitDepth: Int = 0
+    @State private var hardwareSampleRate: Double = 0
+    @State private var isBitPerfect: Bool = false
+    @State private var isHogMode: Bool = false
+    @State private var eqEnabled: Bool = false
+    @State private var crossfeedEnabled: Bool = false
+
+    private var rateBadgeText: String {
+        let activeHz = sampleRate > 0 ? Double(sampleRate) : hardwareSampleRate
+        guard activeHz > 0 else { return "Standby" }
+        let kHz = activeHz / 1000.0
+        let rateStr = abs(kHz - kHz.rounded()) < 0.01 ? "\(Int(kHz.rounded()))kHz" : String(format: "%.1fkHz", kHz)
+        if bitDepth > 0 && sampleRate > 0 {
+            return "\(rateStr) · \(bitDepth)bit"
+        }
+        return rateStr
+    }
+
+    private var activeModePill: (title: String, color: Color) {
+        if eqEnabled || crossfeedEnabled {
+            return ("EQ", .blue)
+        }
+        if isHogMode && isBitPerfect {
+            return ("Bit-Perfect · Hog", Color(red: 0.78, green: 0.52, blue: 1.0))
+        }
+        if isBitPerfect {
+            return ("Bit-Perfect", Color(red: 0.78, green: 0.52, blue: 1.0))
+        }
+        if isHogMode {
+            return ("Hog", .orange)
+        }
+        return ("Direct", .cyan)
+    }
+
+    var body: some View {
+        Button(action: { isSignalPathPresented.toggle() }) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "hifispeaker.2.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(activeModePill.color)
+
+                    Text(deviceName.isEmpty ? "System Output" : deviceName)
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+
+                HStack(spacing: 6) {
+                    Text(rateBadgeText)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(activeModePill.color)
+                            .frame(width: 5, height: 5)
+                        Text(activeModePill.title)
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(activeModePill.color)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(activeModePill.color.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(activeModePill.color.opacity(0.35), lineWidth: 0.75))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .help("Inspect Live Signal Path & Switch Output Device")
+        .popover(isPresented: $isSignalPathPresented, arrowEdge: .trailing) {
+            SignalPathPopoverView(playbackVM: playbackVM)
+        }
+        .onAppear { syncSnapshot() }
+        .onReceive(playbackVM.$currentSampleRate) { newValue in
+            sampleRate = newValue
+            hardwareSampleRate = playbackVM.currentHardwareSampleRate
+            deviceName = playbackVM.currentDeviceName
+        }
+        .onReceive(playbackVM.$currentBitDepth) { bitDepth = $0 }
+        .onReceive(playbackVM.$isBitPerfect) { isBitPerfect = $0 }
+        .onReceive(playbackVM.$isHogMode) { isHogMode = $0 }
+        .onReceive(playbackVM.$eqEnabled) { eqEnabled = $0 }
+        .onReceive(playbackVM.$crossfeedEnabled) { crossfeedEnabled = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: .audioDeviceDidChange)) { _ in
+            syncSnapshot()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .hogModeDidChange)) { _ in
+            isHogMode = playbackVM.isHogMode
+        }
+    }
+
+    private func syncSnapshot() {
+        deviceName = playbackVM.currentDeviceName
+        sampleRate = playbackVM.currentSampleRate
+        bitDepth = playbackVM.currentBitDepth
+        hardwareSampleRate = halEngine.currentHardwareSampleRate
+        isBitPerfect = playbackVM.isBitPerfect
+        isHogMode = playbackVM.isHogMode
+        eqEnabled = playbackVM.eqEnabled
+        crossfeedEnabled = playbackVM.crossfeedEnabled
+    }
+}
+
 private struct SidebarPlaylistRow: View {
     let playlist: PlaylistViewModel
     @ObservedObject var playlistManager: PlaylistManager
@@ -289,7 +447,7 @@ private struct SidebarPlaylistRow: View {
     @State private var isDropTargeted = false
 
     var body: some View {
-        Label(playlist.name, systemImage: "music.note.list")
+        Label(playlist.name, systemImage: playlist.isSmart ? "wand.and.stars" : "music.note.list")
             .padding(.vertical, 2)
             .padding(.horizontal, 4)
             .background(
@@ -315,7 +473,7 @@ private struct SidebarPlaylistRow: View {
         guard !trackProviders.isEmpty || !fileProviders.isEmpty else { return false }
 
         Task { @MainActor in
-            if !trackProviders.isEmpty {
+            if !trackProviders.isEmpty && !playlist.isSmart {
                 let payloads = await ExternalDropHelper.extractTrackPayloads(from: trackProviders)
                 let trackIds = payloads.flatMap { $0.trackIds }
                 if !trackIds.isEmpty {
@@ -324,9 +482,27 @@ private struct SidebarPlaylistRow: View {
             }
             if !fileProviders.isEmpty {
                 let urls = await ExternalDropHelper.extractFileURLs(from: fileProviders)
-                if !urls.isEmpty {
+                let playlistURLs = urls.filter {
+                    PlaylistPortability.supportedPlaylistExtensions.contains($0.pathExtension.lowercased())
+                }
+                let otherURLs = urls.filter {
+                    !PlaylistPortability.supportedPlaylistExtensions.contains($0.pathExtension.lowercased())
+                }
+
+                for plURL in playlistURLs {
                     do {
-                        _ = try await LibraryScanner.shared.importExternalURLsForPlaylist(urls, intoPlaylistId: playlist.id)
+                        _ = try await PlaylistPortability.importPlaylist(from: plURL)
+                    } catch {
+                        print("Failed to import dropped playlist \(plURL.lastPathComponent): \(error)")
+                    }
+                }
+                if !playlistURLs.isEmpty {
+                    playlistManager.refreshPlaylists()
+                }
+
+                if !otherURLs.isEmpty && !playlist.isSmart {
+                    do {
+                        _ = try await LibraryScanner.shared.importExternalURLsForPlaylist(otherURLs, intoPlaylistId: playlist.id)
                         playlistManager.refreshPlaylists()
                     } catch {
                         print("Failed to import dropped files into playlist \(playlist.id): \(error)")

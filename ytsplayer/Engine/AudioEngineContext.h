@@ -55,12 +55,14 @@ typedef struct {
     // ── DSP: EQ ─────────────────────────────────────────────────────────────
     _Atomic bool eqEnabled;
     _Atomic float eqGains[10]; // Gains for 10 bands (-12dB to +12dB)
+    _Atomic float eqPreampDB;  // Preamp gain in dB (-15dB to +6dB)
     
     // Internal state for 10 Stereo Biquad filters
     float eq_b0[10], eq_b1[10], eq_b2[10], eq_a1[10], eq_a2[10];
     float eq_xl1[10], eq_xl2[10], eq_yl1[10], eq_yl2[10];
     float eq_xr1[10], eq_xr2[10], eq_yr1[10], eq_yr2[10];
     float eq_lastGains[10]; // To detect changes and recalculate coefficients
+    float eq_lastSampleRate; // To detect sample rate changes and recalculate coefficients
 
     // ── DSP: Crossfeed ──────────────────────────────────────────────────────
     _Atomic bool crossfeedEnabled;
@@ -87,7 +89,9 @@ static inline AudioEngineContext *AudioEngineContext_Create(size_t ringBufferCap
     ctx->downsampleRatio = 1;
     
     atomic_store_explicit(&ctx->eqEnabled, false, memory_order_relaxed);
+    atomic_store_explicit(&ctx->eqPreampDB, 0.0f, memory_order_relaxed);
     atomic_store_explicit(&ctx->crossfeedEnabled, false, memory_order_relaxed);
+    ctx->eq_lastSampleRate = 0.0f;
     for (int i = 0; i < 10; i++) {
         atomic_store_explicit(&ctx->eqGains[i], 0.0f, memory_order_relaxed);
         ctx->eq_lastGains[i] = -999.0f; // Force initial calc
@@ -139,6 +143,15 @@ static inline float AEC_GetEQBandGain(AudioEngineContext *ctx, int bandIndex) {
 static inline void AEC_SetEQBandGain(AudioEngineContext *ctx, int bandIndex, float gainDB) {
     if (bandIndex < 0 || bandIndex >= 10) return;
     atomic_store_explicit(&ctx->eqGains[bandIndex], gainDB, memory_order_relaxed);
+}
+
+static inline float AudioEngine_GetEQPreampDB(AudioEngineContext *ctx) {
+    if (!ctx) return 0.0f;
+    return atomic_load_explicit(&ctx->eqPreampDB, memory_order_relaxed);
+}
+static inline void AudioEngine_SetEQPreampDB(AudioEngineContext *ctx, float preampDB) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->eqPreampDB, preampDB, memory_order_relaxed);
 }
 
 static inline bool AEC_GetCrossfeedEnabled(AudioEngineContext *ctx) {

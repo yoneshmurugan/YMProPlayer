@@ -150,6 +150,20 @@ final class CoreAudioHALEngine {
         return AEC_GetEQBandGain(context, Int32(index))
     }
 
+    var eqPreampDB: Float {
+        get { AudioEngine_GetEQPreampDB(context) }
+        set { setEQPreamp(db: newValue) }
+    }
+
+    func setEQPreamp(db: Float) {
+        let clamped = max(-15.0, min(6.0, db))
+        AudioEngine_SetEQPreampDB(context, clamped)
+    }
+
+    func getEQPreamp() -> Float {
+        AudioEngine_GetEQPreampDB(context)
+    }
+
     // ── Device Discovery ───────────────────────────────────────────────────────
     private(set) var currentDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private(set) var isHogMode: Bool = false
@@ -1118,6 +1132,20 @@ final class CoreAudioHALEngine {
     var isPlayingValue: Bool       { AEC_GetIsPlaying(context) }
     var currentFrameValue: UInt64  { AEC_GetCurrentFrame(context) }
     var totalFramesValue: UInt64   { AEC_GetTotalFrames(context) }
+    var currentDownsampleRatio: UInt32 { AEC_GetDownsampleRatio(context) }
+    var activeReplayGainLinear: Float { AEC_GetTrackReplayGain(context) }
+
+    var currentDeviceName: String {
+        let name = deviceName(for: currentDeviceID)
+        return name.isEmpty ? "System Output" : name
+    }
+
+    var currentHardwareSampleRate: Double {
+        if let nominal = currentNominalSampleRate(), nominal > 0 {
+            return nominal
+        }
+        return Double(context.pointee.sampleRate)
+    }
 
     // MARK: - Device Change Listener & Auto-Switching
 

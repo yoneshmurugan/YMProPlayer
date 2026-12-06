@@ -57,6 +57,7 @@ struct AlbumDetailView: View {
                         ZStack(alignment: .bottomTrailing) {
                             artworkView
                                 .frame(width: 130, height: 130)
+                                .clipped()
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .shadow(color: .black.opacity(0.5), radius: 16)
                                 .contextMenu {
@@ -129,6 +130,15 @@ struct AlbumDetailView: View {
                 .padding(20)
             }
             .frame(height: 220)
+            .clipShape(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 24,
+                    bottomLeadingRadius: 0,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 24,
+                    style: .continuous
+                )
+            )
 
             // ── Track List ─────────────────────────────────────────────────
             List(Array(tracks.enumerated()), id: \.element.id) { index, track in
@@ -152,6 +162,7 @@ struct AlbumDetailView: View {
             .listStyle(.plain)
         }
         .frame(minWidth: 300, minHeight: 400)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .liquidGlassBackground(cornerRadius: 24)
         .onChange(of: album.id) { _ in
             refreshedOverride = nil
@@ -225,9 +236,10 @@ struct AlbumDetailContextMenu: View {
                     openWindow(id: "PlaylistEditor", value: id)
                 }
             }
-            if !playlistManager.playlists.isEmpty {
+            let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+            if !editablePlaylists.isEmpty {
                 Divider()
-                ForEach(playlistManager.playlists) { playlist in
+                ForEach(editablePlaylists) { playlist in
                     Button(playlist.name) {
                         playlistManager.addTracks(to: playlist.id, trackIds: tracks.map { $0.id })
                         openWindow(id: "PlaylistEditor", value: playlist.id)
@@ -358,9 +370,10 @@ struct AlbumTrackRow: View {
                     }
                 }
                 
-                if !playlistManager.playlists.isEmpty {
+                let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+                if !editablePlaylists.isEmpty {
                     Divider()
-                    ForEach(playlistManager.playlists) { playlist in
+                    ForEach(editablePlaylists) { playlist in
                         Button(playlist.name) {
                             playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
                             openWindow(id: "PlaylistEditor", value: playlist.id)

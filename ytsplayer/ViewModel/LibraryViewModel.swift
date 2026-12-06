@@ -389,6 +389,76 @@ final class LibraryViewModel: ObservableObject {
         try? db.fetchFirstTrackInFolder(path: path)
     }
 
+    func fetchTracksRecursively(inFolder path: String) -> [TrackViewModel] {
+        (try? db.fetchTracksRecursively(inFolder: path)) ?? []
+    }
+
+    func collectTracksForFolderAction(folderURL: URL) async -> [TrackViewModel] {
+        let standardizedFolder = folderURL.standardizedFileURL
+        let resolvedFolder = standardizedFolder.resolvingSymlinksInPath().standardizedFileURL
+
+        let dbTracks: [TrackViewModel] = await Task.detached(priority: .userInitiated) { [db] in
+            let primary = (try? db.fetchTracksRecursively(inFolder: standardizedFolder.path)) ?? []
+            if !primary.isEmpty || resolvedFolder.path == standardizedFolder.path {
+                return primary
+            }
+            return (try? db.fetchTracksRecursively(inFolder: resolvedFolder.path)) ?? []
+        }.value
+
+        let diskURLs = await Task.detached(priority: .userInitiated) {
+            LibraryScanner.expandAudioURLs(from: [standardizedFolder])
+        }.value
+
+        if diskURLs.isEmpty {
+            return dbTracks
+        }
+
+        var indexedPaths = Set<String>()
+        indexedPaths.reserveCapacity(dbTracks.count * 2)
+        for track in dbTracks {
+            let trackURL = URL(fileURLWithPath: track.filePath).standardizedFileURL
+            indexedPaths.insert(trackURL.path)
+            indexedPaths.insert(trackURL.resolvingSymlinksInPath().standardizedFileURL.path)
+        }
+
+        let missingURLs = diskURLs.filter { diskURL in
+            let std = diskURL.standardizedFileURL.path
+            let res = diskURL.resolvingSymlinksInPath().standardizedFileURL.path
+            return !indexedPaths.contains(std) && !indexedPaths.contains(res)
+        }
+
+        if missingURLs.isEmpty {
+            return dbTracks
+        }
+
+        let extractionTarget = dbTracks.isEmpty ? [standardizedFolder] : missingURLs
+        let extracted = await LibraryScanner.shared.extractTracks(from: extractionTarget)
+        if !extracted.scopedURLs.isEmpty {
+            var retainedPaths = Set(retainedExternalScopedURLs.map { $0.standardizedFileURL.path })
+            for scoped in extracted.scopedURLs {
+                if retainedPaths.insert(scoped.standardizedFileURL.path).inserted {
+                    retainedExternalScopedURLs.append(scoped)
+                }
+            }
+        }
+
+        var merged = dbTracks
+        var seenPaths = indexedPaths
+        for track in extracted.tracks {
+            let trackURL = URL(fileURLWithPath: track.filePath).standardizedFileURL
+            let std = trackURL.path
+            let res = trackURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if !seenPaths.contains(std) && !seenPaths.contains(res) {
+                seenPaths.insert(std)
+                seenPaths.insert(res)
+                merged.append(track)
+            }
+        }
+
+        merged.sort { $0.filePath.localizedStandardCompare($1.filePath) == .orderedAscending }
+        return merged
+    }
+
     func clearLibraryAndCache() {
         unstableRetryTask?.cancel()
         pendingFSEventsPaths.removeAll()
