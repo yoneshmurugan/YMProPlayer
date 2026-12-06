@@ -109,6 +109,8 @@ struct AlbumDetailView: View {
                         Button(action: playAll) {
                             Label("Play All", systemImage: "play.fill")
                                 .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: true)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 7)
                                 .background(Color.primary.opacity(0.15))
@@ -116,6 +118,7 @@ struct AlbumDetailView: View {
                                 .overlay(Capsule().stroke(Color.primary.opacity(0.3), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                         .foregroundStyle(.primary)
                     }
                     Spacer()
@@ -170,7 +173,7 @@ struct AlbumDetailView: View {
             }
             .listStyle(.plain)
         }
-        .frame(minWidth: 300, minHeight: 400)
+        .frame(minWidth: 360, idealWidth: 420, maxWidth: 480, minHeight: 400)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .liquidGlassBackground(cornerRadius: 24)
         .onChange(of: album.id) { _ in

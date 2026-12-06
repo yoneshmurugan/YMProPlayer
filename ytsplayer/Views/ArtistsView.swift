@@ -163,6 +163,19 @@ struct ArtistContextMenu: View {
                 playbackVM.enqueue(track)
             }
         }
+        Divider()
+        Button("Refresh Photo & Bio") {
+            let artistId = artist.id
+            Task {
+                _ = await ArtistMetadataService.shared.enrichArtistIfNeeded(artistId: artistId, force: true)
+            }
+        }
+        Button("Use Song Album Art") {
+            let artistId = artist.id
+            Task {
+                try? await ArtistMetadataService.shared.revertToSongAlbumArt(forArtistId: artistId)
+            }
+        }
     }
 }
 

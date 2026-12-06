@@ -226,8 +226,26 @@ struct DetailContentView: View {
         }
         .frame(minWidth: 300, minHeight: 300)
         .background(NowPlayingTouchBar(playbackVM: playbackVM))
+        .onReceive(NotificationCenter.default.publisher(for: .artistMetadataDidUpdate)) { notification in
+            syncSelectedArtistFromDatabase(notification: notification)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
+            syncSelectedArtistFromDatabase(notification: nil)
+        }
         .environment(\.heroNamespace, heroNamespace)
         .environmentObject(heroState)
+    }
+
+    private func syncSelectedArtistFromDatabase(notification: Notification?) {
+        guard let currentArtist = heroState.selectedArtist else { return }
+        if let updatedId = notification?.userInfo?["artistId"] as? Int64,
+           updatedId != currentArtist.id {
+            return
+        }
+        if let updated = try? db.fetchArtist(byId: currentArtist.id),
+           updated != currentArtist {
+            heroState.selectedArtist = updated
+        }
     }
 
     private static func extractFileURLs(from providers: [NSItemProvider]) async -> [URL] {

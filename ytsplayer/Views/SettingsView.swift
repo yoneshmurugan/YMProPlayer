@@ -20,6 +20,8 @@ struct SettingsView: View {
     @AppStorage("isBitPerfect") private var isBitPerfect = false
     @State private var hogModeEnabled = false
     @AppStorage("replayGainMode") private var replayGainMode = "off"
+    @AppStorage("autoFetchArtistMetadata") private var autoFetchArtistMetadata = true
+    @State private var isRefreshingArtistMetadata = false
     @Environment(\.dismiss) var dismiss
     
     @State private var outputDevices: [AudioDevice] = CoreAudioController.shared.getAvailableOutputDevices()
@@ -209,6 +211,45 @@ struct SettingsView: View {
                             title: "Auto-Watch Folders",
                             description: "Automatically watches your library folders for newly added or deleted FLAC files in the background using macOS FSEvents API.\n\nNote: If you have very large network drives, this may keep the drives awake."
                         )
+                    }
+                }
+            }
+
+            Section("Artist Photos & Biographies") {
+                Toggle(isOn: $autoFetchArtistMetadata) {
+                    HStack {
+                        Text("Automatically fetch artist photos & biographies online")
+                        InfoButton(
+                            title: "Online Artist Photos & Biographies",
+                            description: "Automatically fetches artist portraits, biographies, origins, active years, and genres online using Deezer, MusicBrainz, and Wikipedia (no API key required).\n\nIf an artist is unavailable online, YM Pro automatically falls back to artwork from their albums or embedded song tags."
+                        )
+                    }
+                }
+                .onChange(of: autoFetchArtistMetadata) { enabled in
+                    if enabled {
+                        Task {
+                            await ArtistMetadataService.shared.enrichMissingArtistsInBackground()
+                        }
+                    }
+                }
+
+                HStack {
+                    Button(isRefreshingArtistMetadata ? "Refreshing Artist Photos & Info…" : "Refresh Artist Photos & Info") {
+                        guard !isRefreshingArtistMetadata else { return }
+                        isRefreshingArtistMetadata = true
+                        Task {
+                            await ArtistMetadataService.shared.enrichMissingArtistsInBackground(limit: 100, force: true)
+                            await MainActor.run {
+                                isRefreshingArtistMetadata = false
+                            }
+                        }
+                    }
+                    .disabled(isRefreshingArtistMetadata)
+
+                    if isRefreshingArtistMetadata {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.leading, 6)
                     }
                 }
             }

@@ -8,6 +8,7 @@ import Combine
 
 extension Notification.Name {
     static let libraryDidUpdate = Notification.Name("ytsplayer.libraryDidUpdate")
+    static let artistMetadataDidUpdate = Notification.Name("artistMetadataDidUpdate")
 }
 
 struct LibraryWatcherChange {
@@ -62,6 +63,7 @@ final class LibraryViewModel: ObservableObject {
     private var needsFullRescan: Bool = false
     private var retryCountsByPath: [String: Int] = [:]
     private var unstableRetryTask: Task<Void, Never>?
+    private var refreshArtistsTask: Task<Void, Never>?
     private var retainedExternalScopedURLs: [URL] = []
 
     init(db: DatabasePool) {
@@ -230,7 +232,37 @@ final class LibraryViewModel: ObservableObject {
                 self.totalTrackDuration = result.totals.duration
                 self.totalTrackSize = result.totals.size
                 self.isLoading = false
+                self.triggerArtistMetadataEnrichmentIfEnabled()
             }
+        }
+    }
+
+    private func triggerArtistMetadataEnrichmentIfEnabled() {
+        guard !isScanning && !scanner.isScanning else { return }
+        let autoFetchEnabled = UserDefaults.standard.object(forKey: ArtistMetadataService.autoFetchDefaultsKey) as? Bool ?? true
+        guard autoFetchEnabled else { return }
+
+        let db = self.db
+        Task {
+            await ArtistMetadataService.shared.enrichMissingArtistsInBackground(db: db)
+        }
+    }
+
+    func refreshArtists() {
+        refreshArtistsTask?.cancel()
+        refreshArtistsTask = Task { [weak self] in
+            guard let self else { return }
+            let db = self.db
+            let result = await Task.detached(priority: .userInitiated) { () -> (artists: [ArtistViewModel], mostPlayedArtists: [ArtistViewModel], recentArtists: [ArtistViewModel]) in
+                let artists = (try? db.fetchArtistsWithArtwork()) ?? []
+                let mostPlayedArtists = (try? db.fetchMostPlayedArtists(limit: 15)) ?? []
+                let recentArtists = (try? db.fetchRecentArtists(limit: 15)) ?? []
+                return (artists, mostPlayedArtists, recentArtists)
+            }.value
+            guard !Task.isCancelled else { return }
+            self.artists = result.artists
+            self.mostPlayedArtists = result.mostPlayedArtists
+            self.recentArtists = result.recentArtists
         }
     }
 
@@ -252,6 +284,14 @@ final class LibraryViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshTracksTotals()
+                self?.refreshArtists()
+            }
+            .store(in: &scannerCancellables)
+
+        NotificationCenter.default.publisher(for: .artistMetadataDidUpdate)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshArtists()
             }
             .store(in: &scannerCancellables)
     }
@@ -379,6 +419,10 @@ final class LibraryViewModel: ObservableObject {
     }
     func fetchTracks(for artist: ArtistViewModel) -> [TrackViewModel] {
         (try? db.fetchTracks(forArtistId: artist.id)) ?? []
+    }
+
+    func fetchArtist(byId id: Int64) -> ArtistViewModel? {
+        try? db.fetchArtist(byId: id)
     }
     
     func fetchTrack(byPath path: String) -> TrackViewModel? {
@@ -549,6 +593,7 @@ final class SearchViewModel: ObservableObject {
 
     private let db: DatabasePool
     private var cancellables = Set<AnyCancellable>()
+    private var artistRefreshTask: Task<Void, Never>?
 
     init(db: DatabasePool) {
         self.db = db
@@ -560,6 +605,45 @@ final class SearchViewModel: ObservableObject {
                 self?.performSearch(q)
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .artistMetadataDidUpdate)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshArtistResults()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .libraryDidUpdate)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let trimmed = self.query.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty {
+                    self.performSearch(self.query)
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func refreshArtistResults() {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              selectedFilter == .all || selectedFilter == .artist else {
+            return
+        }
+        artistRefreshTask?.cancel()
+        artistRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            let db = self.db
+            let updated = await Task.detached(priority: .userInitiated) {
+                (try? db.searchArtists(query: trimmed)) ?? []
+            }.value
+            guard !Task.isCancelled,
+                  self.query.trimmingCharacters(in: .whitespaces) == trimmed else {
+                return
+            }
+            self.artistResults = updated
+        }
     }
 
     private func performSearch(_ q: String) {

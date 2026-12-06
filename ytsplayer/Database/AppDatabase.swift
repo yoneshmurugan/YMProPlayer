@@ -9,10 +9,18 @@ import Foundation
 
 // MARK: - Record Models
 
-struct ArtistRecord: Codable, FetchableRecord, PersistableRecord {
+struct ArtistRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "artists"
     var id: Int64?
     var name: String
+    var photoCachePath: String? = nil
+    var bio: String? = nil
+    var artistType: String? = nil
+    var origin: String? = nil
+    var activeYears: String? = nil
+    var genres: String? = nil
+    var photoSource: String? = nil
+    var metadataUpdatedAt: Double? = nil
 }
 
 struct AlbumRecord: Codable, FetchableRecord, PersistableRecord {
@@ -101,12 +109,19 @@ struct AlbumViewModel: Identifiable, Equatable {
     let isHiRes: Bool
 }
 
-struct ArtistViewModel: Identifiable, Equatable {
+struct ArtistViewModel: Identifiable, Equatable, Sendable {
     let id: Int64
     let name: String
     let artworkCachePath: String?
     let albumCount: Int
     let trackCount: Int
+    var bio: String? = nil
+    var artistType: String? = nil
+    var origin: String? = nil
+    var activeYears: String? = nil
+    var genres: String? = nil
+    var photoSource: String? = nil
+    var metadataUpdatedAt: Double? = nil
 }
 
 // MARK: - Smart Playlist Models
@@ -530,6 +545,19 @@ enum AppDatabase {
             """)
         }
 
+        m.registerMigration("v10_artist_enrichment") { db in
+            try db.alter(table: "artists") { t in
+                t.add(column: "photoCachePath", .text)
+                t.add(column: "bio", .text)
+                t.add(column: "artistType", .text)
+                t.add(column: "origin", .text)
+                t.add(column: "activeYears", .text)
+                t.add(column: "genres", .text)
+                t.add(column: "photoSource", .text)
+                t.add(column: "metadataUpdatedAt", .double)
+            }
+        }
+
 
         return m
     }
@@ -759,34 +787,61 @@ extension DatabasePool {
         }
     }
     
+    // Shared multi-tier artist artwork fallback:
+    // 1) cached artist photo -> 2) owned album cover -> 3) track's album cover (for compilation/featured artists)
+    private static var artistArtworkFallbackSQL: String {
+        """
+        COALESCE(
+            NULLIF(artists.photoCachePath, ''),
+            (SELECT a1.artworkCachePath FROM albums a1
+             WHERE a1.artistId = artists.id AND a1.artworkCachePath IS NOT NULL AND a1.artworkCachePath != ''
+             ORDER BY a1.year DESC, a1.id DESC LIMIT 1),
+            (SELECT a2.artworkCachePath FROM tracks t
+             JOIN albums a2 ON a2.id = t.albumId
+             WHERE t.artistId = artists.id AND a2.artworkCachePath IS NOT NULL AND a2.artworkCachePath != ''
+             ORDER BY a2.year DESC, t.id DESC LIMIT 1)
+        ) AS artworkCachePath
+        """
+    }
+
+    private static var artistSelectSQL: String {
+        """
+        artists.id,
+        artists.name,
+        \(artistArtworkFallbackSQL),
+        (SELECT COUNT(DISTINCT albums.id)
+         FROM albums
+         LEFT JOIN tracks ON tracks.albumId = albums.id
+         WHERE albums.artistId = artists.id OR tracks.artistId = artists.id) AS albumCount,
+        (SELECT COUNT(DISTINCT tracks.id)
+         FROM tracks
+         LEFT JOIN albums ON tracks.albumId = albums.id
+         WHERE tracks.artistId = artists.id OR albums.artistId = artists.id) AS trackCount,
+        artists.bio,
+        artists.artistType,
+        artists.origin,
+        artists.activeYears,
+        artists.genres,
+        artists.photoSource,
+        artists.metadataUpdatedAt
+        """
+    }
+
     // Search artists
     func searchArtists(query: String) throws -> [ArtistViewModel] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return [] }
         return try read { db in
-            let pattern = "%\(trimmed)%"
+            let pattern = "%\(escapeSQLLike(trimmed))%"
             let rows = try Row.fetchAll(db, sql: """
-                SELECT artists.id, artists.name,
-                       (SELECT artworkCachePath FROM albums WHERE albums.artistId = artists.id AND artworkCachePath IS NOT NULL ORDER BY year DESC LIMIT 1) AS artworkCachePath,
-                       COUNT(DISTINCT albums.id) AS albumCount,
-                       (SELECT COUNT(id) FROM tracks WHERE tracks.artistId = artists.id) AS trackCount
+                SELECT \(Self.artistSelectSQL)
                 FROM artists
-                LEFT JOIN albums ON albums.artistId = artists.id
-                WHERE artists.name LIKE ?
-                GROUP BY artists.id
+                WHERE artists.name LIKE ? ESCAPE '\\'
                 ORDER BY artists.name COLLATE NOCASE
                 LIMIT 50
             """, arguments: [pattern])
             
-            return rows.map {
-                ArtistViewModel(
-                    id:               $0["id"],
-                    name:             $0["name"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    albumCount:       $0["albumCount"] ?? 0,
-                    trackCount:       $0["trackCount"] ?? 0
-                )
-            }
+            return rows.map(mapArtistRow)
         }
     }
 
@@ -856,28 +911,16 @@ extension DatabasePool {
     func fetchMostPlayedArtists(limit: Int = 10) throws -> [ArtistViewModel] {
         try read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT artists.*, 
-                       COUNT(DISTINCT albums.id) AS albumCount,
-                       COUNT(DISTINCT tracks.id) AS trackCount,
-                       (SELECT artworkCachePath FROM albums WHERE albums.artistId = artists.id AND artworkCachePath IS NOT NULL LIMIT 1) AS artworkCachePath,
+                SELECT \(Self.artistSelectSQL),
                        SUM(tracks.playCount) AS totalPlays
                 FROM artists
-                LEFT JOIN albums ON albums.artistId = artists.id
-                LEFT JOIN tracks ON tracks.artistId = artists.id
+                INNER JOIN tracks ON tracks.artistId = artists.id
                 GROUP BY artists.id
                 HAVING totalPlays > 0
                 ORDER BY totalPlays DESC
                 LIMIT ?
             """, arguments: [limit])
-            return rows.map {
-                ArtistViewModel(
-                    id:               $0["id"],
-                    name:             $0["name"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    albumCount:       $0["albumCount"],
-                    trackCount:       $0["trackCount"]
-                )
-            }
+            return rows.map(mapArtistRow)
         }
     }
     
@@ -914,45 +957,189 @@ extension DatabasePool {
     func fetchArtistsWithArtwork() throws -> [ArtistViewModel] {
         try read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT artists.id, artists.name,
-                       (SELECT artworkCachePath FROM albums WHERE albums.artistId = artists.id AND artworkCachePath IS NOT NULL ORDER BY year DESC LIMIT 1) AS artworkCachePath,
-                       (SELECT COUNT(DISTINCT albums.id) FROM albums LEFT JOIN tracks ON tracks.albumId = albums.id WHERE albums.artistId = artists.id OR tracks.artistId = artists.id) AS albumCount,
-                       (SELECT COUNT(DISTINCT tracks.id) FROM tracks LEFT JOIN albums ON tracks.albumId = albums.id WHERE tracks.artistId = artists.id OR albums.artistId = artists.id) AS trackCount
+                SELECT \(Self.artistSelectSQL)
                 FROM artists
                 ORDER BY artists.name COLLATE NOCASE
             """)
-            return rows.map {
-                ArtistViewModel(
-                    id:               $0["id"],
-                    name:             $0["name"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    albumCount:       $0["albumCount"],
-                    trackCount:       $0["trackCount"] ?? 0
-                )
-            }
+            return rows.map(mapArtistRow)
         }
     }
     
     func fetchRecentArtists(limit: Int = 15) throws -> [ArtistViewModel] {
         try read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT artists.id, artists.name,
-                       (SELECT artworkCachePath FROM albums WHERE albums.artistId = artists.id AND artworkCachePath IS NOT NULL ORDER BY year DESC LIMIT 1) AS artworkCachePath,
-                       (SELECT COUNT(DISTINCT albums.id) FROM albums LEFT JOIN tracks ON tracks.albumId = albums.id WHERE albums.artistId = artists.id OR tracks.artistId = artists.id) AS albumCount,
-                       (SELECT COUNT(DISTINCT tracks.id) FROM tracks LEFT JOIN albums ON tracks.albumId = albums.id WHERE tracks.artistId = artists.id OR albums.artistId = artists.id) AS trackCount
+                SELECT \(Self.artistSelectSQL)
                 FROM artists
                 ORDER BY artists.id DESC
                 LIMIT ?
             """, arguments: [limit])
-            return rows.map {
-                ArtistViewModel(
-                    id:               $0["id"],
-                    name:             $0["name"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    albumCount:       $0["albumCount"],
-                    trackCount:       $0["trackCount"] ?? 0
-                )
+            return rows.map(mapArtistRow)
+        }
+    }
+
+    // MARK: - Artist Enrichment Helpers
+
+    func fetchArtist(byId id: Int64) throws -> ArtistViewModel? {
+        try read { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT \(Self.artistSelectSQL)
+                FROM artists
+                WHERE artists.id = ?
+                LIMIT 1
+            """, arguments: [id])
+            return row.map(mapArtistRow)
+        }
+    }
+
+    private static func firstTrackFilePathSQL(artistIdExpr: String) -> String {
+        """
+        SELECT t.filePath
+        FROM tracks t
+        LEFT JOIN albums a ON a.id = t.albumId
+        WHERE (t.artistId = \(artistIdExpr) OR a.artistId = \(artistIdExpr))
+          AND t.filePath IS NOT NULL AND t.filePath != ''
+        ORDER BY CASE WHEN t.artistId = \(artistIdExpr) THEN 0 ELSE 1 END,
+                 a.year DESC,
+                 t.discNumber ASC,
+                 t.trackNumber ASC,
+                 t.id ASC
+        LIMIT 1
+        """
+    }
+
+    func firstTrackFilePath(forArtistId artistId: Int64) throws -> String? {
+        try read { db in
+            try String.fetchOne(
+                db,
+                sql: Self.firstTrackFilePathSQL(artistIdExpr: "?"),
+                arguments: [artistId, artistId, artistId]
+            )
+        }
+    }
+
+    func fetchArtistsNeedingMetadataEnrichment(
+        cooldownSeconds: TimeInterval,
+        limit: Int
+    ) throws -> [(id: Int64, name: String, hasPhoto: Bool, trackFilePath: String?)] {
+        guard limit > 0 else { return [] }
+        let cutoff = Date().timeIntervalSince1970 - cooldownSeconds
+
+        return try read { db in
+            var sql = """
+                SELECT artists.id,
+                       artists.name,
+                       CASE WHEN NULLIF(artists.photoCachePath, '') IS NOT NULL THEN 1 ELSE 0 END AS hasPhoto,
+                       (\(Self.firstTrackFilePathSQL(artistIdExpr: "artists.id"))) AS trackFilePath
+                FROM artists
+                WHERE TRIM(artists.name) != ''
+                  AND LOWER(TRIM(artists.name)) NOT IN ('unknown artist', 'various artists', 'va', 'unknown')
+            """
+            var arguments: [DatabaseValueConvertible] = []
+
+            if cooldownSeconds > 0 {
+                sql += """
+                  AND (artists.metadataUpdatedAt IS NULL OR artists.metadataUpdatedAt < ?)
+                  AND (
+                      (NULLIF(artists.photoCachePath, '') IS NULL AND COALESCE(artists.photoSource, '') != 'album_fallback')
+                      OR NULLIF(artists.bio, '') IS NULL
+                  )
+                """
+                arguments.append(cutoff)
             }
+
+            sql += """
+                ORDER BY
+                    CASE
+                        WHEN NULLIF(artists.photoCachePath, '') IS NULL AND NULLIF(artists.bio, '') IS NULL THEN 0
+                        WHEN NULLIF(artists.photoCachePath, '') IS NULL OR NULLIF(artists.bio, '') IS NULL THEN 1
+                        ELSE 2
+                    END ASC,
+                    CASE WHEN artists.metadataUpdatedAt IS NULL THEN 0 ELSE 1 END ASC,
+                    COALESCE((SELECT SUM(t.playCount) FROM tracks t WHERE t.artistId = artists.id), 0) DESC,
+                    (SELECT COUNT(*) FROM tracks t WHERE t.artistId = artists.id) DESC,
+                    artists.id ASC
+                LIMIT ?
+            """
+            arguments.append(limit)
+
+            let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
+            return rows.map { row in
+                let id: Int64 = row["id"]
+                let name: String = row["name"]
+                let hasPhotoInt: Int = row["hasPhoto"] ?? 0
+                let trackFilePath: String? = row["trackFilePath"]
+                return (id: id, name: name, hasPhoto: hasPhotoInt != 0, trackFilePath: trackFilePath)
+            }
+        }
+    }
+
+    func updateArtistMetadata(
+        artistId: Int64,
+        photoCachePath: String?,
+        bio: String?,
+        artistType: String?,
+        origin: String?,
+        activeYears: String?,
+        genres: String?,
+        photoSource: String?,
+        updatedAt: Double,
+        preserveExistingPhotoIfNil: Bool = true
+    ) throws {
+        try write { db in
+            guard var record = try ArtistRecord.filter(Column("id") == artistId).fetchOne(db) else {
+                return
+            }
+
+            let existingHasCustomPhoto = record.photoSource == "custom"
+                && !(record.photoCachePath ?? "").isEmpty
+            let incomingPhoto = nonEmptyTrimmed(photoCachePath)
+
+            if existingHasCustomPhoto && photoSource != "custom" && preserveExistingPhotoIfNil {
+                // Keep user's custom photo unless explicitly replaced with another custom photo.
+            } else if let incomingPhoto {
+                record.photoCachePath = incomingPhoto
+                record.photoSource = nonEmptyTrimmed(photoSource) ?? record.photoSource
+            } else if preserveExistingPhotoIfNil {
+                if record.photoSource == nil {
+                    record.photoSource = nonEmptyTrimmed(photoSource)
+                }
+            } else {
+                record.photoCachePath = nil
+                record.photoSource = nonEmptyTrimmed(photoSource)
+            }
+
+            if let bio = nonEmptyTrimmed(bio) {
+                record.bio = bio
+            }
+            if let artistType = nonEmptyTrimmed(artistType) {
+                record.artistType = artistType
+            }
+            if let origin = nonEmptyTrimmed(origin) {
+                record.origin = origin
+            }
+            if let activeYears = nonEmptyTrimmed(activeYears) {
+                record.activeYears = activeYears
+            }
+            if let genres = nonEmptyTrimmed(genres) {
+                record.genres = genres
+            }
+            record.metadataUpdatedAt = updatedAt
+
+            try record.update(db)
+        }
+    }
+
+    func clearArtistPhotoOverride(artistId: Int64) throws {
+        try write { db in
+            try db.execute(
+                sql: """
+                    UPDATE artists
+                    SET photoCachePath = NULL,
+                        photoSource = 'album_fallback'
+                    WHERE id = ?
+                """,
+                arguments: [artistId]
+            )
         }
     }
     
@@ -1662,6 +1849,30 @@ extension DatabasePool {
             .replacingOccurrences(of: "_", with: "\\_")
     }
     
+
+    private func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func mapArtistRow(_ r: Row) -> ArtistViewModel {
+        ArtistViewModel(
+            id:                r["id"],
+            name:              r["name"],
+            artworkCachePath:  r["artworkCachePath"],
+            albumCount:        r["albumCount"] ?? 0,
+            trackCount:        r["trackCount"] ?? 0,
+            bio:               r["bio"],
+            artistType:        r["artistType"],
+            origin:            r["origin"],
+            activeYears:       r["activeYears"],
+            genres:            r["genres"],
+            photoSource:       r["photoSource"],
+            metadataUpdatedAt: r["metadataUpdatedAt"]
+        )
+    }
 
     private func mapTrackRow(_ r: Row) -> TrackViewModel {
         return TrackViewModel(

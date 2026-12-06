@@ -17,10 +17,11 @@ enum ImageDownsampler {
     // Returns the relative cache path ("artwork/<hash>.jpg") on success.
     static func downsampleAndCache(
         artworkData: Data,
-        cacheDirectory: URL
+        cacheDirectory: URL,
+        filenamePrefix: String = ""
     ) -> String? {
         let hash = Insecure.MD5.hash(data: artworkData).map { String(format: "%02x", $0) }.joined()
-        let filename   = "\(hash).jpg"
+        let filename   = "\(filenamePrefix)\(hash).jpg"
         let outputURL  = cacheDirectory.appendingPathComponent(filename)
 
         // Return existing cached path without re-decoding
@@ -42,6 +43,8 @@ enum ImageDownsampler {
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
+
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
 
         // Encode as JPEG
         guard let dest = CGImageDestinationCreateWithURL(outputURL as CFURL, "public.jpeg" as CFString, 1, nil) else {
