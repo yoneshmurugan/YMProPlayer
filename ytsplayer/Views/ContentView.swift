@@ -106,7 +106,7 @@ struct ContentView: View {
                 .listStyle(.sidebar)
                 .scrollContentBackground(.hidden)
                 .background(.clear)
-                .tint(.purple)
+                .tint(themeManager.accentColor.color)
                 .symbolEffect(.bounce, value: selectedTab)
                 
                 Divider()
@@ -243,6 +243,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openAddMusicFolder)) { _ in
             showFolderPicker = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSearch)) { _ in
+            selectedTab = .search
         }
     }
 

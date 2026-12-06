@@ -11,6 +11,7 @@ struct AlbumDetailView: View {
     var onClose: (() -> Void)? = nil
     
     @Environment(\.heroNamespace) private var heroNamespace
+    @EnvironmentObject var themeManager: ThemeManager
 
     private var tracks: [TrackViewModel] {
         if let refreshedOverride, refreshedOverride.albumId == album.id {
@@ -43,10 +44,13 @@ struct AlbumDetailView: View {
                         }
                         .frame(height: 220)
                         .blur(radius: 40)
-                        .overlay(Color.primary.opacity(0.55))
+                        .overlay(.ultraThinMaterial)
                     } else {
                         LinearGradient(
-                            colors: [.purple.opacity(0.4), .black],
+                            colors: [
+                                themeManager.accentColor.color.opacity(0.35),
+                                themeManager.accentColor.color.opacity(0.08)
+                            ],
                             startPoint: .top, endPoint: .bottom
                         )
                         .frame(height: 220)
@@ -121,11 +125,16 @@ struct AlbumDetailView: View {
                 
                 // Close button
                 Button(action: { onClose?() }) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.primary.opacity(0.8))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .frame(width: 28, height: 28)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(Color.primary.opacity(0.16), lineWidth: 1)
+                        )
                 }
-                .background(Circle().fill(Color.primary.opacity(0.4)))
                 .buttonStyle(.plain)
                 .padding(20)
             }
@@ -152,7 +161,7 @@ struct AlbumDetailView: View {
                 )
                 .listRowBackground(
                     playbackVM.currentTrack?.id == track.id
-                        ? Color.purple.opacity(0.12)
+                        ? themeManager.accentColor.color.opacity(0.12)
                         : Color.clear
                 )
                 .onTapGesture {
@@ -190,7 +199,10 @@ struct AlbumDetailView: View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
             .fill(
                 LinearGradient(
-                    colors: [.purple.opacity(0.5), .blue.opacity(0.3)],
+                    colors: [
+                        themeManager.accentColor.color.opacity(0.45),
+                        themeManager.accentColor.color.opacity(0.2)
+                    ],
                     startPoint: .topLeading, endPoint: .bottomTrailing
                 )
             )
@@ -264,6 +276,7 @@ struct AlbumTrackRow: View {
     @State private var isFavoriteLocal = false
     @State private var isHovered = false
     @EnvironmentObject var playlistManager: PlaylistManager
+    @EnvironmentObject var themeManager: ThemeManager
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
@@ -273,7 +286,7 @@ struct AlbumTrackRow: View {
                 if isPlaying {
                     Image(systemName: "waveform")
                         .font(.system(size: 11))
-                        .foregroundStyle(.purple)
+                        .foregroundStyle(themeManager.accentColor.color)
                 } else {
                     Text(track.trackNumber.map { String($0) } ?? "–")
                         .font(.system(size: 12, design: .rounded))
@@ -284,7 +297,7 @@ struct AlbumTrackRow: View {
 
             Text(track.title)
                 .font(.system(size: 13, design: .rounded))
-                .foregroundStyle(isPlaying ? .purple : .primary)
+                .foregroundStyle(isPlaying ? themeManager.accentColor.color : .primary)
                 .lineLimit(1)
 
             Spacer()

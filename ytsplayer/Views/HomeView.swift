@@ -6,18 +6,17 @@ import SwiftUI
 struct HomeView: View {
     @ObservedObject var libraryVM: LibraryViewModel
     let playbackVM: PlaybackViewModel
-    
+
     var onSearchTapped: () -> Void
     var onProfileTapped: () -> Void
     var onNavigateToTab: ((AppTab) -> Void)? = nil
-    
+
     // For navigating directly to album/artist from home
     @EnvironmentObject var heroState: HeroState
-    @State private var selectedArtist: ArtistViewModel?
-    
     @EnvironmentObject var playlistManager: PlaylistManager
+    @EnvironmentObject var themeManager: ThemeManager
     @Environment(\.openWindow) var openWindow
-    
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 32) {
@@ -26,9 +25,9 @@ struct HomeView: View {
                     Text("Listen Now")
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(.primary)
-                    
+
                     Spacer()
-                    
+
                     Button(action: onSearchTapped) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 20))
@@ -40,27 +39,27 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 24)
-                
+
                 if libraryVM.quickPicks.isEmpty && libraryVM.mostPlayedAlbums.isEmpty && libraryVM.mostPlayedArtists.isEmpty {
                     VStack(spacing: 16) {
                         Image(systemName: "music.note.house")
                             .font(.system(size: 64))
-                            .foregroundStyle(.purple.opacity(0.8))
+                            .foregroundStyle(themeManager.accentColor.color.opacity(0.8))
                         Text("No Music Library")
                             .font(.title2.bold())
                             .foregroundStyle(.primary)
-                        Text("Click the folder icon in the toolbar to select\nyour FLAC music directory.")
+                        Text("Open Settings -> Library, click + in Hierarchy,\nor drag and drop audio files or folders here.")
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.primary.opacity(0.6))
                             .font(.system(size: 14))
-                        
+
                         Button(action: onProfileTapped) {
                             Text("Select Music Folder")
                                 .font(.system(size: 14, weight: .semibold))
                                 .padding(.horizontal, 24)
                                 .padding(.vertical, 10)
-                                .background(Color.purple)
-                                .foregroundStyle(.primary)
+                                .background(themeManager.accentColor.color)
+                                .foregroundStyle(.white)
                                 .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
@@ -69,22 +68,37 @@ struct HomeView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 400)
                 } else {
+                    // 0. Continue Listening Hero Card
+                    ContinueListeningHeroCard(
+                        playbackVM: playbackVM,
+                        libraryVM: libraryVM
+                    )
+                    .padding(.horizontal, 20)
+
                     // 1. Quick Picks (3-row horizontal grid)
                     if !libraryVM.quickPicks.isEmpty {
                         VStack(alignment: .leading, spacing: 16) {
                             sectionHeader(title: "Quick Picks") {
                                 onNavigateToTab?(.tracks)
                             }
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
+
+                            HoverCarouselContainer(
+                                itemIDs: Array(0..<libraryVM.quickPicks.count),
+                                step: 3
+                            ) {
                                 LazyHGrid(rows: Array(repeating: GridItem(.fixed(60), spacing: 8), count: 3), spacing: 16) {
                                     ForEach(0..<libraryVM.quickPicks.count, id: \.self) { index in
                                         let track = libraryVM.quickPicks[index]
-                                        RecentTrackCell(track: track)
-                                            .frame(width: 320)
-                                            .onTapGesture {
-                                                playbackVM.play(track: track, queue: libraryVM.quickPicks, startIndex: index, context: .quickPicks)
-                                            }
+                                        RecentTrackCell(
+                                            track: track,
+                                            onPlayNext: { playbackVM.playNext(track) },
+                                            onEnqueue: { playbackVM.enqueue(track) }
+                                        )
+                                        .frame(width: 320)
+                                        .id(index)
+                                        .onTapGesture {
+                                            playbackVM.play(track: track, queue: libraryVM.quickPicks, startIndex: index, context: .quickPicks)
+                                        }
                                     }
                                 }
                                 .padding(.horizontal, 20)
@@ -92,66 +106,34 @@ struct HomeView: View {
                             .frame(height: 200)
                         }
                     }
-                    
+
                     // 2. Most Listened Albums
                     if !libraryVM.mostPlayedAlbums.isEmpty {
-                        VStack(alignment: .leading, spacing: 16) {
-                            sectionHeader(title: "Most Listened Albums") {
-                                onNavigateToTab?(.albums)
-                            }
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 20) {
-                                    ForEach(libraryVM.mostPlayedAlbums) { album in
-                                        AlbumCard(album: album, isSelected: false)
-                                            .frame(width: 180)
-                                            .onTapGesture {
-                                                heroState.selectedAlbum = album
-                                            }
-                                            .contextMenu {
-                                                AlbumContextMenuHome(
-                                                    album: album,
-                                                    libraryVM: libraryVM,
-                                                    playbackVM: playbackVM
-                                                )
-                                            }
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                            }
-                        }
+                        albumCarouselSection(
+                            title: "Most Listened Albums",
+                            albums: libraryVM.mostPlayedAlbums
+                        )
                     }
-                    
+
                     // 3. Most Listened Artists
                     if !libraryVM.mostPlayedArtists.isEmpty {
-                        VStack(alignment: .leading, spacing: 16) {
-                            sectionHeader(title: "Most Listened Artists") {
-                                onNavigateToTab?(.artists)
-                            }
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(libraryVM.mostPlayedArtists) { artist in
-                                        ArtistCard(artist: artist)
-                                            .frame(width: 140)
-                                            .onTapGesture {
-                                                selectedArtist = artist
-                                            }
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                            }
-                        }
+                        artistCarouselSection(
+                            title: "Most Listened Artists",
+                            artists: libraryVM.mostPlayedArtists
+                        )
                     }
-                    
+
                     // 4. Heavy Rotation (Songs)
                     if !libraryVM.mostPlayedTracks.isEmpty {
                         VStack(alignment: .leading, spacing: 16) {
                             sectionHeader(title: "Heavy Rotation") {
                                 onNavigateToTab?(.tracks)
                             }
-                            
-                            VStack(spacing: 8) {
+
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)],
+                                spacing: 8
+                            ) {
                                 ForEach(0..<libraryVM.mostPlayedTracks.count, id: \.self) { index in
                                     let track = libraryVM.mostPlayedTracks[index]
                                     RecentTrackCell(
@@ -159,77 +141,35 @@ struct HomeView: View {
                                         onPlayNext: { playbackVM.playNext(track) },
                                         onEnqueue: { playbackVM.enqueue(track) }
                                     )
-                                        .padding(.horizontal, 14)
-                                        .onTapGesture {
-                                            playbackVM.play(track: track, queue: libraryVM.mostPlayedTracks, startIndex: index)
-                                        }
+                                    .onTapGesture {
+                                        playbackVM.play(track: track, queue: libraryVM.mostPlayedTracks, startIndex: index)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 20)
                         }
                     }
-                    
+
                     // 5. Recently Added Albums
                     if !libraryVM.recentAlbums.isEmpty {
-                        VStack(alignment: .leading, spacing: 16) {
-                            sectionHeader(title: "Recently Added Albums") {
-                                onNavigateToTab?(.albums)
-                            }
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 20) {
-                                    ForEach(libraryVM.recentAlbums) { album in
-                                        AlbumCard(album: album, isSelected: false)
-                                            .frame(width: 180)
-                                            .onTapGesture {
-                                                heroState.selectedAlbum = album
-                                            }
-                                            .contextMenu {
-                                                AlbumContextMenuHome(
-                                                    album: album,
-                                                    libraryVM: libraryVM,
-                                                    playbackVM: playbackVM
-                                                )
-                                            }
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                            }
-                        }
+                        albumCarouselSection(
+                            title: "Recently Added Albums",
+                            albums: libraryVM.recentAlbums
+                        )
                     }
-                    
+
                     // 6. Recently Added Artists
                     if !libraryVM.recentArtists.isEmpty {
-                        VStack(alignment: .leading, spacing: 16) {
-                            sectionHeader(title: "Recently Added Artists") {
-                                onNavigateToTab?(.artists)
-                            }
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(libraryVM.recentArtists) { artist in
-                                        ArtistCard(artist: artist)
-                                            .frame(width: 140)
-                                            .onTapGesture {
-                                                selectedArtist = artist
-                                            }
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                            }
-                        }
+                        artistCarouselSection(
+                            title: "Recently Added Artists",
+                            artists: libraryVM.recentArtists
+                        )
                     }
-                    
+
                 } // Close else block
-                
+
                 Spacer(minLength: 40)
             }
-        }
-        .sheet(item: $selectedArtist) { artist in
-            ArtistDetailView(
-                artist: artist,
-                libraryVM: libraryVM,
-                playbackVM: playbackVM
-            )
         }
         .onAppear {
             libraryVM.refreshQuickPicks()
@@ -238,7 +178,88 @@ struct HomeView: View {
             }
         }
     }
-    
+
+    private func albumCarouselSection(title: String, albums: [AlbumViewModel]) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader(title: title) {
+                onNavigateToTab?(.albums)
+            }
+
+            HoverCarouselContainer(
+                itemIDs: albums.map(\.id),
+                step: 2
+            ) {
+                LazyHStack(spacing: 20) {
+                    ForEach(albums) { album in
+                        AlbumCard(
+                            album: album,
+                            isSelected: heroState.selectedAlbum?.id == album.id
+                        )
+                        .frame(width: 180)
+                        .id(album.id)
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
+                                heroState.selectedAlbum = album
+                            }
+                        }
+                        .contextMenu {
+                            AlbumContextMenuHome(
+                                album: album,
+                                libraryVM: libraryVM,
+                                playbackVM: playbackVM
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
+    private func artistCarouselSection(title: String, artists: [ArtistViewModel]) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader(title: title) {
+                onNavigateToTab?(.artists)
+            }
+
+            HoverCarouselContainer(
+                itemIDs: artists.map(\.id),
+                step: 3
+            ) {
+                LazyHStack(spacing: 24) {
+                    ForEach(artists) { artist in
+                        ArtistCard(
+                            artist: artist,
+                            isSelected: heroState.selectedArtist?.id == artist.id,
+                            accentColor: themeManager.accentColor.color,
+                            onPlayAll: {
+                                let tracks = libraryVM.fetchTracks(for: artist)
+                                if let first = tracks.first {
+                                    playbackVM.play(track: first, queue: tracks, startIndex: 0)
+                                }
+                            }
+                        )
+                        .frame(width: 140)
+                        .id(artist.id)
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
+                                heroState.selectedArtist = artist
+                            }
+                        }
+                        .contextMenu {
+                            ArtistContextMenu(
+                                artist: artist,
+                                libraryVM: libraryVM,
+                                playbackVM: playbackVM
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
     private func sectionHeader(title: String, action: (() -> Void)? = nil) -> some View {
         HStack {
             Text(title)
@@ -248,12 +269,335 @@ struct HomeView: View {
             if let action = action {
                 Button("See all") { action() }
                     .font(.system(size: 14))
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(themeManager.accentColor.color)
             }
         }
         .padding(.horizontal, 20)
     }
-    
+
+}
+
+// MARK: - Continue Listening Hero Card
+
+private struct ContinueListeningHeroCard: View {
+    @ObservedObject var playbackVM: PlaybackViewModel
+    @ObservedObject var libraryVM: LibraryViewModel
+
+    @EnvironmentObject var heroState: HeroState
+    @EnvironmentObject var themeManager: ThemeManager
+
+    private var activeTrack: TrackViewModel? {
+        playbackVM.currentTrack
+    }
+
+    private var fallbackAlbum: AlbumViewModel? {
+        libraryVM.mostPlayedAlbums.first ?? libraryVM.recentAlbums.first
+    }
+
+    private var artworkPath: String? {
+        activeTrack?.albumArtworkPath ?? fallbackAlbum?.artworkCachePath
+    }
+
+    var body: some View {
+        if activeTrack != nil || fallbackAlbum != nil {
+            HStack(spacing: 16) {
+                artworkView
+                    .frame(width: 96, height: 96)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                    .contentShape(Rectangle())
+                    .onTapGesture { openFallbackAlbumIfIdle() }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(eyebrowText)
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundStyle(themeManager.accentColor.color)
+
+                    Text(titleText)
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(subtitleText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        formatBadges
+                    }
+                    .padding(.top, 2)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { openFallbackAlbumIfIdle() }
+
+                Spacer(minLength: 12)
+
+                HStack(spacing: 10) {
+                    Button(action: primaryAction) {
+                        Label(primaryButtonTitle, systemImage: primaryButtonIcon)
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(themeManager.accentColor.color, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+
+                    Button(action: shuffleAction) {
+                        Label("Shuffle", systemImage: "shuffle")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                }
+            }
+            .padding(16)
+            .background {
+                ZStack {
+                    if let path = artworkPath,
+                       let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                        GeometryReader { geo in
+                            CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
+                                Color.clear
+                            }
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                        }
+                        .blur(radius: 40)
+                        .opacity(0.32)
+                    }
+                    LinearGradient(
+                        colors: [
+                            themeManager.accentColor.color.opacity(0.18),
+                            Color.primary.opacity(0.03)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+                .background(.ultraThinMaterial)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+            )
+        }
+    }
+
+    private var eyebrowText: String {
+        if activeTrack != nil {
+            return playbackVM.isPlaying ? "NOW PLAYING" : "CONTINUE LISTENING"
+        }
+        return libraryVM.mostPlayedAlbums.first != nil ? "MOST LISTENED" : "RECENTLY ADDED"
+    }
+
+    private var titleText: String {
+        activeTrack?.title ?? fallbackAlbum?.title ?? ""
+    }
+
+    private var subtitleText: String {
+        if let track = activeTrack {
+            let parts = [track.artistName, track.albumTitle].compactMap { $0 }.filter { !$0.isEmpty }
+            return parts.isEmpty ? "Unknown Artist" : parts.joined(separator: " • ")
+        }
+        if let album = fallbackAlbum {
+            let parts = [album.artistName, album.year.map(String.init)].compactMap { $0 }.filter { !$0.isEmpty }
+            return parts.isEmpty ? "Unknown Artist" : parts.joined(separator: " • ")
+        }
+        return ""
+    }
+
+    private var primaryButtonTitle: String {
+        if activeTrack != nil {
+            return playbackVM.isPlaying ? "Pause" : "Resume"
+        }
+        return "Play"
+    }
+
+    private var primaryButtonIcon: String {
+        if activeTrack != nil {
+            return playbackVM.isPlaying ? "pause.fill" : "play.fill"
+        }
+        return "play.fill"
+    }
+
+    @ViewBuilder
+    private var formatBadges: some View {
+        if let track = activeTrack {
+            let ext = (track.filePath as NSString).pathExtension.uppercased()
+            let sr = playbackVM.currentSampleRate > 0 ? playbackVM.currentSampleRate : track.sampleRate
+            let bd = playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : track.bitDepth
+            let isHiRes = bd >= 24 || sr >= 96000
+
+            if isHiRes {
+                heroBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+            }
+            if !ext.isEmpty {
+                heroBadge(ext)
+            }
+            if sr > 0 && bd > 0 {
+                heroBadge("\(bd)-bit · \(sr / 1000)kHz")
+            } else if sr > 0 {
+                heroBadge("\(sr / 1000)kHz")
+            }
+        } else if let album = fallbackAlbum {
+            if album.isHiRes {
+                heroBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+            }
+            heroBadge("\(album.trackCount) track\(album.trackCount == 1 ? "" : "s")")
+        }
+    }
+
+    private func heroBadge(_ text: String, accent: Color = .primary) -> some View {
+        Text(text)
+            .font(.system(size: 9, weight: .semibold, design: .rounded))
+            .textCase(.uppercase)
+            .tracking(0.5)
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .foregroundStyle(accent.opacity(0.9))
+            .background(Capsule().stroke(accent.opacity(0.3), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var artworkView: some View {
+        if let path = artworkPath,
+           let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+            CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
+                artworkPlaceholder
+            }
+            .scaledToFill()
+        } else {
+            artworkPlaceholder
+        }
+    }
+
+    private var artworkPlaceholder: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(
+                LinearGradient(
+                    colors: [themeManager.accentColor.color.opacity(0.35), Color.primary.opacity(0.08)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .overlay(
+                Image(systemName: "music.note")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.primary.opacity(0.45))
+            )
+    }
+
+    private func openFallbackAlbumIfIdle() {
+        guard activeTrack == nil, let album = fallbackAlbum else { return }
+        withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
+            heroState.selectedAlbum = album
+        }
+    }
+
+    private func primaryAction() {
+        if activeTrack != nil {
+            playbackVM.togglePlayPause()
+        } else if let album = fallbackAlbum {
+            let tracks = libraryVM.fetchTracks(for: album)
+            if let first = tracks.first {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: .album(albumId: album.id))
+            }
+        }
+    }
+
+    private func shuffleAction() {
+        if let track = activeTrack {
+            let pool = playbackVM.queue.count > 1
+                ? playbackVM.queue.map { $0.track }
+                : (!libraryVM.quickPicks.isEmpty ? libraryVM.quickPicks : libraryVM.mostPlayedTracks)
+            playbackVM.playShuffled(tracks: pool.isEmpty ? [track] : pool)
+        } else if let album = fallbackAlbum {
+            let tracks = libraryVM.fetchTracks(for: album)
+            playbackVM.playShuffled(tracks: tracks)
+        }
+    }
+}
+
+// MARK: - Hover Carousel Container
+
+private struct HoverCarouselContainer<ID: Hashable, Content: View>: View {
+    let itemIDs: [ID]
+    let step: Int
+    @ViewBuilder let content: () -> Content
+
+    @State private var isHovered = false
+    @State private var currentIndex = 0
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    content()
+                }
+
+                if itemIDs.count > 1 {
+                    HStack {
+                        chevronButton(systemName: "chevron.left") {
+                            let prev = max(0, currentIndex - step)
+                            currentIndex = prev
+                            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                                proxy.scrollTo(itemIDs[prev], anchor: .leading)
+                            }
+                        }
+
+                        Spacer()
+
+                        chevronButton(systemName: "chevron.right") {
+                            let clamped = min(currentIndex, itemIDs.count - 1)
+                            let next = min(itemIDs.count - 1, clamped + step)
+                            currentIndex = next
+                            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                                proxy.scrollTo(itemIDs[next], anchor: .leading)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .opacity(isHovered ? 1 : 0)
+                    .allowsHitTesting(isHovered)
+                    .animation(.easeInOut(duration: 0.18), value: isHovered)
+                }
+            }
+            .onHover { isHovered = $0 }
+            .onChange(of: itemIDs.count) { newCount in
+                if newCount == 0 {
+                    currentIndex = 0
+                } else if currentIndex >= newCount {
+                    currentIndex = newCount - 1
+                }
+            }
+        }
+    }
+
+    private func chevronButton(systemName: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.primary)
+                .frame(width: 34, height: 34)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
+                .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
 }
 
 // MARK: - Album Context Menu Home
@@ -262,11 +606,22 @@ struct AlbumContextMenuHome: View {
     let album: AlbumViewModel
     @ObservedObject var libraryVM: LibraryViewModel
     let playbackVM: PlaybackViewModel
-    
+
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
-    
+
     var body: some View {
+        Button("Play") {
+            let tracks = libraryVM.fetchTracks(for: album)
+            if let first = tracks.first {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: .album(albumId: album.id))
+            }
+        }
+        Button("Shuffle Play") {
+            let tracks = libraryVM.fetchTracks(for: album)
+            playbackVM.playShuffled(tracks: tracks)
+        }
+        Divider()
         Button("Play Next") {
             let tracks = libraryVM.fetchTracks(for: album)
             for track in tracks.reversed() {
@@ -280,20 +635,32 @@ struct AlbumContextMenuHome: View {
             }
         }
         Divider()
+        AddToPlaylistMenu {
+            libraryVM.fetchTracks(for: album).map(\.id)
+        }
+    }
+}
+
+private struct AddToPlaylistMenu: View {
+    let trackIdsProvider: () -> [Int64]
+
+    @EnvironmentObject var playlistManager: PlaylistManager
+    @Environment(\.openWindow) var openWindow
+
+    var body: some View {
         Menu("Add to Playlist") {
             Button("New Playlist...") {
                 if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                    let tracks = libraryVM.fetchTracks(for: album)
-                    playlistManager.addTracks(to: id, trackIds: tracks.map { $0.id })
+                    playlistManager.addTracks(to: id, trackIds: trackIdsProvider())
                     openWindow(id: "PlaylistEditor", value: id)
                 }
             }
-            if !playlistManager.playlists.isEmpty {
+            let manualPlaylists = playlistManager.playlists.filter { !$0.isSmart }
+            if !manualPlaylists.isEmpty {
                 Divider()
-                ForEach(playlistManager.playlists) { playlist in
+                ForEach(manualPlaylists) { playlist in
                     Button(playlist.name) {
-                        let tracks = libraryVM.fetchTracks(for: album)
-                        playlistManager.addTracks(to: playlist.id, trackIds: tracks.map { $0.id })
+                        playlistManager.addTracks(to: playlist.id, trackIds: trackIdsProvider())
                         openWindow(id: "PlaylistEditor", value: playlist.id)
                     }
                 }
@@ -304,13 +671,26 @@ struct AlbumContextMenuHome: View {
 
 struct RecentTrackCell: View {
     let track: TrackViewModel
-    @State private var isHovered = false
     var onPlayNext: (() -> Void)? = nil
     var onEnqueue: (() -> Void)? = nil
-    
+
+    @State private var isHovered = false
+    @State private var isFavoriteLocal: Bool
+
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
-    
+
+    init(
+        track: TrackViewModel,
+        onPlayNext: (() -> Void)? = nil,
+        onEnqueue: (() -> Void)? = nil
+    ) {
+        self.track = track
+        self.onPlayNext = onPlayNext
+        self.onEnqueue = onEnqueue
+        _isFavoriteLocal = State(initialValue: track.isFavorite)
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             // Artwork
@@ -328,7 +708,7 @@ struct RecentTrackCell: View {
             }
             .frame(width: 48, height: 48)
             .clipShape(RoundedRectangle(cornerRadius: 6))
-            
+
             // Text
             VStack(alignment: .leading, spacing: 4) {
                 Text(track.title)
@@ -340,48 +720,57 @@ struct RecentTrackCell: View {
                     .foregroundStyle(.primary.opacity(0.5))
                     .lineLimit(1)
             }
-            
+
             Spacer()
-            
-            Button(action: {}) {
+
+            Menu {
+                trackMenuItems
+            } label: {
                 Image(systemName: "ellipsis")
-                    .foregroundStyle(.primary.opacity(0.5))
+                    .foregroundStyle(.primary.opacity(0.6))
                     .rotationEffect(.degrees(90))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
             .opacity(isHovered ? 1 : 0)
         }
         .padding(6)
         .background(isHovered ? Color.primary.opacity(0.1) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .onHover { h in isHovered = h }
+        .onChange(of: track.isFavorite) { newValue in
+            isFavoriteLocal = newValue
+        }
         .draggable(TrackDropPayload(trackIds: [track.id]))
         .contextMenu {
-            Button("Play Next") {
-                onPlayNext?()
-            }
-            Button("Add to Queue") {
-                onEnqueue?()
-            }
-            Divider()
-            Menu("Add to Playlist") {
-                Button("New Playlist...") {
-                    if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                        playlistManager.addTracks(to: id, trackIds: [track.id])
-                        openWindow(id: "PlaylistEditor", value: id)
-                    }
-                }
-                
-                if !playlistManager.playlists.isEmpty {
-                    Divider()
-                    ForEach(playlistManager.playlists) { playlist in
-                        Button(playlist.name) {
-                            playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
-                            openWindow(id: "PlaylistEditor", value: playlist.id)
-                        }
-                    }
-                }
-            }
+            trackMenuItems
         }
+    }
+
+    @ViewBuilder
+    private var trackMenuItems: some View {
+        Button("Play Next") {
+            onPlayNext?()
+        }
+        Button("Add to Queue") {
+            onEnqueue?()
+        }
+        Divider()
+        Button {
+            if let isFav = try? playlistManager.toggleFavorite(forTrackId: track.id) {
+                isFavoriteLocal = isFav
+                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+            }
+        } label: {
+            Label(
+                isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites",
+                systemImage: isFavoriteLocal ? "heart.slash" : "heart"
+            )
+        }
+        Divider()
+        AddToPlaylistMenu { [track.id] }
     }
 }

@@ -2,13 +2,16 @@ import SwiftUI
 
 struct MiniPlayerView: View {
     @EnvironmentObject var vm: PlaybackViewModel
+    @EnvironmentObject var playlistManager: PlaylistManager
+    @EnvironmentObject var themeManager: ThemeManager
     @State private var isHovered = false
     @State private var showQueue = false
+    @State private var isScrubberHovered = false
     @Environment(\.dismiss) var dismiss
     
     private var artworkURL: URL? {
-        guard let path = vm.currentTrack?.albumArtworkPath else { return nil }
-        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ytsplayer/artwork")
+        guard let path = vm.currentTrack?.albumArtworkPath,
+              let cacheDir = ImageDownsampler.artworkCacheDirectory() else { return nil }
         return cacheDir.appendingPathComponent(path)
     }
     
@@ -17,7 +20,7 @@ struct MiniPlayerView: View {
             // Background Artwork (Full Bleed)
             if let url = artworkURL {
                 CachedAsyncImage(url: url) {
-                    LinearGradient(colors: [Color.purple.opacity(0.8), Color.blue.opacity(0.4)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    LinearGradient(colors: [themeManager.accentColor.color.opacity(0.8), Color.blue.opacity(0.4)], startPoint: .topLeading, endPoint: .bottomTrailing)
                 }
                 .scaledToFill()
             } else {
@@ -26,35 +29,73 @@ struct MiniPlayerView: View {
             
             // Interactive Glass Overlay
             if isHovered || !vm.isPlaying || showQueue {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .environment(\.colorScheme, .dark)
-                    .transition(.opacity)
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.62),
+                            Color.black.opacity(0.38),
+                            Color.black.opacity(0.78)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .transition(.opacity)
                 
-                VStack {
-                    // Top Bar: Close & Queue
-                    HStack {
+                VStack(spacing: 0) {
+                    // Top Bar: Close, Favorite & Queue
+                    HStack(spacing: 8) {
                         Button(action: { dismiss() }) {
                             Image(systemName: "xmark")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.primary.opacity(0.8))
-                                .padding(8)
-                                .background(Color.primary.opacity(0.4))
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white.opacity(0.9))
+                                .frame(width: 28, height: 28)
+                                .background(Color.black.opacity(0.45))
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Close Mini-Player")
                         
                         Spacer()
+
+                        if let track = vm.currentTrack {
+                            let isFav = track.isFavorite
+                            Button(action: {
+                                if let newState = try? playlistManager.toggleFavorite(forTrackId: track.id) {
+                                    vm.setCurrentTrackFavorite(newState)
+                                    NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+                                }
+                            }) {
+                                Image(systemName: isFav ? "heart.fill" : "heart")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(isFav ? .red : .white.opacity(0.9))
+                                    .frame(width: 28, height: 28)
+                                    .background(Color.black.opacity(0.45))
+                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .help(isFav ? "Remove from Favorites" : "Add to Favorites")
+                        }
                         
                         Button(action: { showQueue.toggle() }) {
                             Image(systemName: "list.bullet")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(showQueue ? .green : .primary.opacity(0.8))
-                                .padding(8)
-                                .background(Color.primary.opacity(0.4))
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(showQueue ? themeManager.accentColor.color : .white.opacity(0.9))
+                                .frame(width: 28, height: 28)
+                                .background(Color.black.opacity(0.45))
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Queue")
                         .popover(isPresented: $showQueue, arrowEdge: .trailing) {
                             QueueView()
                                 .frame(width: 300, height: 400)
@@ -62,49 +103,137 @@ struct MiniPlayerView: View {
                     }
                     .padding(12)
                     
-                    Spacer()
+                    Spacer(minLength: 4)
                     
                     // Track Info
                     VStack(spacing: 4) {
                         Text(vm.currentTrack?.title ?? "YM Pro")
-                            .font(.system(size: 16, weight: .heavy))
-                            .foregroundColor(.primary)
+                            .font(.system(size: 15, weight: .heavy))
+                            .foregroundColor(.white)
+                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
                             .lineLimit(1)
                         
                         Text(vm.currentTrack?.artistName ?? "No Track Playing")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.primary.opacity(0.7))
+                            .foregroundColor(.white.opacity(0.78))
+                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 16)
                     
-                    Spacer()
+                    Spacer(minLength: 6)
                     
                     // Transport Controls
-                    HStack(spacing: 28) {
-                        Button(action: { vm.skipPrevious() }) {
-                            Image(systemName: "backward.end.fill")
-                                .font(.system(size: 20))
-                                .foregroundColor(.primary)
+                    HStack(spacing: 18) {
+                        Button(action: { vm.toggleShuffle() }) {
+                            Image(systemName: "shuffle")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(vm.isShuffled ? themeManager.accentColor.color : .white.opacity(0.8))
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
+                        .help(vm.isShuffled ? "Shuffle: On" : "Shuffle: Off")
+
+                        Button(action: { vm.skipPrevious() }) {
+                            Image(systemName: "backward.end.fill")
+                                .font(.system(size: 18))
+                                .foregroundColor(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .disabled(vm.currentTrack == nil)
                         
                         Button(action: { vm.togglePlayPause() }) {
                             Image(systemName: vm.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 44))
-                                .foregroundColor(.primary)
-                                .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
+                                .font(.system(size: 40))
+                                .foregroundColor(.white)
+                                .shadow(color: .black.opacity(0.35), radius: 4, x: 0, y: 2)
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
+                        .disabled(vm.currentTrack == nil && vm.queue.isEmpty)
                         
                         Button(action: { vm.skipNext() }) {
                             Image(systemName: "forward.end.fill")
-                                .font(.system(size: 20))
-                                .foregroundColor(.primary)
+                                .font(.system(size: 18))
+                                .foregroundColor(.white)
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
+                        .disabled(vm.currentTrack == nil)
+
+                        Button(action: { vm.cycleRepeatMode() }) {
+                            Image(systemName: vm.repeatMode.systemImage)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(vm.repeatMode != .off ? themeManager.accentColor.color : .white.opacity(0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help(vm.repeatMode.helpText)
                     }
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 10)
+
+                    // Slim Interactive Progress Scrubber
+                    VStack(spacing: 3) {
+                        GeometryReader { geo in
+                            let isExpanded = vm.isScrubbing || isScrubberHovered
+                            let width = max(1, geo.size.width)
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.22))
+                                    .frame(height: isExpanded ? 6 : 3.5)
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [themeManager.accentColor.color, themeManager.accentColor.color.opacity(0.8)],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(
+                                        width: max(0, min(width, width * vm.playbackProgress)),
+                                        height: isExpanded ? 6 : 3.5
+                                    )
+                            }
+                            .frame(maxHeight: .infinity, alignment: .center)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { val in
+                                        guard vm.currentTrack != nil else { return }
+                                        vm.isScrubbing = true
+                                        vm.playbackProgress = max(0, min(1, val.location.x / width))
+                                    }
+                                    .onEnded { val in
+                                        guard vm.currentTrack != nil else { return }
+                                        let finalScrub = max(0, min(1, val.location.x / width))
+                                        vm.playbackProgress = finalScrub
+                                        vm.seek(to: finalScrub)
+                                        vm.isScrubbing = false
+                                    }
+                            )
+                            .onHover { hovering in
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    isScrubberHovered = hovering
+                                }
+                            }
+                        }
+                        .frame(height: 14)
+
+                        HStack {
+                            Text(vm.currentTimeString)
+                                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                .foregroundColor(.white.opacity(0.72))
+                                .monospacedDigit()
+                            Spacer()
+                            Text(vm.totalTimeString)
+                                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                .foregroundColor(.white.opacity(0.72))
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
                 }
             }
         }
@@ -133,6 +262,7 @@ import SwiftUI
 
 struct MenuBarAppView: View {
     @EnvironmentObject var vm: PlaybackViewModel
+    @EnvironmentObject var themeManager: ThemeManager
     
     var body: some View {
         VStack(spacing: 16) {
@@ -189,7 +319,7 @@ struct MenuBarAppView: View {
                 HStack {
                     Image(systemName: "speaker.fill").foregroundColor(.secondary).font(.caption)
                     Slider(value: $vm.volume, in: 0...1)
-                        .tint(vm.isVolumeControlLocked ? .gray : .purple)
+                        .tint(vm.isVolumeControlLocked ? .gray : themeManager.accentColor.color)
                     Image(systemName: "speaker.wave.3.fill").foregroundColor(.secondary).font(.caption)
                 }
                 .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
@@ -202,7 +332,7 @@ struct MenuBarAppView: View {
                             modeIndicator(title: "Hog Mode", color: .orange)
                         }
                         if vm.isBitPerfect {
-                            modeIndicator(title: "Bit-Perfect", color: .purple)
+                            modeIndicator(title: "Bit-Perfect", color: themeManager.accentColor.color)
                         }
                     }
                 }

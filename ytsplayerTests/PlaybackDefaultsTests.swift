@@ -14,7 +14,8 @@ final class PlaybackDefaultsTests: XCTestCase {
         "dspCrossfeedEnabled",
         "allowDownsampling",
         "outputDeviceUID",
-        "outputDeviceID"
+        "outputDeviceID",
+        "repeatMode"
     ]
 
     private var savedDefaults: [String: Any] = [:]
@@ -339,6 +340,135 @@ final class PlaybackDefaultsTests: XCTestCase {
         XCTAssertEqual(ch1, [-0.5, -0.25, -0.125, 0.125])
         XCTAssertEqual(ch2, [0, 0, 0, 0], "Unused non-interleaved channel 2 must be zeroed")
         XCTAssertEqual(ch3, [0, 0, 0, 0], "Unused non-interleaved channel 3 must be zeroed")
+    }
+
+    @MainActor
+    func testRepeatModeCyclingAndPersistence() {
+        UserDefaults.standard.removeObject(forKey: "repeatMode")
+
+        let engine1 = CoreAudioHALEngine()
+        let vm1 = PlaybackViewModel(halEngine: engine1)
+        defer {
+            _ = engine1.setHogModeSafe(false)
+            engine1.stopPlayback()
+        }
+
+        XCTAssertEqual(vm1.repeatMode, .off, "RepeatMode must default to .off")
+        XCTAssertEqual(RepeatMode.off.systemImage, "repeat")
+        XCTAssertEqual(RepeatMode.all.systemImage, "repeat")
+        XCTAssertEqual(RepeatMode.one.systemImage, "repeat.1")
+
+        vm1.cycleRepeatMode()
+        XCTAssertEqual(vm1.repeatMode, .all)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "repeatMode"), "all")
+
+        vm1.cycleRepeatMode()
+        XCTAssertEqual(vm1.repeatMode, .one)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "repeatMode"), "one")
+
+        let engine2 = CoreAudioHALEngine()
+        let vm2 = PlaybackViewModel(halEngine: engine2)
+        defer {
+            _ = engine2.setHogModeSafe(false)
+            engine2.stopPlayback()
+        }
+
+        XCTAssertEqual(vm2.repeatMode, .one, "RepeatMode must persist across PlaybackViewModel instances")
+
+        vm2.cycleRepeatMode()
+        XCTAssertEqual(vm2.repeatMode, .off)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "repeatMode"), "off")
+    }
+
+    @MainActor
+    func testSkipNextAndPreviousQueueWrappingUnderRepeatAll() async throws {
+        UserDefaults.standard.removeObject(forKey: "repeatMode")
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 3)
+        vm.play(track: tracks[2], queue: tracks, startIndex: 2)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        var queueEndedCount = 0
+        vm.onQueueEnded = { queueEndedCount += 1 }
+
+        // Under .off, skipNext() at end of queue invokes onQueueEnded without wrapping
+        vm.skipNext()
+        XCTAssertEqual(queueEndedCount, 1)
+        XCTAssertEqual(vm.queueIndex, 2)
+
+        // Under .all, skipNext() at end of queue wraps to index 0
+        vm.repeatMode = .all
+        vm.skipNext()
+        XCTAssertEqual(queueEndedCount, 1)
+        XCTAssertEqual(vm.queueIndex, 0, "skipNext() at end of queue must wrap to index 0 under .all")
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // Under .all with elapsed > 3s, skipPrevious() restarts current track instead of wrapping
+        vm.currentSampleRate = 44_100
+        AEC_SetTotalFrames(engine.context, 44_100 * 60)
+        AEC_SetCurrentFrame(engine.context, 44_100 * 5)
+        vm.skipPrevious()
+        XCTAssertEqual(vm.queueIndex, 0, "skipPrevious() with elapsed > 3s must restart current track")
+        XCTAssertEqual(engine.currentFrameValue, 0)
+
+        // Under .all with elapsed <= 3s at index 0, skipPrevious() wraps to last track
+        AEC_SetCurrentFrame(engine.context, 44_100 * 2)
+        vm.skipPrevious()
+        XCTAssertEqual(vm.queueIndex, 2, "skipPrevious() at index 0 with elapsed <= 3s must wrap to queue.count - 1 under .all")
+    }
+
+    @MainActor
+    func testSyncFromEngineRepeatOneReloadsCurrentTrackWithoutAdvancing() async throws {
+        UserDefaults.standard.removeObject(forKey: "repeatMode")
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 3)
+        vm.play(track: tracks[1], queue: tracks, startIndex: 1)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        var queueEndedCount = 0
+        vm.onQueueEnded = { queueEndedCount += 1 }
+
+        // EOF under .one must reload current track at queueIndex 1 without advancing
+        vm.repeatMode = .one
+        vm.currentTrack = tracks[1]
+        vm.isPlaying = true
+        AEC_SetTotalFrames(engine.context, 44_100)
+        AEC_SetCurrentFrame(engine.context, 44_100)
+
+        vm.syncFromEngine()
+
+        XCTAssertEqual(vm.queueIndex, 1, "EOF under RepeatMode.one must keep queueIndex on the current track")
+        XCTAssertEqual(vm.currentTrack?.id, tracks[1].id)
+        XCTAssertEqual(queueEndedCount, 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // EOF under .off advances to the next track via skipNext()
+        vm.repeatMode = .off
+        vm.currentTrack = tracks[1]
+        vm.isPlaying = true
+        AEC_SetTotalFrames(engine.context, 44_100)
+        AEC_SetCurrentFrame(engine.context, 44_100)
+
+        vm.syncFromEngine()
+
+        XCTAssertEqual(vm.queueIndex, 2, "EOF under RepeatMode.off must advance to next track")
+        try await Task.sleep(nanoseconds: 50_000_000)
     }
 
     private static func makeTestTracks(count: Int) -> [TrackViewModel] {

@@ -11,6 +11,7 @@ import AppKit
 extension Notification.Name {
     static let openAddMusicFolder = Notification.Name("ytsplayer.openAddMusicFolder")
     static let openEqualizerStudio = Notification.Name("ytsplayer.openEqualizerStudio")
+    static let openSearch = Notification.Name("openSearch")
 }
 
 @MainActor
@@ -212,6 +213,14 @@ struct ytsplayerApp: App {
             CommandGroup(after: .windowList) {
                 OpenWindowButton()
             }
+
+            CommandGroup(after: .textEditing) {
+                Divider()
+                Button("Find…") {
+                    NotificationCenter.default.post(name: .openSearch, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: [.command])
+            }
             
             CommandMenu("Playback") {
                 Button("Play/Pause") {
@@ -290,6 +299,10 @@ struct ytsplayerApp: App {
         MenuBarExtra("YM Pro", systemImage: "waveform") {
             MenuBarAppView()
                 .environmentObject(env.playbackVM)
+                .environmentObject(env.playlistManager)
+                .environmentObject(themeManager)
+                .preferredColorScheme(themeManager.themeMode.colorScheme)
+                .tint(themeManager.accentColor.color)
         }
         .menuBarExtraStyle(.window)
 

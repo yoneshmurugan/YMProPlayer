@@ -16,6 +16,27 @@ enum PlaybackContext: Equatable {
     case allTracks
 }
 
+enum RepeatMode: String, CaseIterable {
+    case off
+    case all
+    case one
+
+    var systemImage: String {
+        switch self {
+        case .off, .all: return "repeat"
+        case .one: return "repeat.1"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .off: return "Repeat: Off"
+        case .all: return "Repeat: All"
+        case .one: return "Repeat: One"
+        }
+    }
+}
+
 struct QueueItem: Identifiable, Equatable {
     let id: UUID
     let track: TrackViewModel
@@ -43,6 +64,12 @@ final class PlaybackViewModel: ObservableObject {
     @Published var queue: [QueueItem]       = []
     @Published var queueIndex: Int          = 0
     @Published var isShuffled: Bool         = false
+    @Published var repeatMode: RepeatMode   = UserDefaults.standard.string(forKey: "repeatMode").flatMap(RepeatMode.init(rawValue:)) ?? .off {
+        didSet {
+            UserDefaults.standard.set(repeatMode.rawValue, forKey: "repeatMode")
+            refreshGaplessScheduling()
+        }
+    }
     @Published var isBuffering: Bool        = false
     @Published var isScrubbing: Bool        = false
     @Published var errorMessage: String?
@@ -273,6 +300,7 @@ final class PlaybackViewModel: ObservableObject {
     let halEngine: CoreAudioHALEngine
     private let db: DatabasePool?
     private var gaplessTrackEnqueued: Bool = false
+    private var enqueuedGaplessItemId: UUID?
     private var pollerCancellable: AnyCancellable?
     private var deviceCancellable: AnyCancellable?
     private var hogCancellable: AnyCancellable?
@@ -388,22 +416,38 @@ final class PlaybackViewModel: ObservableObject {
         return copy
     }
 
+    private func nextGaplessTargetIndex() -> Int? {
+        guard !queue.isEmpty, repeatMode != .one else { return nil }
+        let nextIndex = queueIndex + 1
+        if nextIndex < queue.count {
+            return nextIndex
+        } else if repeatMode == .all {
+            return 0
+        }
+        return nil
+    }
+
+    private func tryEnqueueNextGaplessTrack() {
+        guard let targetIndex = nextGaplessTargetIndex() else { return }
+        let nextItem = queue[targetIndex]
+        // Gapless requires same sample rate for true seamlessness
+        if nextItem.track.sampleRate == currentSampleRate {
+            halEngine.enqueueNextTrack(filePath: nextItem.track.filePath)
+            gaplessTrackEnqueued = true
+            enqueuedGaplessItemId = nextItem.id
+        }
+    }
+
     private func refreshGaplessScheduling() {
         gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
         guard isPlaying,
               !isScrubbing,
               UserDefaults.standard.bool(forKey: "isGaplessEnabled"),
               playbackProgress > 0.95 else {
             return
         }
-        let nextIndex = queueIndex + 1
-        if nextIndex < queue.count {
-            let next = queue[nextIndex].track
-            if next.sampleRate == currentSampleRate {
-                halEngine.enqueueNextTrack(filePath: next.filePath)
-                gaplessTrackEnqueued = true
-            }
-        }
+        tryEnqueueNextGaplessTrack()
     }
 
     private func releaseExternalScopedURLs() {
@@ -418,6 +462,41 @@ final class PlaybackViewModel: ObservableObject {
             let base = scopedURL.path
             let prefix = base.hasSuffix("/") ? base : base + "/"
             return path == base || path.hasPrefix(prefix)
+        }
+    }
+
+    @MainActor
+    func cycleRepeatMode() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
+    }
+
+    @MainActor
+    func setCurrentTrackFavorite(_ isFavorite: Bool) {
+        guard var track = currentTrack else { return }
+        let targetId = track.id
+        let targetPath = track.filePath
+        track.isFavorite = isFavorite
+        currentTrack = track
+
+        for index in queue.indices {
+            let itemTrack = queue[index].track
+            if (targetId > 0 && itemTrack.id == targetId) || itemTrack.filePath == targetPath {
+                var updated = itemTrack
+                updated.isFavorite = isFavorite
+                queue[index] = QueueItem(id: queue[index].id, track: updated)
+            }
+        }
+        for index in unshuffledQueue.indices {
+            let itemTrack = unshuffledQueue[index].track
+            if (targetId > 0 && itemTrack.id == targetId) || itemTrack.filePath == targetPath {
+                var updated = itemTrack
+                updated.isFavorite = isFavorite
+                unshuffledQueue[index] = QueueItem(id: unshuffledQueue[index].id, track: updated)
+            }
         }
     }
 
@@ -551,6 +630,7 @@ final class PlaybackViewModel: ObservableObject {
                     isPlaying = false
                     isBuffering = false
                     gaplessTrackEnqueued = false
+                    enqueuedGaplessItemId = nil
                     pendingResumeFrame = nil
                     pendingResumeSampleRate = 0
                     needsDeviceReloadOnResume = true
@@ -572,6 +652,7 @@ final class PlaybackViewModel: ObservableObject {
                 isPlaying = false
                 isBuffering = false
                 gaplessTrackEnqueued = false
+                enqueuedGaplessItemId = nil
                 pendingResumeFrame = nil
                 pendingResumeSampleRate = 0
                 needsDeviceReloadOnResume = false
@@ -597,6 +678,7 @@ final class PlaybackViewModel: ObservableObject {
         pendingResumeSampleRate = 0
         needsDeviceReloadOnResume = false
         gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
         halEngine.stopAndResetForClearQueue()
         isPlaying = false
         isBuffering = false
@@ -695,6 +777,8 @@ final class PlaybackViewModel: ObservableObject {
         let nextIndex = queueIndex + 1
         if nextIndex < queue.count {
             startLoadingTrack(queue[nextIndex].track, at: nextIndex, context: currentContext)
+        } else if repeatMode == .all {
+            startLoadingTrack(queue[0].track, at: 0, context: currentContext)
         } else {
             onQueueEnded?()
         }
@@ -703,11 +787,18 @@ final class PlaybackViewModel: ObservableObject {
     func skipPrevious() {
         guard !queue.isEmpty else { return }
         let elapsed = Double(halEngine.currentFrameValue) / Double(max(1, currentSampleRate))
-        if elapsed > 3.0 || queueIndex == 0 {
+        if elapsed > 3.0 {
             // Restart current track
             seek(to: 0)
+        } else if queueIndex == 0 {
+            if repeatMode == .all {
+                let lastIndex = queue.count - 1
+                startLoadingTrack(queue[lastIndex].track, at: lastIndex, context: currentContext)
+            } else {
+                seek(to: 0)
+            }
         } else {
-            let prevIndex = queueIndex - 1
+            let prevIndex = min(queueIndex - 1, queue.count - 1)
             startLoadingTrack(queue[prevIndex].track, at: prevIndex, context: currentContext)
         }
     }
@@ -731,6 +822,7 @@ final class PlaybackViewModel: ObservableObject {
         currentSampleRate    = track.sampleRate
         currentBitDepth      = track.bitDepth
         gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
 
         // CRITICAL: Perform synchronous file I/O and bookmark resolution on a background thread
         // to prevent locking up the main thread (beachballing) on slow network/cloud drives.
@@ -1159,7 +1251,7 @@ final class PlaybackViewModel: ObservableObject {
             .sink { [weak self] _ in self?.syncFromEngine() }
     }
 
-    private func syncFromEngine() {
+    func syncFromEngine() {
         let enginePlaying = halEngine.isPlayingValue
         let currentFrame  = halEngine.currentFrameValue
         let totalFrames   = halEngine.totalFramesValue
@@ -1168,7 +1260,13 @@ final class PlaybackViewModel: ObservableObject {
         // Auto-advance queue on track end
         if isPlaying && totalFrames > 0 && currentFrame >= totalFrames {
             isPlaying = false
-            skipNext()
+            if repeatMode == .one,
+               let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
+                let targetIndex = queue.indices.contains(queueIndex) ? queueIndex : 0
+                startLoadingTrack(track, at: targetIndex, context: currentContext)
+            } else {
+                skipNext()
+            }
             return
         }
 
@@ -1203,29 +1301,28 @@ final class PlaybackViewModel: ObservableObject {
             if gaplessTrackEnqueued && playbackProgress < 0.1 {
                 // The C engine seamlessly looped back to 0 frame count for the new track
                 gaplessTrackEnqueued = false
-                let nextIndex = queueIndex + 1
-                if nextIndex < queue.count {
-                    queueIndex = nextIndex
-                    currentTrack = queue[nextIndex].track
+                let enqueuedId = enqueuedGaplessItemId
+                enqueuedGaplessItemId = nil
+                let targetIndex: Int? = {
+                    if let enqueuedId, let idx = queue.firstIndex(where: { $0.id == enqueuedId }) {
+                        return idx
+                    }
+                    return nextGaplessTargetIndex()
+                }()
+                if let targetIndex, queue.indices.contains(targetIndex) {
+                    queueIndex = targetIndex
+                    currentTrack = queue[targetIndex].track
                     // Trigger UI updates
                     updateNowPlayingInfo()
-                    if queue[nextIndex].track.id > 0 {
-                        onTrackPlayed?(queue[nextIndex].track.id)
+                    if queue[targetIndex].track.id > 0 {
+                        onTrackPlayed?(queue[targetIndex].track.id)
                     }
                 }
             }
             
             // 2. Enqueue next track when approaching end
             if isGaplessEnabled && !gaplessTrackEnqueued && playbackProgress > 0.95 {
-                let nextIndex = queueIndex + 1
-                if nextIndex < queue.count {
-                    let next = queue[nextIndex].track
-                    // Gapless requires same sample rate for true seamlessness
-                    if next.sampleRate == currentSampleRate {
-                        halEngine.enqueueNextTrack(filePath: next.filePath)
-                        gaplessTrackEnqueued = true
-                    }
-                }
+                tryEnqueueNextGaplessTrack()
             }
         }
     }

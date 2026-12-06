@@ -11,9 +11,11 @@ import UniformTypeIdentifiers
 struct NowPlayingBar: View {
     @ObservedObject var vm: PlaybackViewModel
     @EnvironmentObject var playlistManager: PlaylistManager
+    @EnvironmentObject var themeManager: ThemeManager
     @Environment(\.openWindow) var openWindow
     
     @State private var isFavoriteLocal = false
+    @State private var isArtworkHovered = false
     @State private var isQueuePresented = false
     @State private var isDSPPresented = false
     @State private var isFormatSignalPathPresented = false
@@ -45,10 +47,27 @@ struct NowPlayingBar: View {
                                     .padding(4)
                             }
                         }
+
+                        if isArtworkHovered && vm.currentTrack != nil {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.black.opacity(0.45))
+                                .overlay(
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                )
+                                .transition(.opacity)
+                        }
                     }
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isArtworkHovered = hovering
+                    }
+                }
+                .help(vm.currentTrack != nil ? "Open Full-Screen Player" : "")
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(vm.currentTrack?.title ?? "Nothing Playing")
@@ -99,10 +118,10 @@ struct NowPlayingBar: View {
                 // Favorite Button
                 if let track = vm.currentTrack {
                     Button(action: {
-                        if let _ = try? playlistManager.toggleFavorite(forTrackId: track.id) {
-                            isFavoriteLocal.toggle()
-                            // Update the in-memory track so it persists if we pause/play
-                            // But vm.currentTrack is a struct, we can just let UI refresh
+                        if let newState = try? playlistManager.toggleFavorite(forTrackId: track.id) {
+                            isFavoriteLocal = newState
+                            vm.setCurrentTrackFavorite(newState)
+                            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
                         }
                     }) {
                         Image(systemName: isFavoriteLocal ? "heart.fill" : "heart")
@@ -110,6 +129,8 @@ struct NowPlayingBar: View {
                             .foregroundStyle(isFavoriteLocal ? Color.red : Color.primary.opacity(0.5))
                     }
                     .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites")
                     .padding(.leading, 8)
                 }
             }
@@ -123,7 +144,11 @@ struct NowPlayingBar: View {
                     waveform.peaks = []
                 }
             }
+            .onChange(of: vm.currentTrack?.isFavorite) { newValue in
+                isFavoriteLocal = newValue ?? false
+            }
             .onAppear {
+                isFavoriteLocal = vm.currentTrack?.isFavorite ?? false
                 if let path = vm.currentTrack?.filePath {
                     waveform.generatePeaks(for: path)
                 }
@@ -166,6 +191,8 @@ struct NowPlayingBar: View {
 
                     GeometryReader { geo in
                         let isExpanded = vm.isScrubbing || isScrubberHovered
+                        let accent = themeManager.accentColor.color
+                        let width = max(1, geo.size.width)
                         Group {
                             if waveform.peaks.isEmpty {
                                 ZStack(alignment: .leading) {
@@ -175,7 +202,7 @@ struct NowPlayingBar: View {
                                     Capsule()
                                         .fill(
                                             LinearGradient(
-                                                colors: [.purple, .indigo],
+                                                colors: [accent, accent.opacity(0.75)],
                                                 startPoint: .leading, endPoint: .trailing
                                             )
                                         )
@@ -183,21 +210,21 @@ struct NowPlayingBar: View {
                                             width: geo.size.width * vm.playbackProgress,
                                             height: isExpanded ? 8 : 4
                                         )
-                                        .shadow(color: .purple.opacity(isExpanded ? 0.8 : 0.5), radius: isExpanded ? 5 : 3, y: 0)
+                                        .shadow(color: accent.opacity(isExpanded ? 0.8 : 0.5), radius: isExpanded ? 5 : 3, y: 0)
                                 }
                                 .animation(.spring(response: 0.3, dampingFraction: 0.6), value: isExpanded)
                             } else {
-                                WaveformView(peaks: waveform.peaks, progress: vm.playbackProgress, isExpanded: isExpanded)
+                                WaveformView(peaks: waveform.peaks, progress: vm.playbackProgress, isExpanded: isExpanded, accentColor: accent)
                             }
                         }
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { val in
                                     vm.isScrubbing = true
-                                    vm.playbackProgress = max(0, min(1, val.location.x / geo.size.width))
+                                    vm.playbackProgress = max(0, min(1, val.location.x / width))
                                 }
                                 .onEnded { val in
-                                    let finalScrub = max(0, min(1, val.location.x / geo.size.width))
+                                    let finalScrub = max(0, min(1, val.location.x / width))
                                     vm.playbackProgress = finalScrub
                                     vm.seek(to: finalScrub)
                                     vm.isScrubbing = false
@@ -230,11 +257,21 @@ struct NowPlayingBar: View {
                     Button(action: { vm.toggleShuffle() }) {
                         Image(systemName: "shuffle")
                             .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(vm.isShuffled ? Color.accentColor : Color.primary.opacity(0.8))
+                            .foregroundStyle(vm.isShuffled ? themeManager.accentColor.color : Color.primary.opacity(0.8))
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
                     .help(vm.isShuffled ? "Shuffle: On" : "Shuffle: Off")
+
+                    // Repeat Toggle
+                    Button(action: { vm.cycleRepeatMode() }) {
+                        Image(systemName: vm.repeatMode.systemImage)
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(vm.repeatMode != .off ? themeManager.accentColor.color : Color.primary.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(vm.repeatMode.helpText)
                         
                     // DSP Button
                     Button(action: { isDSPPresented.toggle() }) {
@@ -282,7 +319,7 @@ struct NowPlayingBar: View {
                             .foregroundColor(.primary.opacity(0.5))
                         
                         Slider(value: $vm.volume, in: 0...1)
-                            .tint(vm.isVolumeControlLocked ? Color.gray : Color.white)
+                            .tint(vm.isVolumeControlLocked ? Color.gray : Color.primary)
                             .frame(minWidth: 40, idealWidth: 80, maxWidth: 100)
                         
                         Image(systemName: "speaker.wave.3.fill")
@@ -302,7 +339,7 @@ struct NowPlayingBar: View {
                                 modePill(title: "Hog Mode", color: .orange)
                             }
                             if vm.isBitPerfect {
-                                modePill(title: "Bit-Perfect", color: Color(red: 0.78, green: 0.52, blue: 1.0))
+                                modePill(title: "Bit-Perfect", color: themeManager.accentColor.color)
                             }
                         }
                         .contentShape(Capsule())
@@ -455,6 +492,7 @@ struct WaveformView: View {
     let peaks: [Float]
     let progress: Double
     let isExpanded: Bool
+    let accentColor: Color
     
     var body: some View {
         GeometryReader { geo in
@@ -467,14 +505,14 @@ struct WaveformView: View {
                 .fill(Color.primary.opacity(0.15))
                 .overlay(
                     shape
-                        .fill(LinearGradient(colors: [.purple, .indigo], startPoint: .top, endPoint: .bottom))
+                        .fill(LinearGradient(colors: [accentColor, accentColor.opacity(0.75)], startPoint: .top, endPoint: .bottom))
                         .mask(
                             Rectangle()
                                 .frame(width: max(0, geo.size.width * progress))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         )
                 )
-                .shadow(color: .purple.opacity(isExpanded ? 0.4 : 0.0), radius: isExpanded ? 4 : 0, y: 0)
+                .shadow(color: accentColor.opacity(isExpanded ? 0.4 : 0.0), radius: isExpanded ? 4 : 0, y: 0)
                 .scaleEffect(y: isExpanded ? 1.2 : 1.0)
                 .animation(.spring(response: 0.3, dampingFraction: 0.6), value: isExpanded)
                 .frame(maxHeight: .infinity, alignment: .center)

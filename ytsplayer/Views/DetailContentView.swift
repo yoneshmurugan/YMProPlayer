@@ -22,7 +22,20 @@ import UniformTypeIdentifiers
 import AppKit
 
 class HeroState: ObservableObject {
-    @Published var selectedAlbum: AlbumViewModel? = nil
+    @Published var selectedAlbum: AlbumViewModel? = nil {
+        didSet {
+            if selectedAlbum != nil, selectedArtist != nil {
+                selectedArtist = nil
+            }
+        }
+    }
+    @Published var selectedArtist: ArtistViewModel? = nil {
+        didSet {
+            if selectedArtist != nil, selectedAlbum != nil {
+                selectedAlbum = nil
+            }
+        }
+    }
 }
 
 struct HeroNamespaceKey: EnvironmentKey {
@@ -83,7 +96,12 @@ struct DetailContentView: View {
                         .environmentObject(playbackVM)
                         .id(id)
                 case .search:
-                    SearchView(searchVM: searchVM, libraryVM: libraryVM, playbackVM: playbackVM)
+                    SearchView(
+                        searchVM: searchVM,
+                        libraryVM: libraryVM,
+                        playbackVM: playbackVM,
+                        onSelectPlaylist: { id in selectedTab = .playlist(id) }
+                    )
                 case .mock(let title):
                     mockView(title)
                 }
@@ -153,6 +171,22 @@ struct DetailContentView: View {
                     onClose: {
                         withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
                             heroState.selectedAlbum = nil
+                        }
+                    }
+                )
+                .layoutPriority(1)
+                .background(themeManager.glassIntensity.material) // Strong background behind the hero
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .transition(.move(edge: .trailing).combined(with: .opacity)) // Slide in from trailing
+                .zIndex(100)
+            } else if let heroArtist = heroState.selectedArtist {
+                ArtistDetailView(
+                    artist: heroArtist,
+                    tracks: libraryVM.fetchTracks(for: heroArtist),
+                    playbackVM: playbackVM,
+                    onClose: {
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
+                            heroState.selectedArtist = nil
                         }
                     }
                 )
