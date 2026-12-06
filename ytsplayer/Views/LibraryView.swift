@@ -255,10 +255,11 @@ struct AlbumCard: View, Equatable {
                             .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
                 }
+                .compositingGroup()
                 .shadow(
-                    color: .black.opacity(isHovered ? 0.6 : 0.3),
-                    radius: isHovered ? 16 : 6,
-                    y: isHovered ? 8 : 3
+                    color: .black.opacity(isHovered ? 0.55 : 0.25),
+                    radius: isHovered ? 12 : 5,
+                    y: isHovered ? 6 : 2
                 )
                 .scaleEffect(isHovered ? 1.02 : 1.0)
                 .animation(.spring(response: 0.35, dampingFraction: 0.65), value: isHovered)

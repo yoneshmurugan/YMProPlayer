@@ -93,7 +93,7 @@ extension View {
     func liquidGlassBackground(cornerRadius: CGFloat = 16) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if #available(macOS 26.0, *) {
-            self.glassEffect(.regular.interactive(), in: shape)
+            self.glassEffect(.regular, in: shape)
         } else {
             self.background(shape.fill(Material.ultraThin))
                 .overlay(shape.strokeBorder(Color.white.opacity(0.15), lineWidth: 1))

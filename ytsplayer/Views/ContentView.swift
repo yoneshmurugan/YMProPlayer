@@ -181,6 +181,7 @@ struct ContentView: View {
                         }
                     }
             }
+            .drawingGroup()
         )
         .overlay(
             Group {

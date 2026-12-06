@@ -372,19 +372,20 @@ private struct ContinueListeningHeroCard: View {
                             .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
                         }
-                        .blur(radius: 40)
+                        .blur(radius: 36)
                         .opacity(0.32)
                     }
                     LinearGradient(
                         colors: [
-                            themeManager.accentColor.color.opacity(0.18),
-                            Color.primary.opacity(0.03)
+                            themeManager.accentColor.color.opacity(0.2),
+                            Color.primary.opacity(0.05)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 }
-                .background(.ultraThinMaterial)
+                .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
+                .drawingGroup()
             }
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(

@@ -95,7 +95,7 @@ struct SignalPathPopoverView: View {
             // ── Pipeline Stages ────────────────────────────────────────────
             VStack(alignment: .leading, spacing: 0) {
                 stageRow(
-                    icon: "doc.audio",
+                    icon: "music.note",
                     title: "Source Format",
                     detail: sourceFormatDetail,
                     badge: sourceFormatBadge,

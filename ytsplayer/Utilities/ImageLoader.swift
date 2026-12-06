@@ -3,13 +3,14 @@
 
 import SwiftUI
 import Combine
+import ImageIO
 
 class ImageCache {
     static let shared = ImageCache()
     private let cache = NSCache<NSURL, NSImage>()
     
     init() {
-        cache.countLimit = 1000 // Max 1000 images in memory
+        cache.countLimit = 1200 // Max 1200 decoded images in memory
     }
     
     func get(for url: URL) -> NSImage? {
@@ -28,27 +29,29 @@ class ImageLoader: ObservableObject {
     
     init(url: URL) {
         self.url = url
+        self._image = Published(initialValue: ImageCache.shared.get(for: url))
     }
     
     func load() {
         if let cached = ImageCache.shared.get(for: url) {
-            self.image = cached
+            if self.image !== cached {
+                self.image = cached
+            }
             return
         }
         
-        self.image = nil
+        if self.image != nil {
+            self.image = nil
+        }
         
-        // Read file async to not block main thread, instead of URLSession since these are local files
+        // Pre-decode on background thread via ImageIO so scroll blitting never stalls the main thread
         cancellable = Future<NSImage?, Never> { [url] promise in
             DispatchQueue.global(qos: .userInitiated).async {
-                if let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
-                    promise(.success(img))
-                } else {
-                    promise(.success(nil))
-                }
+                let decoded = Self.decodeBitmapImage(at: url)
+                promise(.success(decoded))
             }
         }
-        .handleEvents(receiveOutput: { [weak self, url] img in
+        .handleEvents(receiveOutput: { [url] img in
             if let img = img {
                 ImageCache.shared.set(img, for: url)
             }
@@ -59,6 +62,20 @@ class ImageLoader: ObservableObject {
     
     func cancel() {
         cancellable?.cancel()
+    }
+
+    private static func decodeBitmapImage(at url: URL) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return NSImage(contentsOf: url)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: true
+        ]
+        if let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        return NSImage(contentsOf: url)
     }
 }
 

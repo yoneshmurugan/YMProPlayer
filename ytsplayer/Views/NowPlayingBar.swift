@@ -183,67 +183,13 @@ struct NowPlayingBar: View {
                     .clipShape(Capsule())
                     .frame(height: 32)
                 } else {
-                    HStack(spacing: 8) {
-                    Text(vm.currentTimeString)
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, alignment: .trailing)
-
-                    GeometryReader { geo in
-                        let isExpanded = vm.isScrubbing || isScrubberHovered
-                        let accent = themeManager.accentColor.color
-                        let width = max(1, geo.size.width)
-                        Group {
-                            if waveform.peaks.isEmpty {
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(0.1))
-                                        .frame(height: isExpanded ? 8 : 4)
-                                    Capsule()
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [accent, accent.opacity(0.75)],
-                                                startPoint: .leading, endPoint: .trailing
-                                            )
-                                        )
-                                        .frame(
-                                            width: geo.size.width * vm.playbackProgress,
-                                            height: isExpanded ? 8 : 4
-                                        )
-                                        .shadow(color: accent.opacity(isExpanded ? 0.8 : 0.5), radius: isExpanded ? 5 : 3, y: 0)
-                                }
-                                .animation(.spring(response: 0.3, dampingFraction: 0.6), value: isExpanded)
-                            } else {
-                                WaveformView(peaks: waveform.peaks, progress: vm.playbackProgress, isExpanded: isExpanded, accentColor: accent)
-                            }
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { val in
-                                    vm.isScrubbing = true
-                                    vm.playbackProgress = max(0, min(1, val.location.x / width))
-                                }
-                                .onEnded { val in
-                                    let finalScrub = max(0, min(1, val.location.x / width))
-                                    vm.playbackProgress = finalScrub
-                                    vm.seek(to: finalScrub)
-                                    vm.isScrubbing = false
-                                }
-                        )
-                        .onHover { hovering in
-                            isScrubberHovered = hovering
-                        }
-                        .contentShape(Rectangle())
-                        .frame(maxHeight: waveform.peaks.isEmpty ? (isExpanded ? 16 : 12) : (isExpanded ? 32 : 24))
-                    }
-                    .frame(height: 32)
-                    .frame(maxWidth: 320)
-
-                    Text("-" + vm.totalTimeString) // Mockup has negative remaining time usually, but we use total
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, alignment: .leading)
-                }
+                    NowPlayingScrubberRow(
+                        vm: vm,
+                        progressState: vm.progressState,
+                        peaks: waveform.peaks,
+                        accent: themeManager.accentColor.color,
+                        isScrubberHovered: $isScrubberHovered
+                    )
                 } // End of if-else for errorMessage
             }
 
@@ -711,6 +657,77 @@ struct DSPSettingsView: View {
     }
 }
 
+private struct NowPlayingScrubberRow: View {
+    let vm: PlaybackViewModel
+    @ObservedObject var progressState: PlaybackProgressState
+    let peaks: [Float]
+    let accent: Color
+    @Binding var isScrubberHovered: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(progressState.currentTimeString)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .frame(width: 36, alignment: .trailing)
+
+            GeometryReader { geo in
+                let isExpanded = vm.isScrubbing || isScrubberHovered
+                let width = max(1, geo.size.width)
+                Group {
+                    if peaks.isEmpty {
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.1))
+                                .frame(height: isExpanded ? 8 : 4)
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [accent, accent.opacity(0.75)],
+                                        startPoint: .leading, endPoint: .trailing
+                                    )
+                                )
+                                .frame(
+                                    width: geo.size.width * progressState.playbackProgress,
+                                    height: isExpanded ? 8 : 4
+                                )
+                                .shadow(color: accent.opacity(isExpanded ? 0.8 : 0.5), radius: isExpanded ? 5 : 3, y: 0)
+                        }
+                        .animation(.spring(response: 0.3, dampingFraction: 0.6), value: isExpanded)
+                    } else {
+                        WaveformView(peaks: peaks, progress: progressState.playbackProgress, isExpanded: isExpanded, accentColor: accent)
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            vm.isScrubbing = true
+                            progressState.playbackProgress = max(0, min(1, val.location.x / width))
+                        }
+                        .onEnded { val in
+                            let finalScrub = max(0, min(1, val.location.x / width))
+                            progressState.playbackProgress = finalScrub
+                            vm.seek(to: finalScrub)
+                            vm.isScrubbing = false
+                        }
+                )
+                .onHover { hovering in
+                    isScrubberHovered = hovering
+                }
+                .contentShape(Rectangle())
+                .frame(maxHeight: peaks.isEmpty ? (isExpanded ? 16 : 12) : (isExpanded ? 32 : 24))
+            }
+            .frame(height: 32)
+            .frame(maxWidth: 320)
+
+            Text("-" + progressState.totalTimeString) // Mockup has negative remaining time usually, but we use total
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .frame(width: 36, alignment: .leading)
+        }
+    }
+}
+
 // MARK: - Liquid Glass helper
 // Uses Apple's native .glassEffect() API on macOS 26+ (Liquid Glass),
 // and falls back to Material.ultraThin on older deployment targets so the
@@ -720,9 +737,8 @@ private extension View {
     func liquidGlassPill(cornerRadius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if #available(macOS 26.0, *) {
-            // Real Liquid Glass — physically accurate refractions + specular rim lighting.
-            // .interactive() adds a tactile specular highlight on user interaction.
-            self.glassEffect(.regular.interactive(), in: shape)
+            // Native Liquid Glass without `.interactive()` avoids _NSGlassEffectWindow CA fence churn during scrolling.
+            self.glassEffect(.regular, in: shape)
         } else {
             // Fallback for macOS < 26: approximate with ultraThin material.
             self.background(shape.fill(Material.ultraThin))

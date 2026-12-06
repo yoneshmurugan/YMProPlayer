@@ -52,12 +52,30 @@ struct QueueItem: Identifiable, Equatable {
 }
 
 @MainActor
-final class PlaybackViewModel: ObservableObject {
-
-    @Published var isPlaying: Bool          = false
+final class PlaybackProgressState: ObservableObject {
     @Published var playbackProgress: Double = 0.0
     @Published var currentTimeString: String = "0:00"
     @Published var totalTimeString: String   = "0:00"
+}
+
+@MainActor
+final class PlaybackViewModel: ObservableObject {
+
+    @Published var isPlaying: Bool          = false
+    let progressState = PlaybackProgressState()
+
+    var playbackProgress: Double {
+        get { progressState.playbackProgress }
+        set { progressState.playbackProgress = newValue }
+    }
+    var currentTimeString: String {
+        get { progressState.currentTimeString }
+        set { progressState.currentTimeString = newValue }
+    }
+    var totalTimeString: String {
+        get { progressState.totalTimeString }
+        set { progressState.totalTimeString = newValue }
+    }
     @Published var currentSampleRate: Int   = 0
     @Published var currentBitDepth: Int     = 0
     @Published var currentTrack: TrackViewModel?

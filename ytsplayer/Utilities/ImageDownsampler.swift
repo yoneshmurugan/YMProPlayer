@@ -56,12 +56,16 @@ enum ImageDownsampler {
         return filename
     }
 
-    static func artworkCacheDirectory() -> URL? {
+    private static let cachedArtworkDirectory: URL? = {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
         let dir = caches.appendingPathComponent("ytsplayer/artwork", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }()
+
+    static func artworkCacheDirectory() -> URL? {
+        cachedArtworkDirectory
     }
 }

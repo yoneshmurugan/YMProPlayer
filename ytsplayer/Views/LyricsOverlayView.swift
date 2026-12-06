@@ -35,24 +35,6 @@ struct LyricsOverlayView: View {
         let text: String
     }
     
-    var currentLineIndex: Int? {
-        let currentProgress = playbackVM.playbackProgress * (playbackVM.currentTrack?.duration ?? 0)
-        let lines = cachedParsedLyrics
-        guard !lines.isEmpty, lines[0].time != nil else { return nil } // Only sync if we have timestamps
-        
-        var lastValidIndex: Int = 0
-        for (i, line) in lines.enumerated() {
-            if let t = line.time {
-                if currentProgress >= t {
-                    lastValidIndex = i
-                } else {
-                    break
-                }
-            }
-        }
-        return lastValidIndex
-    }
-    
     var body: some View {
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -101,46 +83,10 @@ struct LyricsOverlayView: View {
                     .tint(.purple)
                 }
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(spacing: 24) {
-                            ForEach(Array(cachedParsedLyrics.enumerated()), id: \.element.id) { index, line in
-                                let isCurrent = index == currentLineIndex
-                                let isPast = currentLineIndex != nil && index < currentLineIndex!
-                                
-                                Text(line.text)
-                                    .font(.system(size: isCurrent ? 36 : 28, weight: isCurrent ? .bold : .semibold))
-                                    .foregroundColor(isCurrent ? .white : .primary.opacity(isPast ? 0.3 : 0.6))
-                                    .multilineTextAlignment(.center)
-                                    .scaleEffect(isCurrent ? 1.05 : 1.0)
-                                    .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isCurrent)
-                                    .id(index)
-                            }
-                        }
-                        .padding(.vertical, 300)
-                        .padding(.horizontal, 40)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .onChange(of: currentLineIndex) { newIndex in
-                        if let index = newIndex {
-                            withAnimation(.easeInOut(duration: 0.5)) {
-                                proxy.scrollTo(index, anchor: .center)
-                            }
-                        }
-                    }
-                }
-                // Fade out edges
-                .mask(
-                    LinearGradient(
-                        gradient: Gradient(stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.2),
-                            .init(color: .black, location: 0.8),
-                            .init(color: .clear, location: 1)
-                        ]),
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                SyncedLyricsScrollView(
+                    progressState: playbackVM.progressState,
+                    parsedLines: cachedParsedLyrics,
+                    duration: playbackVM.currentTrack?.duration ?? 0
                 )
             }
         }
@@ -520,5 +466,71 @@ extension LyricsOverlayView {
                 .background(Color.primary.opacity(0.1))
                 .padding(.leading, 120 + 16)
         }
+    }
+}
+
+private struct SyncedLyricsScrollView: View {
+    @ObservedObject var progressState: PlaybackProgressState
+    let parsedLines: [LyricsOverlayView.LyricLine]
+    let duration: Double
+
+    private var currentLineIndex: Int? {
+        let currentProgress = progressState.playbackProgress * duration
+        guard !parsedLines.isEmpty, parsedLines[0].time != nil else { return nil }
+        var lastValidIndex: Int = 0
+        for (i, line) in parsedLines.enumerated() {
+            if let t = line.time {
+                if currentProgress >= t {
+                    lastValidIndex = i
+                } else {
+                    break
+                }
+            }
+        }
+        return lastValidIndex
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 24) {
+                    ForEach(Array(parsedLines.enumerated()), id: \.element.id) { index, line in
+                        let activeIndex = currentLineIndex
+                        let isCurrent = index == activeIndex
+                        let isPast = activeIndex != nil && index < activeIndex!
+
+                        Text(line.text)
+                            .font(.system(size: isCurrent ? 36 : 28, weight: isCurrent ? .bold : .semibold))
+                            .foregroundColor(isCurrent ? .white : .primary.opacity(isPast ? 0.3 : 0.6))
+                            .multilineTextAlignment(.center)
+                            .scaleEffect(isCurrent ? 1.05 : 1.0)
+                            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isCurrent)
+                            .id(index)
+                    }
+                }
+                .padding(.vertical, 300)
+                .padding(.horizontal, 40)
+                .frame(maxWidth: .infinity)
+            }
+            .onChange(of: currentLineIndex) { newIndex in
+                if let index = newIndex {
+                    withAnimation(.easeInOut(duration: 0.5)) {
+                        proxy.scrollTo(index, anchor: .center)
+                    }
+                }
+            }
+        }
+        .mask(
+            LinearGradient(
+                gradient: Gradient(stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: 0.2),
+                    .init(color: .black, location: 0.8),
+                    .init(color: .clear, location: 1)
+                ]),
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 }

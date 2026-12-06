@@ -308,10 +308,11 @@ struct ArtistCard: View, Equatable {
                         lineWidth: isSelected ? 3 : 0
                     )
             )
+            .compositingGroup()
             .shadow(
-                color: .black.opacity(isHovered ? 0.45 : 0.25),
-                radius: isHovered ? 14 : 6,
-                y: isHovered ? 8 : 4
+                color: .black.opacity(isHovered ? 0.4 : 0.2),
+                radius: isHovered ? 12 : 5,
+                y: isHovered ? 6 : 3
             )
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .animation(.spring(response: 0.35, dampingFraction: 0.65), value: isHovered)

@@ -107,7 +107,7 @@ struct DetailContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(themeManager.glassIntensity.material)
+            .background(Color.black.opacity(themeManager.themeMode == .light ? 0.02 : 0.12))
             .safeAreaInset(edge: .bottom) {
                 Color.clear.frame(height: 120)
             }
@@ -331,11 +331,7 @@ struct NowPlayingTouchBar: View {
                 
                 Spacer(minLength: 16)
                 
-                Text("\(playbackVM.currentTimeString) / \(playbackVM.totalTimeString)")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .frame(width: 75)
-                    .layoutPriority(1)
+                NowPlayingTouchBarTimeView(progressState: playbackVM.progressState)
                 
                 // Volume Slider (Locked when Bit-Perfect + Hog Mode, or Bit-Perfect without hardware volume)
                 if playbackVM.isVolumeControlLocked {
@@ -361,5 +357,17 @@ struct NowPlayingTouchBar: View {
                     .id("touchbar-volume-unlocked")
                 }
             }
+    }
+}
+
+private struct NowPlayingTouchBarTimeView: View {
+    @ObservedObject var progressState: PlaybackProgressState
+
+    var body: some View {
+        Text("\(progressState.currentTimeString) / \(progressState.totalTimeString)")
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundColor(.secondary)
+            .frame(width: 75)
+            .layoutPriority(1)
     }
 }

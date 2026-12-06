@@ -559,7 +559,7 @@ struct TracksView: View {
     
     @ViewBuilder
     private func trackTypeView(for track: TrackViewModel) -> some View {
-        Text(URL(fileURLWithPath: track.filePath).pathExtension.uppercased())
+        Text(track.sortType)
             .foregroundStyle(Color.orange.opacity(0.8))
     }
     

@@ -174,64 +174,12 @@ struct MiniPlayerView: View {
                     .padding(.bottom, 10)
 
                     // Slim Interactive Progress Scrubber
-                    VStack(spacing: 3) {
-                        GeometryReader { geo in
-                            let isExpanded = vm.isScrubbing || isScrubberHovered
-                            let width = max(1, geo.size.width)
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.22))
-                                    .frame(height: isExpanded ? 6 : 3.5)
-                                Capsule()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [themeManager.accentColor.color, themeManager.accentColor.color.opacity(0.8)],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    )
-                                    .frame(
-                                        width: max(0, min(width, width * vm.playbackProgress)),
-                                        height: isExpanded ? 6 : 3.5
-                                    )
-                            }
-                            .frame(maxHeight: .infinity, alignment: .center)
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { val in
-                                        guard vm.currentTrack != nil else { return }
-                                        vm.isScrubbing = true
-                                        vm.playbackProgress = max(0, min(1, val.location.x / width))
-                                    }
-                                    .onEnded { val in
-                                        guard vm.currentTrack != nil else { return }
-                                        let finalScrub = max(0, min(1, val.location.x / width))
-                                        vm.playbackProgress = finalScrub
-                                        vm.seek(to: finalScrub)
-                                        vm.isScrubbing = false
-                                    }
-                            )
-                            .onHover { hovering in
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    isScrubberHovered = hovering
-                                }
-                            }
-                        }
-                        .frame(height: 14)
-
-                        HStack {
-                            Text(vm.currentTimeString)
-                                .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                                .foregroundColor(.white.opacity(0.72))
-                                .monospacedDigit()
-                            Spacer()
-                            Text(vm.totalTimeString)
-                                .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                                .foregroundColor(.white.opacity(0.72))
-                                .monospacedDigit()
-                        }
-                    }
+                    MiniPlayerProgressSection(
+                        vm: vm,
+                        progressState: vm.progressState,
+                        accentColor: themeManager.accentColor.color,
+                        isScrubberHovered: $isScrubberHovered
+                    )
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
                 }
@@ -350,5 +298,73 @@ struct MenuBarAppView: View {
             .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.14)))
             .overlay(Capsule().stroke(color.opacity(0.4), lineWidth: 0.75))
+    }
+}
+
+private struct MiniPlayerProgressSection: View {
+    let vm: PlaybackViewModel
+    @ObservedObject var progressState: PlaybackProgressState
+    let accentColor: Color
+    @Binding var isScrubberHovered: Bool
+
+    var body: some View {
+        VStack(spacing: 3) {
+            GeometryReader { geo in
+                let isExpanded = vm.isScrubbing || isScrubberHovered
+                let width = max(1, geo.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(height: isExpanded ? 6 : 3.5)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [accentColor, accentColor.opacity(0.8)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(
+                            width: max(0, min(width, width * progressState.playbackProgress)),
+                            height: isExpanded ? 6 : 3.5
+                        )
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            guard vm.currentTrack != nil else { return }
+                            vm.isScrubbing = true
+                            progressState.playbackProgress = max(0, min(1, val.location.x / width))
+                        }
+                        .onEnded { val in
+                            guard vm.currentTrack != nil else { return }
+                            let finalScrub = max(0, min(1, val.location.x / width))
+                            progressState.playbackProgress = finalScrub
+                            vm.seek(to: finalScrub)
+                            vm.isScrubbing = false
+                        }
+                )
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isScrubberHovered = hovering
+                    }
+                }
+            }
+            .frame(height: 14)
+
+            HStack {
+                Text(progressState.currentTimeString)
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.72))
+                    .monospacedDigit()
+                Spacer()
+                Text(progressState.totalTimeString)
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.72))
+                    .monospacedDigit()
+            }
+        }
     }
 }
