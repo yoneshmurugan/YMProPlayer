@@ -612,6 +612,10 @@ private struct SidebarSupportButton: View {
     @ObservedObject private var tipJar = TipJarManager.shared
     @State private var isHovered = false
 
+    private var glowPurple: Color {
+        Color(red: 0.70, green: 0.36, blue: 1.0)
+    }
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
@@ -620,6 +624,7 @@ private struct SidebarSupportButton: View {
                     .scaledToFit()
                     .frame(width: 24, height: 24)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .shadow(color: glowPurple.opacity(isHovered ? 0.65 : 0.42), radius: isHovered ? 7 : 5, x: 0, y: 0)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Support YM Pro")
@@ -628,7 +633,7 @@ private struct SidebarSupportButton: View {
                         .lineLimit(1)
                     Text(tipJar.totalTipsCount > 0 ? "Active Supporter · Free forever" : "Free forever · Tip jar")
                         .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.72))
                         .lineLimit(1)
                 }
 
@@ -636,19 +641,48 @@ private struct SidebarSupportButton: View {
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(glowPurple.opacity(isHovered ? 0.95 : 0.72))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isHovered ? accent.opacity(0.12) : Color.primary.opacity(0.05))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.45))
+
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    glowPurple.opacity(isHovered ? 0.30 : 0.19),
+                                    accent.opacity(isHovered ? 0.18 : 0.09),
+                                    glowPurple.opacity(isHovered ? 0.14 : 0.06)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isHovered ? accent.opacity(0.35) : Color.primary.opacity(0.09), lineWidth: 1)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                glowPurple.opacity(isHovered ? 0.92 : 0.65),
+                                Color(red: 0.82, green: 0.62, blue: 1.0).opacity(isHovered ? 0.65 : 0.38),
+                                glowPurple.opacity(isHovered ? 0.80 : 0.50)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: isHovered ? 1.25 : 1.0
+                    )
             )
+            .shadow(color: glowPurple.opacity(isHovered ? 0.55 : 0.36), radius: isHovered ? 12 : 8, x: 0, y: 0)
+            .shadow(color: glowPurple.opacity(isHovered ? 0.32 : 0.18), radius: isHovered ? 20 : 14, x: 0, y: 2)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .animation(.easeOut(duration: 0.18), value: isHovered)
         }
         .buttonStyle(.plain)
         .focusable(false)

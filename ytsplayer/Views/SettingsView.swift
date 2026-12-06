@@ -715,6 +715,7 @@ struct AboutFeatureCard: View {
 private struct SupportSettingsView: View {
     let accent: Color
     @ObservedObject private var tipJar = TipJarManager.shared
+    @Environment(\.purchase) private var purchaseAction
     @State private var totalTracksPlayed: Int = 0
 
     var body: some View {
@@ -826,9 +827,15 @@ private struct SupportSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    HStack(alignment: .top, spacing: 12) {
-                        ForEach(Array(TipJarManager.tiers.enumerated()), id: \.element.id) { index, tier in
-                            supportTierCard(tier: tier, isFeatured: index == 1)
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12)
+                        ],
+                        spacing: 12
+                    ) {
+                        ForEach(TipJarManager.tiers) { tier in
+                            supportTierCard(tier: tier, isFeatured: tier.id == "com.yonesh.ympro.mac.tip.dac")
                         }
                     }
                 }
@@ -981,14 +988,14 @@ private struct SupportSettingsView: View {
                     .foregroundStyle(.secondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(minHeight: 42, alignment: .topLeading)
+                    .frame(minHeight: 30, alignment: .topLeading)
             }
 
             Spacer(minLength: 4)
 
             Button {
                 Task {
-                    await tipJar.purchase(tier)
+                    await tipJar.purchase(tier, purchaseAction: purchaseAction)
                 }
             } label: {
                 Group {
@@ -1021,7 +1028,7 @@ private struct SupportSettingsView: View {
             .disabled(product == nil || tipJar.purchasingProductID != nil)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 196, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
         .background(
             isFeatured ? accent.opacity(0.07) : Color.primary.opacity(0.035),
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)

@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a playback, CoreAudio HAL, Hog Mode, or UI issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **YM Pro**. All fixes remain free and open source — if YM Pro has been useful on your setup, [consider sponsoring development](https://github.com/sponsors/yoneshmurugan).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and how to reproduce it.
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version
+      placeholder: "e.g., macOS 15.3 (Apple Silicon M1)"
+    validations:
+      required: true
+  - type: input
+    id: audio_device
+    attributes:
+      label: DAC / Output Device & Sample Rate
+      placeholder: "e.g., FiiO K7 via USB, 96kHz / 24-bit, Bit-Perfect + Hog Mode"

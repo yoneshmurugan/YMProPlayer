@@ -1,0 +1,16 @@
+changelog:
+  categories:
+    - title: Audio Engine & Playback
+      labels:
+        - audio
+        - coreaudio
+    - title: New Features & UI
+      labels:
+        - enhancement
+        - ui
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Other Changes
+      labels:
+        - "*"

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="#"><img src="https://img.shields.io/badge/Platform-macOS%2013.0+-blueviolet?style=flat-square" alt="Platform" /></a>
+  <a href="#"><img src="https://img.shields.io/badge/Platform-macOS%2014.0+-blueviolet?style=flat-square" alt="Platform" /></a>
   <a href="#"><img src="https://img.shields.io/badge/Architecture-Apple%20Silicon-orange?style=flat-square" alt="Architecture" /></a>
   <a href="#"><img src="https://img.shields.io/badge/Engine-CoreAudio%20HAL-critical?style=flat-square" alt="Engine" /></a>
   <a href="#"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" /></a>
@@ -21,9 +21,16 @@
   </a>
   &nbsp;
   <a href="https://github.com/sponsors/yoneshmurugan">
-    <img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?style=for-the-badge&logo=githubsponsors" alt="Sponsor YM Pro on GitHub" />
+    <img src="https://img.shields.io/badge/Sponsor_YM_Pro-GitHub_Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors" alt="Sponsor YM Pro on GitHub" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/sponsors/yoneshmurugan?frequency=one-time">
+    <img src="https://img.shields.io/badge/One--Time_Tip-%241%20%E2%80%A2%20%243%20%E2%80%A2%20%2410-7c3aed?style=for-the-badge&logo=applemusic&logoColor=white" alt="One-Time Tip on GitHub Sponsors" />
   </a>
 </p>
+
+> [!IMPORTANT]
+> **Keep YM Pro 100% Free, Ad-Free & Bit-Perfect** — CoreAudio HAL exclusive access, Hog Mode, AutoEq presets, Signal Path, and Smart Playlists will never sit behind a paywall or subscription. If YM Pro improved your DAC listening setup, **[sponsor on GitHub](https://github.com/sponsors/yoneshmurugan)** (one-time from `$1` or monthly, `0%` platform fee) to fund the annual **$99 Apple Developer notarization fee** and real **USB DAC hardware testing**.
 
 ---
 
@@ -52,11 +59,31 @@ If you own high-resolution FLAC files and a premium external DAC, standard playe
 
 ---
 
+## Back Independent Development
+
+YM Pro is built solo without investors, telemetry, or feature locks. Every dollar goes directly into:
+
+1. **Apple Developer Program (`$99/year`)** — keeps YM Pro signed, notarized, and updated on the Mac App Store.
+2. **Physical DAC & Headphone Testing** — real USB-C dongles, desktop DACs, and coax/optical interfaces for Hog Mode reliability.
+3. **Ongoing Engineering** — deeper EQ Studio capabilities, ReplayGain analysis, and lossless codec polish.
+
+| Tier | Suggested Amount | What It Helps Fund | Direct Link |
+|---|---|---|---|
+| **Small Tip** | `$1` one-time | Shows appreciation and helps cover store hosting | [Give $1 one-time](https://github.com/sponsors/yoneshmurugan?frequency=one-time) |
+| **Buy Me a Coffee** | `$3` | Fuels bug fixes and CoreAudio maintenance | [Give $3](https://github.com/sponsors/yoneshmurugan?frequency=one-time) |
+| **Hi-Res Supporter** *(Most Chosen)* | `$10` | Supports ongoing CoreAudio HAL engineering & new features | [Become a Supporter](https://github.com/sponsors/yoneshmurugan) |
+| **Audiophile Patron** | `$25+` | Helps fund physical test DAC hardware + Wall of Supporters credit | [Become a Patron](https://github.com/sponsors/yoneshmurugan) |
+
+> **Prefer to tip inside the app?** Open **Support YM Pro** in the bottom-left sidebar (or **Settings → Support**) in the Mac App Store build.
+> **Can't contribute right now?** Starring the repo, sharing your Signal Path card, or [leaving an honest Mac App Store review](https://apps.apple.com/in/app/ym-pro/id6804453207?mt=12) helps more listeners discover YM Pro.
+
+---
+
 ## 🏗️ Architecture
 
 ```mermaid
 graph TD
-    subgraph UI["SwiftUI Layer — macOS 13+"]
+    subgraph UI["SwiftUI Layer — macOS 14+"]
         CV["ContentView"]
         NPB["NowPlayingBar"]
         FSP["FullScreenPlayer"]
@@ -102,13 +129,11 @@ graph TD
 
 ---
 
----
-
 ## 📦 Prerequisites
 
 | Requirement | Version |
 |---|---|
-| macOS | 13.0 (Ventura) or later |
+| macOS | 14.0 (Sonoma) or later |
 | Xcode | 16.0 or later |
 | Homebrew | Latest |
 | Apple Silicon | Required (arm64) |
@@ -122,8 +147,8 @@ graph TD
 brew install xcodegen flac taglib
 
 # 2. Clone the repository
-git clone https://github.com/yoneshmurugan/Player.git
-cd Player
+git clone https://github.com/yoneshmurugan/YMProPlayer.git
+cd YMProPlayer
 
 # 3. Generate the Xcode project
 xcodegen generate
@@ -174,8 +199,8 @@ Player/
 YM Pro is **100% free and MIT open source** — all audiophile features (Bit-Perfect CoreAudio HAL, Hog Mode, AutoEq, Signal Path, Smart Playlists) are included with no subscriptions or paywalls.
 
 If YM Pro improves your listening setup and you'd like to support Apple Developer fees, DAC compatibility testing, and ongoing updates:
-- **GitHub:** [Sponsor via GitHub Sponsors](https://github.com/sponsors/yoneshmurugan) (`0%` platform fee for open-source maintainers)
-- **Mac App Store Build:** Open **Settings → About → Support YM Pro** for an optional native In-App Tip Jar
+- **GitHub Sponsors (Monthly or One-Time):** [Sponsor YM Pro](https://github.com/sponsors/yoneshmurugan) (`0%` platform fee for open-source maintainers)
+- **Mac App Store Build:** Click **Support YM Pro** in the sidebar or open **Settings → Support** for an optional native Tip Jar (`$0.99` – `$24.99`)
 
 <!-- Optional: If you add Buy Me a Coffee later, uncomment in .github/FUNDING.yml and here:
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/your_handle)

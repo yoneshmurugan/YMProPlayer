@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Sponsor YM Pro (Keep CoreAudio HAL & DAC testing free)
+    url: https://github.com/sponsors/yoneshmurugan
+    about: Support indie macOS development ($1+ one-time or monthly, 0% GitHub Sponsors fee) to cover Apple notarization and USB DAC test hardware.
+  - name: Mac App Store Download & Reviews
+    url: https://apps.apple.com/in/app/ym-pro/id6804453207?mt=12
+    about: Install the signed Mac App Store build or leave an honest rating to help listeners discover YM Pro.

@@ -9,9 +9,10 @@ final class TipJarTests: XCTestCase {
 
     func testTipTierIdentifiersMatchBundlePrefixAndAreUnique() {
         let tiers = TipJarManager.tiers
-        XCTAssertEqual(tiers.count, 3)
+        XCTAssertEqual(tiers.count, 4)
 
         let ids = tiers.map(\.id)
+        XCTAssertTrue(ids.contains("com.yonesh.ympro.mac.tip.small"))
         XCTAssertEqual(Set(ids).count, tiers.count, "Tip tier product IDs must be unique")
         for id in ids {
             XCTAssertTrue(id.hasPrefix("com.yonesh.ympro.mac.tip."), "Unexpected product ID prefix: \(id)")

@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest an audiophile feature, EQ improvement, or workflow polish
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        YM Pro ships new audiophile features for free without subscriptions. If you want to help prioritize hardware testing and development time, [back YM Pro via GitHub Sponsors](https://github.com/sponsors/yoneshmurugan).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Listening Workflow / Problem
+      description: What are you trying to do with your music library or DAC setup?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How would you like this to work inside YM Pro?
+    validations:
+      required: true

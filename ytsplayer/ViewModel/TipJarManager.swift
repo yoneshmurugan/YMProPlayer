@@ -6,6 +6,8 @@
 
 import Foundation
 import StoreKit
+import SwiftUI
+import AppKit
 import Combine
 
 struct TipTierDescriptor: Identifiable, Equatable {
@@ -20,6 +22,12 @@ final class TipJarManager: ObservableObject {
     static let shared = TipJarManager()
 
     static let tiers: [TipTierDescriptor] = [
+        TipTierDescriptor(
+            id: "com.yonesh.ympro.mac.tip.small",
+            icon: "music.note",
+            fallbackTitle: "Small Tip",
+            fallbackSubtitle: "A simple gesture of appreciation to keep YM Pro free."
+        ),
         TipTierDescriptor(
             id: "com.yonesh.ympro.mac.tip.coffee",
             icon: "cup.and.saucer",
@@ -102,7 +110,7 @@ final class TipJarManager: ObservableObject {
         }
     }
 
-    func purchase(_ tier: TipTierDescriptor) async {
+    func purchase(_ tier: TipTierDescriptor, purchaseAction: PurchaseAction? = nil) async {
         guard purchasingProductID == nil else { return }
 
         if productsByID[tier.id] == nil {
@@ -120,7 +128,14 @@ final class TipJarManager: ObservableObject {
         defer { purchasingProductID = nil }
 
         do {
-            let result = try await product.purchase()
+            let result: Product.PurchaseResult
+            if let purchaseAction {
+                result = try await purchaseAction(product)
+            } else if #available(macOS 15.2, *), let window = NSApp.keyWindow ?? NSApp.mainWindow {
+                result = try await product.purchase(confirmIn: window)
+            } else {
+                result = try await product.purchase()
+            }
             switch result {
             case .success(let verification):
                 switch verification {
