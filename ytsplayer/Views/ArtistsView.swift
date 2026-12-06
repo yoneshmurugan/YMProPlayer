@@ -284,17 +284,17 @@ struct ArtistCard: View, Equatable {
                 if isHovered {
                     Button(action: { onPlayAll?() }) {
                         Circle()
-                            .fill(.ultraThinMaterial)
+                            .fill(Color.black.opacity(0.62))
                             .frame(width: 48, height: 48)
                             .overlay(
                                 Image(systemName: "play.fill")
                                     .font(.system(size: 20))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(.white)
                                     .padding(.leading, 3)
                             )
                             .overlay(
                                 Circle()
-                                    .stroke(Color.primary.opacity(0.18), lineWidth: 1)
+                                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -308,11 +308,14 @@ struct ArtistCard: View, Equatable {
                         lineWidth: isSelected ? 3 : 0
                     )
             )
-            .compositingGroup()
-            .shadow(
-                color: .black.opacity(isHovered ? 0.4 : 0.2),
-                radius: isHovered ? 12 : 5,
-                y: isHovered ? 6 : 3
+            .background(
+                Circle()
+                    .fill(Color.black)
+                    .shadow(
+                        color: .black.opacity(isHovered ? 0.4 : 0.2),
+                        radius: isHovered ? 12 : 5,
+                        y: isHovered ? 6 : 3
+                    )
             )
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .animation(.spring(response: 0.35, dampingFraction: 0.65), value: isHovered)

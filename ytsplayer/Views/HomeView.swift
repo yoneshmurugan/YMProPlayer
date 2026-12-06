@@ -2,6 +2,7 @@
 // ytsplayer
 
 import SwiftUI
+import AppKit
 
 struct HomeView: View {
     @ObservedObject var libraryVM: LibraryViewModel
@@ -84,7 +85,8 @@ struct HomeView: View {
 
                             HoverCarouselContainer(
                                 itemIDs: Array(0..<libraryVM.quickPicks.count),
-                                step: 3
+                                step: 3,
+                                height: 200
                             ) {
                                 LazyHGrid(rows: Array(repeating: GridItem(.fixed(60), spacing: 8), count: 3), spacing: 16) {
                                     ForEach(0..<libraryVM.quickPicks.count, id: \.self) { index in
@@ -94,7 +96,8 @@ struct HomeView: View {
                                             onPlayNext: { playbackVM.playNext(track) },
                                             onEnqueue: { playbackVM.enqueue(track) }
                                         )
-                                        .frame(width: 320)
+                                        .equatable()
+                                        .frame(width: 320, height: 60)
                                         .id(index)
                                         .onTapGesture {
                                             playbackVM.play(track: track, queue: libraryVM.quickPicks, startIndex: index, context: .quickPicks)
@@ -103,7 +106,6 @@ struct HomeView: View {
                                 }
                                 .padding(.horizontal, 20)
                             }
-                            .frame(height: 200)
                         }
                     }
 
@@ -141,6 +143,8 @@ struct HomeView: View {
                                         onPlayNext: { playbackVM.playNext(track) },
                                         onEnqueue: { playbackVM.enqueue(track) }
                                     )
+                                    .equatable()
+                                    .frame(height: 60)
                                     .onTapGesture {
                                         playbackVM.play(track: track, queue: libraryVM.mostPlayedTracks, startIndex: index)
                                     }
@@ -187,9 +191,10 @@ struct HomeView: View {
 
             HoverCarouselContainer(
                 itemIDs: albums.map(\.id),
-                step: 2
+                step: 2,
+                height: 256
             ) {
-                LazyHStack(spacing: 20) {
+                LazyHStack(alignment: .top, spacing: 20) {
                     ForEach(albums) { album in
                         AlbumCard(
                             album: album,
@@ -212,6 +217,7 @@ struct HomeView: View {
                     }
                 }
                 .padding(.horizontal, 20)
+                .padding(.vertical, 6)
             }
         }
     }
@@ -224,9 +230,10 @@ struct HomeView: View {
 
             HoverCarouselContainer(
                 itemIDs: artists.map(\.id),
-                step: 3
+                step: 3,
+                height: 204
             ) {
-                LazyHStack(spacing: 24) {
+                LazyHStack(alignment: .top, spacing: 24) {
                     ForEach(artists) { artist in
                         ArtistCard(
                             artist: artist,
@@ -256,6 +263,7 @@ struct HomeView: View {
                     }
                 }
                 .padding(.horizontal, 20)
+                .padding(.vertical, 6)
             }
         }
     }
@@ -304,7 +312,11 @@ private struct ContinueListeningHeroCard: View {
                 artworkView
                     .frame(width: 96, height: 96)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.black)
+                            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                    )
                     .contentShape(Rectangle())
                     .onTapGesture { openFallbackAlbumIfIdle() }
 
@@ -361,31 +373,11 @@ private struct ContinueListeningHeroCard: View {
             }
             .padding(16)
             .background {
-                ZStack {
-                    if let path = artworkPath,
-                       let cacheDir = ImageDownsampler.artworkCacheDirectory() {
-                        GeometryReader { geo in
-                            CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
-                                Color.clear
-                            }
-                            .scaledToFill()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                        }
-                        .blur(radius: 36)
-                        .opacity(0.32)
-                    }
-                    LinearGradient(
-                        colors: [
-                            themeManager.accentColor.color.opacity(0.2),
-                            Color.primary.opacity(0.05)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                }
-                .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
-                .drawingGroup()
+                HeroBlurredBackdrop(
+                    artworkPath: artworkPath,
+                    accentColor: themeManager.accentColor.color
+                )
+                .equatable()
             }
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
@@ -531,9 +523,116 @@ private struct ContinueListeningHeroCard: View {
     }
 }
 
+// MARK: - Hero Blurred Backdrop
+
+private struct HeroBlurredBackdrop: View, Equatable {
+    let artworkPath: String?
+    let accentColor: Color
+
+    var body: some View {
+        ZStack {
+            if let path = artworkPath,
+               let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                Color.clear
+                    .overlay {
+                        CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
+                            Color.clear
+                        }
+                        .scaledToFill()
+                    }
+                    .clipped()
+                    .blur(radius: 36)
+                    .opacity(0.32)
+            }
+            LinearGradient(
+                colors: [
+                    accentColor.opacity(0.2),
+                    Color.primary.opacity(0.05)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
+        .drawingGroup()
+    }
+}
+
+// MARK: - Vertical Scroll Forwarding Host
+
+/// NSHostingView subclass that opts into AppKit vertical scroll forwarding so
+/// nested horizontal carousels pass vertical trackpad gestures up to Listen Now.
+private final class VerticalScrollForwardingHostingView<Content: View>: NSHostingView<Content> {
+    override func wantsForwardedScrollEvents(for axis: NSEvent.GestureAxis) -> Bool {
+        axis == .vertical
+    }
+}
+
+private struct VerticalScrollForwardingBox<Content: View>: NSViewRepresentable {
+    let height: CGFloat
+    let content: Content
+
+    init(height: CGFloat, @ViewBuilder content: () -> Content) {
+        self.height = height
+        self.content = content()
+    }
+
+    func makeNSView(context: Context) -> VerticalScrollForwardingHostingView<Content> {
+        let view = VerticalScrollForwardingHostingView(rootView: content)
+        view.sizingOptions = []
+        return view
+    }
+
+    func updateNSView(_ nsView: VerticalScrollForwardingHostingView<Content>, context: Context) {
+        nsView.rootView = content
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: VerticalScrollForwardingHostingView<Content>, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? nsView.fittingSize.width, height: height)
+    }
+}
+
+// MARK: - Open Playlist Editor Environment Bridge
+
+private struct OpenPlaylistEditorKey: EnvironmentKey {
+    static let defaultValue: ((Int64) -> Void)? = nil
+}
+
+private extension EnvironmentValues {
+    var openPlaylistEditor: ((Int64) -> Void)? {
+        get { self[OpenPlaylistEditorKey.self] }
+        set { self[OpenPlaylistEditorKey.self] = newValue }
+    }
+}
+
 // MARK: - Hover Carousel Container
 
 private struct HoverCarouselContainer<ID: Hashable, Content: View>: View {
+    let itemIDs: [ID]
+    let step: Int
+    let height: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    @EnvironmentObject private var heroState: HeroState
+    @EnvironmentObject private var playlistManager: PlaylistManager
+    @EnvironmentObject private var themeManager: ThemeManager
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VerticalScrollForwardingBox(height: height) {
+            CarouselBodyView(itemIDs: itemIDs, step: step, content: content)
+                .environmentObject(heroState)
+                .environmentObject(playlistManager)
+                .environmentObject(themeManager)
+                .environment(\.openPlaylistEditor) { id in
+                    openWindow(id: "PlaylistEditor", value: id)
+                }
+        }
+        .frame(height: height)
+    }
+}
+
+private struct CarouselBodyView<ID: Hashable, Content: View>: View {
     let itemIDs: [ID]
     let step: Int
     @ViewBuilder let content: () -> Content
@@ -547,6 +646,7 @@ private struct HoverCarouselContainer<ID: Hashable, Content: View>: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     content()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if itemIDs.count > 1 {
                     HStack {
@@ -572,11 +672,14 @@ private struct HoverCarouselContainer<ID: Hashable, Content: View>: View {
                     .padding(.horizontal, 10)
                     .opacity(isHovered ? 1 : 0)
                     .allowsHitTesting(isHovered)
-                    .animation(.easeInOut(duration: 0.18), value: isHovered)
+                    .animation(.easeInOut(duration: 0.12), value: isHovered)
                 }
             }
-            .onHover { isHovered = $0 }
-            .onChange(of: itemIDs.count) { newCount in
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .onChange(of: itemIDs.count) { _, newCount in
                 if newCount == 0 {
                     currentIndex = 0
                 } else if currentIndex >= newCount {
@@ -590,11 +693,10 @@ private struct HoverCarouselContainer<ID: Hashable, Content: View>: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.primary)
+                .foregroundStyle(.white)
                 .frame(width: 34, height: 34)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
-                .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+                .background(Color.black.opacity(0.72), in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -647,13 +749,22 @@ private struct AddToPlaylistMenu: View {
 
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
+    @Environment(\.openPlaylistEditor) var openPlaylistEditor
+
+    private func openEditor(for playlistId: Int64) {
+        if let openPlaylistEditor {
+            openPlaylistEditor(playlistId)
+        } else {
+            openWindow(id: "PlaylistEditor", value: playlistId)
+        }
+    }
 
     var body: some View {
         Menu("Add to Playlist") {
             Button("New Playlist...") {
                 if let id = playlistManager.createPlaylist(name: "New Playlist") {
                     playlistManager.addTracks(to: id, trackIds: trackIdsProvider())
-                    openWindow(id: "PlaylistEditor", value: id)
+                    openEditor(for: id)
                 }
             }
             let manualPlaylists = playlistManager.playlists.filter { !$0.isSmart }
@@ -662,7 +773,7 @@ private struct AddToPlaylistMenu: View {
                 ForEach(manualPlaylists) { playlist in
                     Button(playlist.name) {
                         playlistManager.addTracks(to: playlist.id, trackIds: trackIdsProvider())
-                        openWindow(id: "PlaylistEditor", value: playlist.id)
+                        openEditor(for: playlist.id)
                     }
                 }
             }
@@ -670,16 +781,25 @@ private struct AddToPlaylistMenu: View {
     }
 }
 
-struct RecentTrackCell: View {
+struct RecentTrackCell: View, Equatable {
     let track: TrackViewModel
     var onPlayNext: (() -> Void)? = nil
     var onEnqueue: (() -> Void)? = nil
+
+    static func == (lhs: RecentTrackCell, rhs: RecentTrackCell) -> Bool {
+        lhs.track.id == rhs.track.id &&
+        lhs.track.title == rhs.track.title &&
+        lhs.track.artistName == rhs.track.artistName &&
+        lhs.track.albumArtworkPath == rhs.track.albumArtworkPath &&
+        lhs.track.isFavorite == rhs.track.isFavorite
+    }
 
     @State private var isHovered = false
     @State private var isFavoriteLocal: Bool
 
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
+    @Environment(\.openPlaylistEditor) var openPlaylistEditor
 
     init(
         track: TrackViewModel,
@@ -724,30 +844,92 @@ struct RecentTrackCell: View {
 
             Spacer()
 
-            Menu {
-                trackMenuItems
-            } label: {
+            Button(action: presentTrackMenu) {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(.primary.opacity(0.6))
                     .rotationEffect(.degrees(90))
                     .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .focusable(false)
             .opacity(isHovered ? 1 : 0)
+            .allowsHitTesting(isHovered)
         }
         .padding(6)
         .background(isHovered ? Color.primary.opacity(0.1) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .onHover { h in isHovered = h }
-        .onChange(of: track.isFavorite) { newValue in
+        .onChange(of: track.isFavorite) { _, newValue in
             isFavoriteLocal = newValue
         }
         .draggable(TrackDropPayload(trackIds: [track.id]))
         .contextMenu {
             trackMenuItems
+        }
+    }
+
+    /// Builds and displays the contextual track NSMenu only on explicit click so scrolling
+    /// over track rows never allocates AppKit NSPopUpButton controls mid-frame.
+    private func presentTrackMenu() {
+        let menu = NSMenu()
+        menu.addItem(ClosureMenuItem(title: "Play Next") {
+            onPlayNext?()
+        })
+        menu.addItem(ClosureMenuItem(title: "Add to Queue") {
+            onEnqueue?()
+        })
+        menu.addItem(.separator())
+
+        let favTitle = isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites"
+        let favItem = ClosureMenuItem(title: favTitle) {
+            if let isFav = try? playlistManager.toggleFavorite(forTrackId: track.id) {
+                isFavoriteLocal = isFav
+                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+            }
+        }
+        favItem.image = NSImage(
+            systemSymbolName: isFavoriteLocal ? "heart.slash" : "heart",
+            accessibilityDescription: favTitle
+        )
+        menu.addItem(favItem)
+        menu.addItem(.separator())
+
+        let openEditor: (Int64) -> Void = { playlistId in
+            if let openPlaylistEditor {
+                openPlaylistEditor(playlistId)
+            } else {
+                openWindow(id: "PlaylistEditor", value: playlistId)
+            }
+        }
+
+        let playlistSubmenu = NSMenu()
+        playlistSubmenu.addItem(ClosureMenuItem(title: "New Playlist...") {
+            if let id = playlistManager.createPlaylist(name: "New Playlist") {
+                playlistManager.addTracks(to: id, trackIds: [track.id])
+                openEditor(id)
+            }
+        })
+        let manualPlaylists = playlistManager.playlists.filter { !$0.isSmart }
+        if !manualPlaylists.isEmpty {
+            playlistSubmenu.addItem(.separator())
+            for playlist in manualPlaylists {
+                playlistSubmenu.addItem(ClosureMenuItem(title: playlist.name) {
+                    playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
+                    openEditor(playlist.id)
+                })
+            }
+        }
+        let addToPlaylistItem = NSMenuItem(title: "Add to Playlist", action: nil, keyEquivalent: "")
+        addToPlaylistItem.submenu = playlistSubmenu
+        menu.addItem(addToPlaylistItem)
+
+        if let event = NSApp.currentEvent,
+           let window = event.window,
+           let targetView = window.contentView?.hitTest(event.locationInWindow) {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: targetView.bounds.height), in: targetView)
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         }
     }
 
@@ -773,5 +955,24 @@ struct RecentTrackCell: View {
         }
         Divider()
         AddToPlaylistMenu { [track.id] }
+    }
+}
+
+private final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+        self.target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func invoke() {
+        handler()
     }
 }

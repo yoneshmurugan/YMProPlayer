@@ -218,8 +218,9 @@ struct AlbumCard: View, Equatable {
     static func == (lhs: AlbumCard, rhs: AlbumCard) -> Bool {
         lhs.album.id == rhs.album.id && lhs.isSelected == rhs.isSelected
     }
-    
-    @Environment(\.heroNamespace) private var heroNamespace
+
+    private static let hiResBadgeImage = NSImage(named: "hires.png")
+
     @State private var isHovered = false
 
     var body: some View {
@@ -230,21 +231,18 @@ struct AlbumCard: View, Equatable {
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(alignment: .topTrailing) {
-                    if album.isHiRes {
-                        if let nsImage = NSImage(named: "hires.png") {
-                            Image(nsImage: nsImage)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(height: 18)
-                                .padding(10)
-                                .shadow(color: .black.opacity(0.8), radius: 6, y: 2)
-                        }
+                    if album.isHiRes, let nsImage = Self.hiResBadgeImage {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(height: 18)
+                            .padding(10)
                     }
                 }
                 .overlay {
                     if isHovered {
                         Circle()
-                            .fill(.ultraThinMaterial)
+                            .fill(Color.black.opacity(0.62))
                             .frame(width: 48, height: 48)
                             .overlay(
                                 Image(systemName: "play.fill")
@@ -255,11 +253,14 @@ struct AlbumCard: View, Equatable {
                             .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
                 }
-                .compositingGroup()
-                .shadow(
-                    color: .black.opacity(isHovered ? 0.55 : 0.25),
-                    radius: isHovered ? 12 : 5,
-                    y: isHovered ? 6 : 2
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black)
+                        .shadow(
+                            color: .black.opacity(isHovered ? 0.55 : 0.25),
+                            radius: isHovered ? 12 : 5,
+                            y: isHovered ? 6 : 2
+                        )
                 )
                 .scaleEffect(isHovered ? 1.02 : 1.0)
                 .animation(.spring(response: 0.35, dampingFraction: 0.65), value: isHovered)
@@ -387,9 +388,9 @@ struct AlbumListRow: View, Equatable {
     static func == (lhs: AlbumListRow, rhs: AlbumListRow) -> Bool {
         lhs.album.id == rhs.album.id && lhs.isSelected == rhs.isSelected
     }
-    
-    @Environment(\.heroNamespace) private var heroNamespace
-    @EnvironmentObject var heroState: HeroState
+
+    private static let hiResBadgeImage = NSImage(named: "hires.png")
+
     @State private var isHovered = false
 
     var body: some View {
@@ -412,7 +413,11 @@ struct AlbumListRow: View, Equatable {
                             .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
                 }
-                .shadow(color: .black.opacity(isHovered ? 0.5 : 0.3), radius: isHovered ? 6 : 4, y: isHovered ? 4 : 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black)
+                        .shadow(color: .black.opacity(isHovered ? 0.5 : 0.3), radius: isHovered ? 6 : 4, y: isHovered ? 4 : 2)
+                )
                 .scaleEffect(isHovered ? 1.04 : 1.0)
                 .animation(.spring(response: 0.35, dampingFraction: 0.65), value: isHovered)
 
@@ -443,14 +448,12 @@ struct AlbumListRow: View, Equatable {
             Spacer()
 
             // HiRes Badge
-            if album.isHiRes {
-                if let nsImage = NSImage(named: "hires.png") {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(height: 16)
-                        .opacity(0.9)
-                }
+            if album.isHiRes, let nsImage = Self.hiResBadgeImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(height: 16)
+                    .opacity(0.9)
             }
         }
         .padding(12)

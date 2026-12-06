@@ -55,8 +55,8 @@ struct ContentView: View {
     }
 
     var body: some View {
-        Group {
-            NavigationSplitView {
+        // Note: WhatsNew sheet attaches directly to NavigationSplitView (no outer Group wrapper).
+        NavigationSplitView {
             // ── Sidebar ────────────────────────────────────────────────────
             VStack(spacing: 0) {
                 List(selection: $selectedTab) {
@@ -283,7 +283,6 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSearch)) { _ in
             selectedTab = .search
-        }
         }
         .sheet(
             isPresented: $showWhatsNew,
@@ -624,7 +623,10 @@ private struct SidebarSupportButton: View {
                     .scaledToFit()
                     .frame(width: 24, height: 24)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .shadow(color: glowPurple.opacity(isHovered ? 0.65 : 0.42), radius: isHovered ? 7 : 5, x: 0, y: 0)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(glowPurple.opacity(isHovered ? 0.85 : 0.45), lineWidth: 0.8)
+                    )
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Support YM Pro")
@@ -645,25 +647,33 @@ private struct SidebarSupportButton: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(
+            .background {
+                // Pre-baked translucent purple glow in its own rasterized backing layer so
+                // scrolling detail views over SplitView vibrancy never trigger multi-pass shadow blurs.
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(NSColor.controlBackgroundColor).opacity(0.45))
+                        .fill(Color(red: 0.09, green: 0.06, blue: 0.14))
+                        .shadow(
+                            color: glowPurple.opacity(isHovered ? 0.62 : 0.44),
+                            radius: isHovered ? 11 : 8,
+                            x: 0,
+                            y: 0
+                        )
 
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [
-                                    glowPurple.opacity(isHovered ? 0.30 : 0.19),
+                                    glowPurple.opacity(isHovered ? 0.32 : 0.21),
                                     accent.opacity(isHovered ? 0.18 : 0.09),
-                                    glowPurple.opacity(isHovered ? 0.14 : 0.06)
+                                    glowPurple.opacity(isHovered ? 0.14 : 0.07)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
                 }
-            )
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
@@ -679,8 +689,6 @@ private struct SidebarSupportButton: View {
                         lineWidth: isHovered ? 1.25 : 1.0
                     )
             )
-            .shadow(color: glowPurple.opacity(isHovered ? 0.55 : 0.36), radius: isHovered ? 12 : 8, x: 0, y: 0)
-            .shadow(color: glowPurple.opacity(isHovered ? 0.32 : 0.18), radius: isHovered ? 20 : 14, x: 0, y: 2)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .animation(.easeOut(duration: 0.18), value: isHovered)
         }
