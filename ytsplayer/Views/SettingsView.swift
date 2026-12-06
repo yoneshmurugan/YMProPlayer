@@ -3,6 +3,7 @@
 
 import SwiftUI
 import CoreAudio
+import StoreKit
 
 struct SettingsView: View {
     @ObservedObject var libraryVM: LibraryViewModel
@@ -444,6 +445,14 @@ struct SettingsView: View {
                 Divider()
                     .padding(.horizontal, 24)
                     .padding(.vertical, 20)
+
+                // ── Support & Tip Jar ─────────────────────────────────────
+                AboutTipJarCard(accent: themeManager.accentColor.color)
+                    .padding(.horizontal, 20)
+
+                Divider()
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
                 
                 // ── Feedback & Support ────────────────────────────────────
                 HStack(spacing: 16) {
@@ -659,5 +668,137 @@ struct AboutFeatureCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(accent.opacity(0.2), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - Voluntary Tip Jar (StoreKit 2 + Direct-Distribution Sponsor Guard)
+
+private struct AboutTipJarCard: View {
+    let accent: Color
+    @ObservedObject private var tipJar = TipJarManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "heart.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Support YM Pro")
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                    Text("100% free & MIT open source forever. Optional tips support Apple fees and DAC testing.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if tipJar.totalTipsCount > 0 {
+                    Label("\(tipJar.totalTipsCount)×", systemImage: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(accent.opacity(0.16), in: Capsule())
+                        .foregroundStyle(accent)
+                }
+            }
+
+            VStack(spacing: 8) {
+                ForEach(TipJarManager.tiers) { tier in
+                    let product = tipJar.product(for: tier)
+                    let isPurchasing = tipJar.purchasingProductID == tier.id
+
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(accent.opacity(0.14))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: tier.icon)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(accent)
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(product?.displayName ?? tier.fallbackTitle)
+                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            Text(product?.description ?? tier.fallbackSubtitle)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            Task {
+                                await tipJar.purchase(tier)
+                            }
+                        } label: {
+                            Group {
+                                if isPurchasing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Text(product?.displayPrice ?? "Unavailable")
+                                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                }
+                            }
+                            .frame(minWidth: 68)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                product != nil ? accent : Color.primary.opacity(0.12),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(product != nil ? Color.white : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(product == nil || tipJar.purchasingProductID != nil)
+                    }
+                    .padding(10)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            if let message = tipJar.statusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: tipJar.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                    Text(message)
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if tipJar.productsByID.isEmpty && !tipJar.isLoadingProducts {
+                        Button("Retry") {
+                            Task { await tipJar.loadProducts(force: true) }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .buttonStyle(.link)
+                    }
+                }
+                .foregroundStyle(tipJar.statusIsError ? Color.orange : accent)
+            }
+
+            #if DIRECT_DISTRIBUTION
+            Button {
+                NSWorkspace.shared.open(TipJarManager.directSponsorURL)
+            } label: {
+                Label("Sponsor on GitHub", systemImage: "heart.fill")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            .tint(accent)
+            #endif
+        }
+        .padding(14)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(accent.opacity(0.22), lineWidth: 1)
+        )
+        .task {
+            await tipJar.loadProducts()
+        }
     }
 }

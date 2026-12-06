@@ -16,9 +16,12 @@
 </p>
 
 <p align="center">
-
   <a href="https://apps.apple.com/in/app/ym-pro/id6804453207?mt=12">
     <img src="https://img.shields.io/badge/Mac_App_Store-Download-black?style=for-the-badge&logo=apple" alt="Download on the Mac App Store" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/sponsors/yoneshmurugan">
+    <img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?style=for-the-badge&logo=githubsponsors" alt="Sponsor YM Pro on GitHub" />
   </a>
 </p>
 
@@ -163,6 +166,20 @@ Player/
 ├── ytsplayerTests/             # Unit tests
 └── GRDB/                       # Local GRDB SQLite package
 ```
+
+---
+
+## ❤️ Support Development
+
+YM Pro is **100% free and MIT open source** — all audiophile features (Bit-Perfect CoreAudio HAL, Hog Mode, AutoEq, Signal Path, Smart Playlists) are included with no subscriptions or paywalls.
+
+If YM Pro improves your listening setup and you'd like to support Apple Developer fees, DAC compatibility testing, and ongoing updates:
+- **GitHub:** [Sponsor via GitHub Sponsors](https://github.com/sponsors/yoneshmurugan) (`0%` platform fee for open-source maintainers)
+- **Mac App Store Build:** Open **Settings → About → Support YM Pro** for an optional native In-App Tip Jar
+
+<!-- Optional: If you add Buy Me a Coffee later, uncomment in .github/FUNDING.yml and here:
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/your_handle)
+-->
 
 ---
 

@@ -13,7 +13,9 @@
 		0ABBD1F1D4871550AB97AEB5 /* PlaylistPortabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D41E31BEF9A9A45DB610B707 /* PlaylistPortabilityTests.swift */; };
 		0AE622E0B88025B3417B4069 /* PlaybackDefaultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B20E16CB3F05323B168DD0B /* PlaybackDefaultsTests.swift */; };
 		0D3B635FF8B75F1369C24D7B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D4B7F9E2B05E3FCD91FF1771 /* Assets.xcassets */; };
+		1156B887E59A2281D24DF2A8 /* TipJarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B8852DAF930802CF49EC0E4 /* TipJarTests.swift */; };
 		11D17020C88605D846D76B83 /* ArtistDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A619ED194344FCEA5D5D2C36 /* ArtistDetailView.swift */; };
+		1901646F46E221197510A051 /* TipJarManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95FF3F876640DC2BF732FC55 /* TipJarManager.swift */; };
 		19CA03B0CC5F2AC838430372 /* ArtistsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06ED02E59FC17D7287A58C33 /* ArtistsView.swift */; };
 		1FC70BE261A45B11C25C49E0 /* RingBufferTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 508CF27A2C0534D5FF3D735F /* RingBufferTests.swift */; };
 		23646CF20DA3E59042CA1259 /* LyricsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFEAD1B2C830993710DCA4EC /* LyricsService.swift */; };
@@ -156,8 +158,10 @@
 		7DF3D3D3A207FC447666D895 /* PlaylistEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistEditorView.swift; sourceTree = "<group>"; };
 		889A84984E77A80E81F2422E /* hires.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = hires.png; sourceTree = "<group>"; };
 		8D39838763B23A52624A3CD6 /* GRDB */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GRDB; path = GRDB; sourceTree = SOURCE_ROOT; };
+		95FF3F876640DC2BF732FC55 /* TipJarManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipJarManager.swift; sourceTree = "<group>"; };
 		98B66BF0357FFF6E6B9B3B47 /* MetadataBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MetadataBridge.h; sourceTree = "<group>"; };
 		98DFBFC3C94E7FDFF00E2FEC /* SmartPlaylistEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartPlaylistEditorSheet.swift; sourceTree = "<group>"; };
+		9B8852DAF930802CF49EC0E4 /* TipJarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipJarTests.swift; sourceTree = "<group>"; };
 		9B92A648F3BAE9A1CF1D4FCE /* LibraryScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryScanner.swift; sourceTree = "<group>"; };
 		9DDC3F8ECDD606A9826A8DC6 /* FLACDecoderWorker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FLACDecoderWorker.h; sourceTree = "<group>"; };
 		A619ED194344FCEA5D5D2C36 /* ArtistDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtistDetailView.swift; sourceTree = "<group>"; };
@@ -231,6 +235,7 @@
 				D41E31BEF9A9A45DB610B707 /* PlaylistPortabilityTests.swift */,
 				508CF27A2C0534D5FF3D735F /* RingBufferTests.swift */,
 				68FAE59942E739E19C8C305C /* SmartPlaylistTests.swift */,
+				9B8852DAF930802CF49EC0E4 /* TipJarTests.swift */,
 			);
 			path = ytsplayerTests;
 			sourceTree = "<group>";
@@ -435,6 +440,7 @@
 				E134E7DB8CB1FC45B55D2587 /* PlaybackViewModel.swift */,
 				42A82CB847C27B8ABF1A3687 /* PlaylistManager.swift */,
 				62C791A112211C8CF803620F /* ThemeManager.swift */,
+				95FF3F876640DC2BF732FC55 /* TipJarManager.swift */,
 				503F13397235E56B1010E82C /* TrackDropPayload.swift */,
 			);
 			path = ViewModel;
@@ -641,6 +647,7 @@
 				EBE571D3692A443AC2353BEE /* SmartPlaylistEditorSheet.swift in Sources */,
 				BB8A862F03E52F5BC011E2F0 /* TestTable.swift in Sources */,
 				31ADDFCFBE189A17EDB2A3C9 /* ThemeManager.swift in Sources */,
+				1901646F46E221197510A051 /* TipJarManager.swift in Sources */,
 				FA97C68BC7F557B058F65908 /* TrackDropPayload.swift in Sources */,
 				F1E9CEE1623FBBF207CC8711 /* TracksView.swift in Sources */,
 				9AB2ABF645FF69EAD08DA39B /* ytsplayerApp.swift in Sources */,
@@ -659,6 +666,7 @@
 				0ABBD1F1D4871550AB97AEB5 /* PlaylistPortabilityTests.swift in Sources */,
 				1FC70BE261A45B11C25C49E0 /* RingBufferTests.swift in Sources */,
 				4EE0CBF402DC9CC2F330935C /* SmartPlaylistTests.swift in Sources */,
+				1156B887E59A2281D24DF2A8 /* TipJarTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

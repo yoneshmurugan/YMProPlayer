@@ -1,0 +1,125 @@
+{
+  "appPolicies" : {
+    "eula" : "",
+    "policies" : [
+      {
+        "locale" : "en_US",
+        "policyText" : "",
+        "policyURL" : ""
+      }
+    ]
+  },
+  "identifier" : "F7A21C10-2E31-4B9E-8F1A-9E04D6C8A015",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "2.99",
+      "familyShareable" : false,
+      "internalID" : "6A100001",
+      "localizations" : [
+        {
+          "description" : "A small tip to help fuel bug fixes and maintenance for YM Pro.",
+          "displayName" : "Buy Me a Coffee",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.yonesh.ympro.mac.tip.coffee",
+      "referenceName" : "Tip Coffee",
+      "type" : "Consumable"
+    },
+    {
+      "displayPrice" : "9.99",
+      "familyShareable" : false,
+      "internalID" : "6A100002",
+      "localizations" : [
+        {
+          "description" : "Support ongoing CoreAudio HAL engineering and new lossless audio features.",
+          "displayName" : "Hi-Res Supporter",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.yonesh.ympro.mac.tip.dac",
+      "referenceName" : "Tip Hi-Res Supporter",
+      "type" : "Consumable"
+    },
+    {
+      "displayPrice" : "24.99",
+      "familyShareable" : false,
+      "internalID" : "6A100003",
+      "localizations" : [
+        {
+          "description" : "Generous patronage helping fund test DAC hardware and open-source maintenance.",
+          "displayName" : "Audiophile Patron",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.yonesh.ympro.mac.tip.patron",
+      "referenceName" : "Tip Audiophile Patron",
+      "type" : "Consumable"
+    }
+  ],
+  "settings" : {
+    "_applicationInternalID" : "6804453207",
+    "_developerTeamID" : "7C4RH6695J",
+    "_failTransactionsEnabled" : false,
+    "_lastSynchronizedDate" : 786672000.0,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : [
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Load Products"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Purchase"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Verification"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "App Store Sync"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Subscription Status"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "App Transaction"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Manage Refunds"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Refund Request Sheet"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Offer Code Redeem Sheet"
+      }
+    ]
+  },
+  "subscriptionGroups" : [
+
+  ],
+  "version" : {
+    "major" : 4,
+    "minor" : 0
+  }
+}
