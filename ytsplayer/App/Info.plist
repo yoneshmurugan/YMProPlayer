@@ -28,10 +28,17 @@
 	<string>public.app-category.music</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_ympro._tcp</string>
+		<string>_http._tcp</string>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Yonesh. All rights reserved.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>YM Pro uses your local Wi-Fi network so your phone or tablet can control playback and manage the queue.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>YM Pro requires audio device access for bit-perfect playback.</string>
 	<key>NSRequiresAquaSystemAppearance</key>

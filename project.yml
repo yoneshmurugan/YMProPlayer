@@ -41,6 +41,10 @@ targets:
         NSRequiresAquaSystemAppearance: false
         LSMinimumSystemVersion: "14.0"
         NSMicrophoneUsageDescription: "YM Pro requires audio device access for bit-perfect playback."
+        NSLocalNetworkUsageDescription: "YM Pro uses your local Wi-Fi network so your phone or tablet can control playback and manage the queue."
+        NSBonjourServices:
+          - "_ympro._tcp"
+          - "_http._tcp"
         LSApplicationCategoryType: "public.app-category.music"
         ITSAppUsesNonExemptEncryption: false
         CFBundleDocumentTypes:
@@ -101,6 +105,7 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.files.user-selected.read-write: true
         com.apple.security.network.client: true
+        com.apple.security.network.server: true
         com.apple.security.application-groups:
           - group.com.yonesh.ympro.mac
     dependencies:
