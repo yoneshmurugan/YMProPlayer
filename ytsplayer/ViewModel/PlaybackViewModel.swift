@@ -7,6 +7,7 @@ import AVFoundation
 import MediaPlayer
 import WidgetKit
 import GRDB
+import IOKit.pwr_mgt
 
 enum PlaybackContext: Equatable {
     case none
@@ -78,7 +79,11 @@ final class PlaybackViewModel: ObservableObject {
     }
     @Published var currentSampleRate: Int   = 0
     @Published var currentBitDepth: Int     = 0
-    @Published var currentTrack: TrackViewModel?
+    @Published var currentTrack: TrackViewModel? {
+        didSet {
+            handleCurrentTrackChangeForWaveform(newPath: currentTrack?.filePath)
+        }
+    }
     @Published var queue: [QueueItem]       = []
     @Published var queueIndex: Int          = 0
     @Published var isShuffled: Bool         = false
@@ -329,8 +334,19 @@ final class PlaybackViewModel: ObservableObject {
     private var needsDeviceReloadOnResume: Bool = false
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private var cachedWaveformPath: String?
+    private var cachedWaveformNormalizedPeaks: [Float] = []
+    private var waveformPeakCache: [String: [Float]] = [:]
+    private var waveformCacheOrder: [String] = []
+    private var waveformTask: Task<Void, Never>?
+    private var remoteSleepAssertionID: IOPMAssertionID?
 
     deinit {
+        waveformTask?.cancel()
+        if let assertionID = remoteSleepAssertionID {
+            IOPMAssertionRelease(assertionID)
+            remoteSleepAssertionID = nil
+        }
         for url in retainedExternalScopedURLs {
             url.stopAccessingSecurityScopedResource()
         }
@@ -515,6 +531,19 @@ final class PlaybackViewModel: ObservableObject {
                 updated.isFavorite = isFavorite
                 unshuffledQueue[index] = QueueItem(id: unshuffledQueue[index].id, track: updated)
             }
+        }
+    }
+
+    @MainActor
+    func toggleCurrentTrackFavorite(using playlistManager: PlaylistManager) {
+        guard let track = currentTrack else { return }
+        if track.id > 0 {
+            if let newState = try? playlistManager.toggleFavorite(forTrackId: track.id) {
+                setCurrentTrackFavorite(newState)
+                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+            }
+        } else {
+            setCurrentTrackFavorite(!track.isFavorite)
         }
     }
 
@@ -757,6 +786,12 @@ final class PlaybackViewModel: ObservableObject {
         refreshGaplessScheduling()
     }
 
+    @MainActor
+    func jumpToQueueIndex(_ index: Int) {
+        guard queue.indices.contains(index) else { return }
+        startLoadingTrack(queue[index].track, at: index, context: currentContext)
+    }
+
     func togglePlayPause() {
         let ctx = halEngine.context
         if isPlaying {
@@ -826,6 +861,248 @@ final class PlaybackViewModel: ObservableObject {
         let target = UInt64(fraction * Double(total))
         halEngine.seek(to: target)
         AEC_SetCurrentFrame(halEngine.context, target)
+    }
+
+    // MARK: - Remote Hooks & Power Management
+
+    @MainActor
+    func availableOutputDevices() -> [AudioDevice] {
+        CoreAudioController.shared.getAvailableOutputDevices()
+    }
+
+    @MainActor
+    func setOutputDevice(uid: String) {
+        if uid == "system_default" || uid.isEmpty {
+            halEngine.resetToSystemDefault()
+            return
+        }
+        guard let dev = availableOutputDevices().first(where: { $0.uid == uid }) else {
+            return
+        }
+        halEngine.setOutputDevice(to: dev.id, isManualOverride: true)
+    }
+
+    @MainActor
+    func currentWaveformPeaks(count: Int = 48) -> [Int] {
+        guard count > 0 else { return [] }
+        if let path = currentTrack?.filePath, cachedWaveformPath != path {
+            handleCurrentTrackChangeForWaveform(newPath: path)
+        }
+        return Self.resampleWaveformPeaks(cachedWaveformNormalizedPeaks, count: count)
+    }
+
+    var isRemoteSleepAssertionActive: Bool {
+        remoteSleepAssertionID != nil
+    }
+
+    @MainActor
+    func updateRemoteSleepAssertion(remoteEnabled: Bool, keepAwake: Bool) {
+        let shouldHold = remoteEnabled && keepAwake
+        if shouldHold {
+            guard remoteSleepAssertionID == nil else { return }
+            var assertionID: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
+            let status = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "YM Pro Remote Control Active" as CFString,
+                &assertionID
+            )
+            if status == kIOReturnSuccess && assertionID != IOPMAssertionID(kIOPMNullAssertionID) {
+                remoteSleepAssertionID = assertionID
+            } else {
+                NSLog("[ytsplayer] Failed to create IOKit sleep assertion (status: \(status))")
+            }
+        } else {
+            releaseRemoteSleepAssertion()
+        }
+    }
+
+    @MainActor
+    private func releaseRemoteSleepAssertion() {
+        if let assertionID = remoteSleepAssertionID {
+            IOPMAssertionRelease(assertionID)
+            remoteSleepAssertionID = nil
+        }
+    }
+
+    private func handleCurrentTrackChangeForWaveform(newPath: String?) {
+        guard newPath != cachedWaveformPath else { return }
+        waveformTask?.cancel()
+        waveformTask = nil
+        cachedWaveformPath = newPath
+
+        guard let path = newPath, !path.isEmpty else {
+            cachedWaveformNormalizedPeaks = []
+            return
+        }
+
+        if let cached = waveformPeakCache[path] {
+            cachedWaveformNormalizedPeaks = cached
+            return
+        }
+
+        cachedWaveformNormalizedPeaks = []
+        waveformTask = Task.detached(priority: .utility) { [weak self] in
+            let peaks = Self.extractNormalizedWaveformPeaks(for: path)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.cachedWaveformPath == path else { return }
+                if !peaks.isEmpty {
+                    self.storeWaveformPeaks(peaks, for: path)
+                }
+                self.cachedWaveformNormalizedPeaks = peaks
+                self.waveformTask = nil
+            }
+        }
+    }
+
+    private func storeWaveformPeaks(_ peaks: [Float], for path: String) {
+        if waveformPeakCache[path] == nil {
+            waveformCacheOrder.append(path)
+            if waveformCacheOrder.count > 24 {
+                let evicted = waveformCacheOrder.removeFirst()
+                waveformPeakCache.removeValue(forKey: evicted)
+            }
+        }
+        waveformPeakCache[path] = peaks
+    }
+
+    nonisolated private static func extractNormalizedWaveformPeaks(for filePath: String) -> [Float] {
+        guard !filePath.isEmpty else { return [] }
+        let fileURL = URL(fileURLWithPath: filePath)
+
+        var scopedURL: URL?
+        if !FileManager.default.isReadableFile(atPath: filePath),
+           let bookmarks = UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data] {
+            for (_, bookmarkData) in bookmarks {
+                var isStale = false
+                if let url = try? URL(
+                    resolvingBookmarkData: bookmarkData,
+                    options: .withSecurityScope,
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                ) {
+                    let base = url.path
+                    let prefix = base.hasSuffix("/") ? base : base + "/"
+                    if (filePath == base || filePath.hasPrefix(prefix)), url.startAccessingSecurityScopedResource() {
+                        scopedURL = url
+                        break
+                    }
+                }
+            }
+            if scopedURL == nil, fileURL.startAccessingSecurityScopedResource() {
+                scopedURL = fileURL
+            }
+        }
+        defer {
+            scopedURL?.stopAccessingSecurityScopedResource()
+        }
+
+        guard FileManager.default.fileExists(atPath: filePath),
+              let file = try? AVAudioFile(forReading: fileURL) else {
+            return []
+        }
+
+        let format = file.processingFormat
+        let totalFrames = Int(file.length)
+        guard totalFrames > 0 else { return [] }
+
+        let targetPeakCount = min(100, totalFrames)
+        let strideFrames = max(1, totalFrames / targetPeakCount)
+        let framesToReadPerPeak = AVAudioFrameCount(min(strideFrames, 1024))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToReadPerPeak) else {
+            return []
+        }
+
+        var rawPeaks: [Float] = []
+        rawPeaks.reserveCapacity(targetPeakCount)
+
+        for i in 0..<targetPeakCount {
+            if Task.isCancelled { return [] }
+            do {
+                file.framePosition = AVAudioFramePosition(i * strideFrames)
+                buffer.frameLength = 0
+                try file.read(into: buffer, frameCount: framesToReadPerPeak)
+                guard let channelData = buffer.floatChannelData else {
+                    rawPeaks.append(0)
+                    continue
+                }
+                let length = Int(buffer.frameLength)
+                guard length > 0 else {
+                    rawPeaks.append(0)
+                    continue
+                }
+                var sumSquare: Float = 0.0
+                let samples = channelData[0]
+                for j in 0..<length {
+                    let sample = samples[j]
+                    sumSquare += sample * sample
+                }
+                let rms = sqrt(sumSquare / Float(length))
+                let shaped = rms.isFinite ? pow(max(0, rms), 0.45) : 0
+                rawPeaks.append(shaped.isFinite ? shaped : 0)
+            } catch {
+                rawPeaks.append(0)
+            }
+        }
+
+        guard !Task.isCancelled, !rawPeaks.isEmpty else { return [] }
+        let maxPeak = rawPeaks.max() ?? 0
+        guard maxPeak > 0, maxPeak.isFinite else {
+            return Array(repeating: 0.0, count: rawPeaks.count)
+        }
+        return rawPeaks.map { max(0.0, min(1.0, $0 / maxPeak)) }
+    }
+
+    private static func resampleWaveformPeaks(_ normalized: [Float], count: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        guard !normalized.isEmpty else {
+            return Array(repeating: 24, count: count)
+        }
+
+        let toBar: (Double) -> Int = { value in
+            guard value.isFinite else { return 12 }
+            let clamped = min(1.0, max(0.0, value))
+            let scaled = Int((12.0 + clamped * 88.0).rounded())
+            return min(100, max(12, scaled))
+        }
+
+        if normalized.count == 1 {
+            return Array(repeating: toBar(Double(normalized[0])), count: count)
+        }
+
+        var result: [Int] = []
+        result.reserveCapacity(count)
+
+        if normalized.count >= count {
+            let total = normalized.count
+            for i in 0..<count {
+                let start = (i * total) / count
+                let end = max(start + 1, min(total, ((i + 1) * total) / count))
+                var bucketPeak: Float = 0
+                for j in start..<end {
+                    let val = normalized[j]
+                    if val.isFinite && val > bucketPeak {
+                        bucketPeak = val
+                    }
+                }
+                result.append(toBar(Double(bucketPeak)))
+            }
+        } else {
+            let maxIndex = normalized.count - 1
+            let denom = Double(max(1, count - 1))
+            for i in 0..<count {
+                let pos = Double(i) * Double(maxIndex) / denom
+                let lo = Int(pos)
+                let hi = min(lo + 1, maxIndex)
+                let frac = pos - Double(lo)
+                let loVal = normalized[lo].isFinite ? Double(normalized[lo]) : 0.0
+                let hiVal = normalized[hi].isFinite ? Double(normalized[hi]) : 0.0
+                result.append(toBar(loVal * (1.0 - frac) + hiVal * frac))
+            }
+        }
+
+        return result
     }
 
     // MARK: - Private
@@ -924,6 +1201,10 @@ final class PlaybackViewModel: ObservableObject {
                     if grantedURL.startAccessingSecurityScopedResource() {
                         securityScopedURL = grantedURL
                         NSLog("[ytsplayer] Security scope granted after user approval: \(grantedURL.path)")
+                        if cachedWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty {
+                            cachedWaveformPath = nil
+                            handleCurrentTrackChangeForWaveform(newPath: effectivePath)
+                        }
                     }
                 } else {
                     NSLog("[ytsplayer] User denied access — cannot play: \(effectivePath)")
