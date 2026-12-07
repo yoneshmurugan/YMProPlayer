@@ -22,6 +22,7 @@ class AppEnvironment: ObservableObject {
     let db: DatabasePool
     let playlistManager: PlaylistManager
     let playbackVM: PlaybackViewModel
+    let remoteServer: RemoteControlServer
     
     private init() {
         let engine = CoreAudioHALEngine()
@@ -39,6 +40,8 @@ class AppEnvironment: ObservableObject {
         } catch {
             fatalError("Failed to initialize database: \(error)")
         }
+
+        remoteServer = RemoteControlServer(playbackVM: playbackVM, playlistManager: playlistManager)
         
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             // KeyCode 49 is Spacebar
@@ -117,6 +120,8 @@ class AppEnvironment: ObservableObject {
                 }
             }
         }
+
+        remoteServer.startIfEnabled()
     }
 }
 
@@ -133,6 +138,10 @@ struct OpenWindowButton: View {
 class AppDelegate: NSObject, NSApplicationDelegate {
     // SwiftUI 13+ automatically handles Dock clicks to reopen Window scenes,
     // so we don't need manual NSApp hacks here anymore!
+    @MainActor
+    func applicationWillTerminate(_ notification: Notification) {
+        AppEnvironment.shared.remoteServer.stop()
+    }
 }
 
 @main

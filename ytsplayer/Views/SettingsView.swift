@@ -77,6 +77,7 @@ struct SettingsView: View {
                 Text("Appearance").tag("appearance")
                 Text("Library").tag("library")
                 Text("Audio").tag("audio")
+                Text("Remote").tag("remote")
                 Text("Support").tag("support")
                 Text("About").tag("about")
             }
@@ -91,6 +92,7 @@ struct SettingsView: View {
                 case "appearance": appearanceTab
                 case "library": libraryTab
                 case "audio": audioTab
+                case "remote": remoteTab
                 case "support": supportTab
                 case "about": aboutTab
                 default: appearanceTab
@@ -374,6 +376,13 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
     
+    private var remoteTab: some View {
+        RemoteSettingsView(
+            remoteServer: AppEnvironment.shared.remoteServer,
+            accent: themeManager.accentColor.color
+        )
+    }
+
     private var supportTab: some View {
         SupportSettingsView(accent: themeManager.accentColor.color)
     }
