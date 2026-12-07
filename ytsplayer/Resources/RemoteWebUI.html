@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<meta name="theme-color" content="#120b20"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="YM Pro"/>
+<title>YM Pro Remote</title>
+<link rel="manifest" href="/manifest.webmanifest"/>
+<link rel="apple-touch-icon" href="/api/logo.png"/>
+<link rel="icon" type="image/png" href="/api/logo.png"/>
+<style>
+:root{--fg:#f6f4fa;--mut:rgba(212,212,216,.72);--sub:rgba(161,161,170,.85);--ln:rgba(255,255,255,.09);--dv:rgba(255,255,255,.06);--acc:#c785ff;--acc2:#9e47ff;--soft:#e4c2ff;--grn:#4ade80;--amb:#fcd34d;--red:#fca5a5;--p16:rgba(168,85,247,.18);--sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display",system-ui,sans-serif;--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Monaco,monospace}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{font-family:var(--sans);color:var(--fg);background:radial-gradient(110% 55% at 20% 0%,rgba(168,85,247,.24),transparent 60%),radial-gradient(90% 45% at 88% 12%,rgba(74,222,128,.08),transparent 55%),linear-gradient(180deg,#120b20 0%,#0b0713 55%,#07050c 100%);background-attachment:fixed;min-height:100dvh;-webkit-font-smoothing:antialiased}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+button:disabled{cursor:not-allowed;opacity:.5}
+.hidden{display:none!important}
+.trunc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tabnum{font-variant-numeric:tabular-nums}
+.fx{display:flex;align-items:center}
+.fb{display:flex;align-items:center;justify-content:space-between}
+.fc{display:flex;align-items:center;justify-content:center}
+.col{display:flex;flex-direction:column}
+.m12{font-family:var(--mono);font-size:12px}
+.ym-glass{background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.11);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);box-shadow:0 18px 40px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.1)}
+.ym-orb{background:linear-gradient(135deg,#c785ff 0%,#9e47ff 55%,#7e22ce 100%);box-shadow:0 10px 28px rgba(158,71,255,.55),inset 0 1px 1px rgba(255,255,255,.35);transition:transform .12s,filter .15s}
+.ym-orb:hover{filter:brightness(1.08)}
+.ym-orb:active{transform:scale(.95)}
+.ym-orb.buf{animation:pOrb 1.2s ease-in-out infinite}
+@keyframes pOrb{0%,100%{filter:brightness(1)}50%{filter:brightness(1.22)}}
+.ym-rail{background:linear-gradient(180deg,#c785ff 0%,#a855f7 45%,#4ade80 100%)}
+.stage{min-height:100dvh;padding:max(20px,env(safe-area-inset-top)) 20px max(24px,env(safe-area-inset-bottom))}
+.boot-box{text-align:center;gap:14px}
+.logo{width:28px;height:28px;border-radius:8px;border:1px solid rgba(216,180,254,.35);box-shadow:0 0 12px rgba(168,85,247,.45);object-fit:cover;flex-shrink:0;background:linear-gradient(135deg,#2b1548,#120b20)}
+.logo-lg{width:56px;height:56px;border-radius:16px;border:1px solid rgba(216,180,254,.4);box-shadow:0 0 28px rgba(168,85,247,.5);object-fit:cover;background:linear-gradient(135deg,#2b1548,#120b20)}
+.auth-card{width:100%;max-width:390px;border-radius:28px;padding:28px 24px;gap:20px;text-align:center}
+.auth-hd{align-items:center;gap:10px}
+.auth-tt{font-size:18px;font-weight:700;letter-spacing:-.015em}
+.auth-sub{font-size:13px;line-height:1.45;color:var(--mut)}
+.pin-wrap{position:relative;height:58px;display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.pin-c{border-radius:14px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.14);font-family:var(--mono);font-size:22px;font-weight:700;color:#fff;transition:.15s}
+.pin-c.on{border-color:rgba(199,133,255,.65);background:rgba(168,85,247,.14)}
+.pin-c.cur{border-color:var(--acc);box-shadow:0 0 0 2px rgba(199,133,255,.25)}
+.pin-in{position:absolute;inset:0;width:100%;height:100%;opacity:.01;border:0;background:transparent;color:transparent;caret-color:transparent;font-size:24px;letter-spacing:1em}
+.auth-err{border-radius:14px;padding:10px 12px;font-size:12px;line-height:1.4;border:1px solid rgba(248,113,113,.35);background:rgba(239,68,68,.14);color:#fecaca}
+.auth-err.rl{border-color:rgba(251,191,36,.4);background:rgba(245,158,11,.14);color:#fde68a}
+.auth-btn{width:100%;height:46px;border-radius:999px;font-size:14px;font-weight:700;color:#fff}
+.auth-ft{font-size:11.5px;color:var(--sub);line-height:1.45}
+#shellWrap{width:100%;max-width:460px;margin:0 auto;min-height:100dvh;padding-top:env(safe-area-inset-top);padding-bottom:max(24px,env(safe-area-inset-bottom))}
+header.top{padding:16px 20px 14px;border-bottom:1px solid var(--ln);gap:12px}
+.row1{gap:12px}
+.b-grp{gap:10px;min-width:0}
+.wm{display:flex;align-items:baseline;gap:6px;min-width:0}
+.b-nm{font-size:14px;font-weight:700;letter-spacing:-.01em;color:#fff}
+.b-tg{font-family:var(--mono);font-size:11px;color:rgba(216,180,254,.8);letter-spacing:.04em}
+.top-act{gap:8px;flex-shrink:0}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid transparent;transition:.2s}
+.pill.bp{background:var(--p16);border-color:rgba(192,132,252,.45);color:var(--soft)}
+.pill.ls{background:rgba(6,182,212,.15);border-color:rgba(34,211,238,.4);color:#a5f3fc}
+.pill.dsp{background:rgba(59,130,246,.18);border-color:rgba(96,165,250,.45);color:#bfdbfe}
+.pill.dn{background:rgba(245,158,11,.16);border-color:rgba(251,191,36,.42);color:#fde68a}
+.pill.id{background:rgba(255,255,255,.06);border-color:var(--ln);color:var(--mut)}
+.c-btn{width:28px;height:28px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid var(--ln);color:#d4d4d8;transition:.15s}
+.c-btn:hover{color:#fff;background:rgba(255,255,255,.11)}
+.c-btn.rc{color:var(--amb);border-color:rgba(251,191,36,.45);background:rgba(245,158,11,.14)}
+.dac-bar{width:100%;gap:8px;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.045);border:1px solid var(--ln);text-align:left;transition:background .15s}
+.dac-bar:hover{background:rgba(255,255,255,.08)}
+.dac-l{gap:8px;min-width:0}
+.dac-nm{font-size:12px;font-weight:600;color:#fff}
+.dac-r{gap:6px;flex-shrink:0}
+.dac-rt{color:rgba(233,213,255,.9)}
+.hog{padding:2px 6px;border-radius:4px;font-family:var(--mono);font-size:11px;font-weight:700;background:rgba(251,191,36,.15);border:1px solid rgba(251,191,36,.35);color:var(--amb)}
+nav#mobileTabBar{padding:0 20px;border-bottom:1px solid var(--ln);display:grid;grid-template-columns:repeat(3,1fr)}
+.tab-btn{padding:12px 4px;font-size:12px;font-weight:600;border-bottom:2px solid transparent;color:var(--sub);transition:.15s}
+.tab-btn:hover{color:#e4e4e7}
+.tab-btn.active{color:#fff;border-bottom-color:var(--acc)}
+#mainGrid{padding:20px;display:grid;grid-template-columns:1fr;gap:24px}
+#primaryCol,#secondaryCol{gap:24px;min-width:0}
+#appShell[data-tab="player"] #panel-queue,#appShell[data-tab="player"] #secondaryCol,#appShell[data-tab="queue"] #panel-player,#appShell[data-tab="queue"] #secondaryCol,#appShell[data-tab="signal"] #primaryCol{display:none}
+@media(min-width:768px){
+  #shellWrap{max-width:960px}
+  header.top{padding:20px 24px 14px}
+  nav#mobileTabBar{display:none!important}
+  #mainGrid{padding:24px;grid-template-columns:repeat(12,minmax(0,1fr));align-items:start;gap:24px}
+  #primaryCol,#secondaryCol{grid-column:span 6;display:flex!important}
+  #panel-player,#panel-queue,#panel-signal{display:flex!important}
+}
+#panel-player,#panel-signal{gap:20px}
+.slv-box{position:relative;width:256px;height:256px;margin:0 auto}
+.slv-svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
+.slv-card{position:relative;width:228px;height:228px;border-radius:26px;overflow:hidden;border:1px solid rgba(255,255,255,.15);box-shadow:0 24px 50px rgba(0,0,0,.65);background:radial-gradient(circle at 22% 24%,rgba(199,133,255,.42),transparent 52%),radial-gradient(circle at 80% 78%,rgba(74,222,128,.2),transparent 50%),linear-gradient(155deg,#271546 0%,#140f24 55%,#090710 100%);justify-content:space-between;padding:16px}
+#artworkImg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s}
+#artworkImg.loaded{opacity:1}
+.slv-bgs{position:relative;z-index:2;gap:8px}
+.s-bg{padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.04em;background:rgba(0,0,0,.55);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.s-bg.hr{border:1px solid rgba(252,211,77,.42);color:var(--amb)}
+.s-bg.fm{font-family:var(--mono);font-weight:600;border:1px solid rgba(255,255,255,.16);color:#e4e4e7;margin-left:auto}
+#artworkFallback{position:relative;z-index:2;gap:3px;transition:opacity .2s}
+#artworkFallback.hide{opacity:0;pointer-events:none}
+.fb-sub{font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:rgba(233,213,255,.8)}
+.fb-tt{font-size:19px;font-weight:700;line-height:1.25;color:#fff;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.trk-row{align-items:flex-start;gap:12px}
+.trk-tx{min-width:0;gap:4px}
+.trk-tt{margin:0;font-size:20px;font-weight:700;letter-spacing:-.015em;color:#fff}
+.trk-mt{margin:0;font-size:14px;color:var(--mut)}
+.fav{flex-shrink:0;width:40px;height:40px;border-radius:999px;border:1px solid var(--ln);background:rgba(255,255,255,.05);color:#71717a;transition:.15s}
+.fav:hover{color:#e4e4e7}
+.fav.on{background:rgba(168,85,247,.2);border-color:rgba(192,132,252,.45);color:var(--acc)}
+.wf-card{border-radius:18px;padding:12px 14px;gap:8px}
+#waveformBox{height:40px;gap:2.5px;cursor:pointer;user-select:none;-webkit-user-select:none;touch-action:none}
+.wf-bar{flex:1;border-radius:999px;background:rgba(255,255,255,.2);transition:background-color .12s}
+#waveformBox:hover .wf-bar:not(.p):not(.h){background:rgba(255,255,255,.32)}
+.wf-bar.p{background:var(--acc)}
+.wf-bar.h{background:var(--grn);box-shadow:0 0 8px rgba(74,222,128,.75)}
+.t-row{color:var(--sub)}
+.t-row .el{color:#fff}
+.t-row .rt{color:rgba(216,180,254,.9)}
+.dock{border-radius:999px;padding:10px 16px}
+.t-btn{width:42px;height:42px;border-radius:999px;color:rgba(255,255,255,.88);transition:.15s}
+.t-btn:hover{background:rgba(255,255,255,.1);color:#fff}
+.t-btn:active{transform:scale(.94)}
+.t-btn.mu{color:var(--sub)}
+.t-btn.on{color:var(--acc);background:rgba(168,85,247,.2)}
+.rpt{min-width:42px;height:40px;padding:0 8px;font-weight:700}
+.orb-btn{width:56px;height:56px;border-radius:999px;color:#fff}
+.vol-card{border-radius:18px;padding:12px 16px;gap:12px}
+.mu-btn{color:#d4d4d8;flex-shrink:0}
+.mu-btn:hover{color:#fff}
+.vol-m{flex:1;min-width:0}
+.ym-slider{-webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:999px;background:rgba(255,255,255,.15);outline:none;display:block}
+.ym-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:17px;height:17px;border-radius:50%;background:#fff;border:2px solid var(--acc2);box-shadow:0 2px 10px rgba(158,71,255,.55);cursor:pointer}
+.ym-slider::-moz-range-thumb{width:17px;height:17px;border-radius:50%;background:#fff;border:2px solid var(--acc2);box-shadow:0 2px 10px rgba(158,71,255,.55);cursor:pointer}
+.vol-lk{font-size:12px;font-weight:600;color:#e9d5ff;text-align:center}
+.vol-v{color:#e4e4e7;width:48px;text-align:right;flex-shrink:0}
+#panel-queue{gap:12px}
+.sec-hd{padding:0 4px}
+.sec-lb{margin:0;text-transform:uppercase;letter-spacing:.06em;color:var(--sub);font-weight:500}
+.clr-btn{font-size:12px;font-weight:600;color:var(--sub);transition:color .15s}
+.clr-btn:hover{color:var(--red)}
+#queueList{border-radius:18px;overflow:hidden}
+.q-row{padding:10px 14px;gap:12px;cursor:pointer;border-top:1px solid var(--dv);transition:background .15s}
+.q-row:first-child,.dac-opt:first-child{border-top:0}
+.q-row:hover,.dac-opt:hover{background:rgba(255,255,255,.045)}
+.q-row.on{background:rgba(168,85,247,.14)}
+.q-l{gap:12px;min-width:0}
+.q-ix{width:22px;text-align:center;flex-shrink:0;color:#71717a}
+.mtr{display:inline-flex;align-items:flex-end;gap:2px;height:14px}
+.m-b{width:2px;height:100%;border-radius:2px;background:var(--acc);transform-origin:bottom;animation:eq .85s ease-in-out infinite}
+.m-b:nth-child(2){animation-delay:.2s}
+.m-b:nth-child(3){animation-delay:.42s;background:var(--grn)}
+.m-b.paused{animation-play-state:paused;transform:scaleY(.32)}
+@keyframes eq{0%,100%{transform:scaleY(.32)}50%{transform:scaleY(1)}}
+.q-th{width:36px;height:36px;border-radius:8px;border:1px solid var(--ln);flex-shrink:0;overflow:hidden;background:linear-gradient(135deg,#4c1d95,#1e1b4b)}
+.q-th img{width:100%;height:100%;object-fit:cover;display:block}
+.q-in{min-width:0}
+.q-tt{font-size:12.5px;font-weight:600;color:#fff}
+.q-row.on .q-tt{color:var(--soft)}
+.q-sb{font-size:12px;color:var(--sub);margin-top:1px}
+.q-r{gap:8px;flex-shrink:0}
+.q-dur{color:var(--sub)}
+.q-del{width:28px;height:28px;border-radius:8px;color:var(--sub);font-size:15px;transition:.15s}
+.q-del:hover{background:rgba(255,255,255,.1);color:var(--red)}
+.q-empty{padding:28px 16px;text-align:center;font-size:13px;color:var(--sub)}
+.sig-hd{align-items:flex-end;gap:12px;padding:0 4px 12px;border-bottom:1px solid var(--ln)}
+.sig-k{text-transform:uppercase;letter-spacing:.06em;color:#d8b4fe}
+.sig-h{font-size:16px;font-weight:700;color:#fff;margin-top:2px}
+.sig-cw{text-align:right;flex-shrink:0}
+.sig-cr{font-family:var(--mono);font-size:16px;font-weight:700;color:var(--grn)}
+.sig-cs{color:var(--sub);margin-top:2px}
+.rail-w{padding:0 8px}
+.rail-l{position:relative;padding-left:28px;gap:20px}
+.rail-ln{position:absolute;left:7px;top:8px;bottom:8px;width:2px;border-radius:999px;opacity:.82}
+.rail-row{position:relative;align-items:baseline;gap:16px;padding-bottom:12px;border-bottom:1px solid var(--dv)}
+.rail-row.last{padding-bottom:0;border-bottom:0}
+.r-dot{position:absolute;left:-28px;top:3px;width:16px;height:16px;border-radius:999px;background:#150d24;border:2px solid var(--acc)}
+.r-dot.d2{border-color:#a855f7}
+.r-dot.d3{border-color:#7c8cff}
+.r-dot.d4{border-color:var(--grn);background:var(--grn);box-shadow:0 0 10px rgba(74,222,128,.65)}
+.r-lb{font-size:12px;font-weight:500;color:var(--sub);flex-shrink:0}
+.r-v{font-weight:600;color:#fff;text-align:right}
+.r-v.s{font-weight:400;color:#d4d4d8}
+.r-v.p{color:#e9d5ff}
+.r-v.g{font-family:var(--sans);color:#86efac}
+.sw-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.sw{padding:12px;border-radius:16px;border:1px solid var(--ln);background:rgba(255,255,255,.04);gap:8px;text-align:left;transition:.15s}
+.sw.on{background:var(--p16);border-color:rgba(192,132,252,.5)}
+.sw-n{font-size:12px;font-weight:600;color:#fff}
+.sw-d{font-size:11.5px;color:var(--sub);margin-top:2px}
+.sw-s{font-weight:700;color:#71717a;flex-shrink:0}
+.sw-s.bp{color:var(--grn)}
+.sw-s.hg{color:var(--amb)}
+.dsp-note{font-size:11.5px;color:var(--sub);padding:0 4px;margin-top:-10px}
+.dac-wrap{position:relative;gap:8px}
+.dac-btn{width:100%;border-radius:16px;padding:12px 14px;gap:12px;text-align:left;transition:border-color .15s}
+.dac-btn:hover{border-color:rgba(216,180,254,.35)}
+.dac-bt{min-width:0}
+.dac-bn{font-size:12.5px;font-weight:600;color:#fff}
+.dac-bm{font-family:var(--mono);font-size:11.5px;color:rgba(233,213,255,.75);margin-top:2px}
+.dac-ch{width:16px;height:16px;color:#d8b4fe;flex-shrink:0;transition:transform .2s}
+.dac-ch.open{transform:rotate(180deg)}
+#dacDropdownMenu{border-radius:16px;background:rgba(19,11,36,.96);border:1px solid rgba(216,180,254,.25);box-shadow:0 20px 50px rgba(0,0,0,.65);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);overflow:hidden}
+.dac-opt{width:100%;padding:12px 14px;gap:12px;text-align:left;border-top:1px solid var(--dv);transition:background .15s}
+.dac-opt.sel{background:var(--p16)}
+.dac-on{font-size:12.5px;font-weight:600;color:#d4d4d8}
+.dac-opt.sel .dac-on{color:#fff}
+.dac-om{font-family:var(--mono);font-size:11.5px;color:var(--sub);margin-top:2px}
+#toastBar{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:60;max-width:calc(100vw - 32px);padding:10px 16px;border-radius:16px;background:rgba(24,14,46,.92);border:1px solid rgba(192,132,252,.42);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 14px 36px rgba(0,0,0,.55);font-size:12.5px;color:#f3e8ff;text-align:center;pointer-events:none}
+.pulse{animation:pr .9s ease}
+@keyframes pr{0%{box-shadow:0 0 0 0 rgba(199,133,255,.55)}100%{box-shadow:0 0 0 14px rgba(199,133,255,0)}}
+</style>
+</head>
+<body>
+<div id="bootView" class="stage fc"><div class="boot-box col"><img src="/api/logo.png" alt="YM Pro Logo" class="logo-lg lg-fb"/><div class="wm"><span class="b-nm">YM Pro</span><span class="b-tg">REMOTE</span></div><div id="bootStatus" class="auth-sub">Connecting to Mac&hellip;</div></div></div>
+<div id="authView" class="stage fc hidden"><form id="pairForm" class="ym-glass auth-card col" autocomplete="off"><div class="auth-hd col"><img src="/api/logo.png" alt="YM Pro Logo" class="logo-lg lg-fb"/><div><div class="auth-tt">Pair YM Pro Remote</div><div id="authSubtitle" class="auth-sub">Enter the 6-digit PIN shown in YM Pro on your Mac.</div></div></div><div id="pinWrap" class="pin-wrap" aria-label="6-digit pairing PIN"><div class="pin-c fc"></div><div class="pin-c fc"></div><div class="pin-c fc"></div><div class="pin-c fc"></div><div class="pin-c fc"></div><div class="pin-c fc"></div><input id="pinInput" class="pin-in" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" aria-label="6-digit PIN"/></div><div id="authAlert" class="auth-err hidden"></div><button id="pairSubmitBtn" type="submit" class="ym-orb auth-btn" disabled>Pair Device</button><div class="auth-ft">Open YM Pro &rarr; Settings &rarr; Remote to view the live PIN or scan the QR code.</div></form></div>
+<div id="appShell" class="hidden" data-tab="player"><div id="shellWrap" class="col">
+<header class="top col">
+<div class="row1 fb"><div class="b-grp fx"><img src="/api/logo.png" alt="YM Pro Logo" class="logo lg-fb"/><div class="wm"><span class="b-nm">YM Pro</span><span class="b-tg">REMOTE</span></div></div><div class="top-act fx"><span id="statusModePill" class="pill bp"><svg width="14" height="14" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2l2.39 2.42 3.38-.49.5 3.38L21.6 9l-1.55 3.03L21.6 15l-3.33 1.69-.5 3.38-3.38-.49L12 22l-2.39-2.42-3.38.49-.5-3.38L2.4 15l1.55-3.03L2.4 9l3.33-1.69.5-3.38 3.38.49L12 2zm-1.1 13.2l6.15-6.15-1.4-1.42-4.75 4.74-2.15-2.14-1.41 1.41 3.56 3.56z"/></svg><span id="statusModeText">Bit-Perfect</span></span><button id="connBtn" type="button" class="c-btn fc" title="LAN Session Protected"><svg id="connIcon" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg></button></div></div>
+<button id="headerDacBtn" type="button" class="dac-bar fb"><div class="dac-l fx"><svg width="14" height="14" fill="#d8b4fe" viewBox="0 0 24 24" style="flex-shrink:0"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 15c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-4c.83 0 1.5-.67 1.5-1.5S12.83 5 12 5s-1.5.67-1.5 1.5S11.17 8 12 8z"/></svg><span id="headerDacName" class="dac-nm trunc">System Output</span></div><div class="dac-r fx"><span id="headerRateText" class="dac-rt">Standby</span><span id="hogChip" class="hog hidden">HOG</span></div></button>
+</header>
+<nav id="mobileTabBar"><button id="tab-player" type="button" class="tab-btn active" data-tab-target="player">Player</button><button id="tab-queue" type="button" class="tab-btn" data-tab-target="queue">Queue (0)</button><button id="tab-signal" type="button" class="tab-btn" data-tab-target="signal">Signal Path</button></nav>
+<main id="mainGrid">
+<div id="primaryCol" class="col">
+<section id="panel-player" class="col">
+<div class="slv-box fc"><svg class="slv-svg" viewBox="0 0 260 260"><defs><linearGradient id="grooveGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#c785ff"/><stop offset="65%" stop-color="#9e47ff"/><stop offset="100%" stop-color="#4ade80"/></linearGradient></defs><rect x="7" y="7" width="246" height="246" rx="34" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="2"/><rect id="sleeveProgressArc" x="7" y="7" width="246" height="246" rx="34" fill="none" stroke="url(#grooveGrad)" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="926" stroke-dashoffset="926"/></svg><div class="slv-card col"><img id="artworkImg" alt="Album Artwork"/><div class="slv-bgs fb"><span id="hiResBadge" class="s-bg hr hidden">HI-RES</span><span id="artFormatPill" class="s-bg fm">IDLE</span></div><div id="artworkFallback" class="col"><div id="fallbackSub" class="fb-sub">YM Pro</div><div id="fallbackTitle" class="fb-tt">Ready for Playback</div></div></div></div>
+<div class="trk-row fb"><div class="trk-tx col"><h2 id="trackTitle" class="trk-tt trunc">Nothing Playing</h2><p id="trackMeta" class="trk-mt trunc">Select a track in YM Pro</p></div><button id="favBtn" type="button" class="fav fc" title="Favorite"><svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button></div>
+<div class="ym-glass wf-card col"><div id="waveformBox" class="fx" title="Tap or scrub waveform"></div><div class="t-row fb m12 tabnum"><span id="timeElapsed" class="el">0:00</span><span id="ratioCaption" class="rt">Standby</span><span id="timeTotal">0:00</span></div></div>
+<div class="ym-glass dock fb">
+<button id="shuffleBtn" type="button" class="t-btn fc mu" title="Shuffle"><svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></button>
+<button id="prevBtn" type="button" class="t-btn fc" title="Previous"><svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+<button id="playOrb" type="button" class="ym-orb orb-btn fc" title="Play / Pause"><svg id="playGlyph" width="24" height="24" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+<button id="nextBtn" type="button" class="t-btn fc" title="Next"><svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
+<button id="repeatBtn" type="button" class="t-btn fc rpt m12 mu" title="Repeat">OFF</button>
+</div>
+<div class="ym-glass vol-card fx"><button id="muteBtn" type="button" class="mu-btn fc" title="Mute"><svg id="muteIcon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 010 7.07"/></svg></button><div class="vol-m"><input id="volumeSlider" type="range" min="0" max="100" value="75" class="ym-slider" aria-label="Volume"/><div id="volumeLockLabel" class="vol-lk hidden">Volume Locked · Hardware DAC Controlled</div></div><span id="volumeVal" class="vol-v m12 tabnum">75%</span></div>
+</section>
+<section id="panel-queue" class="col"><div class="sec-hd fb"><h3 class="sec-lb m12">Up Next Queue</h3><button id="clearQueueBtn" type="button" class="clr-btn">Clear Queue</button></div><div id="queueList" class="ym-glass"></div></section>
+</div>
+<div id="secondaryCol" class="col">
+<section id="panel-signal" class="col">
+<div class="sig-hd fb"><div style="min-width:0"><div class="sig-k m12">CoreAudio HAL</div><div id="signalHeadline" class="sig-h trunc">Signal Path Idle</div></div><div class="sig-cw"><div id="signalClockRate" class="sig-cr tabnum">&ndash;</div><div id="signalClockSub" class="sig-cs m12">Standby</div></div></div>
+<div class="rail-w"><div class="rail-l col"><div class="ym-rail rail-ln"></div>
+<div class="rail-row fb"><span class="r-dot"></span><span class="r-lb">Source Format</span><span id="spSource" class="r-v m12">No track playing</span></div>
+<div class="rail-row fb"><span class="r-dot d2"></span><span class="r-lb">EQ &amp; DSP</span><span id="spDsp" class="r-v m12 s">Bypassed (Bit-Transparent)</span></div>
+<div class="rail-row fb"><span class="r-dot d3"></span><span class="r-lb">Sample Clock</span><span id="spClock" class="r-v m12 p">Standby</span></div>
+<div class="rail-row last fb"><span class="r-dot d4"></span><span class="r-lb">Output DAC</span><span id="spEndpointLabel" class="r-v m12 g">System Output</span></div>
+</div></div>
+<div class="sw-grid">
+<button id="cardBpBtn" type="button" class="sw fb"><div><div class="sw-n">Bit-Perfect</div><div class="sw-d">Direct HAL 1:1</div></div><span id="bpSwitchState" class="sw-s m12">OFF</span></button>
+<button id="cardHogBtn" type="button" class="sw fb"><div><div class="sw-n">Hog Mode</div><div class="sw-d">Exclusive DAC</div></div><span id="hogSwitchState" class="sw-s m12">OFF</span></button>
+</div>
+<div id="dspLockNote" class="dsp-note hidden">Bit-Perfect &amp; Hog Mode are disabled while EQ or Crossfeed is active.</div>
+<div class="dac-wrap col" id="dacDropdownWrap"><div class="sec-lb m12" style="padding:0 4px">Output Hardware</div><button id="dacDropdownBtn" type="button" aria-expanded="false" class="ym-glass dac-btn fb"><div class="dac-bt"><div id="dacTriggerName" class="dac-bn trunc">System Output</div><div id="dacTriggerMeta" class="dac-bm trunc">CoreAudio Output</div></div><svg id="dacChevron" class="dac-ch" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg></button><div id="dacDropdownMenu" class="hidden"><div id="dacList"></div></div></div>
+</section>
+</div>
+</main>
+</div></div>
+<div id="toastBar" class="hidden" role="status" aria-live="polite"></div>
+<script>
+(()=>{
+const N=48,ARC=926,DEF=Array.from({length:N},(_,i)=>20+Math.round(48*Math.abs(Math.sin(i*.4+.6)*Math.cos(i*.17))));
+const SP='<path d="M8 5v14l11-7z"/>',SA='<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',SL='<path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>',SW='<path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>',SV='<path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 010 7.07"/>',SM='<path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6"/>';
+const $=id=>document.getElementById(id),tx=(id,v)=>{$(id).textContent=v;},tg=(id,c,b)=>$(id).classList.toggle(c,b),on=(el,ev,fn)=>el.addEventListener(ev,fn),clp=(v,a,b)=>Math.max(a,Math.min(b,v)),mk=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e;};
+let ws=null,rcT=null,rcN=0,auth=false,conn=false,snap=null,dacO=false,tT=null,rlT=null,rlU=0,pBusy=false,aEl=0,aDu=0,aMs=0,sc=false,sF=0,raf=null,lS=-1,lH=-2,lPk="",aSrc="",dV=false,vT=null,lVA=0;
+const wf=$("waveformBox"),bars=[];for(let i=0;i<N;i++){const d=mk("div","wf-bar");d.style.height=`${DEF[i]}%`;wf.appendChild(d);bars.push(d);}
+document.querySelectorAll(".lg-fb").forEach(i=>on(i,"error",()=>{i.style.visibility="hidden";}));
+const fmt=s=>{if(!Number.isFinite(s)||s<0)return"0:00";const t=Math.floor(s);return`${Math.floor(t/60)}:${String(t%60).padStart(2,"0")}`;};
+const khz=h=>{if(!h||h<=0)return"";const k=h/1000;return Math.abs(k-Math.round(k))<.01?`${Math.round(k)}kHz`:`${k.toFixed(1)}kHz`;};
+const sArt=u=>typeof u==="string"&&u.startsWith("/api/artwork/")?u:"";
+const toast=m=>{tx("toastBar",m);tg("toastBar","hidden",false);clearTimeout(tT);tT=setTimeout(()=>tg("toastBar","hidden",true),2800);};
+const view=v=>{tg("bootView","hidden",v!=="boot");tg("authView","hidden",v!=="auth");tg("appShell","hidden",v!=="app");};
+const tab=t=>{$("appShell").dataset.tab=t;document.querySelectorAll(".tab-btn").forEach(b=>b.classList.toggle("active",b.dataset.tabTarget===t));};
+const send=(a,p)=>{if(!ws||ws.readyState!==WebSocket.OPEN){toast("Reconnecting to YM Pro\u2026");return false;}ws.send(JSON.stringify(Object.assign({type:"command",action:a},p||{})));return true;};
+const sendHw=(a,p)=>snap&&snap.allowHardwareControl===false?(toast("Hardware DAC disabled"),false):send(a,p);
+const peaks=p=>{const a=Array.isArray(p)&&p.length===N?p:DEF,k=a.join(",");if(k===lPk)return;lPk=k;for(let i=0;i<N;i++)bars[i].style.height=`${clp(Number(a[i])||16,12,100)}%`;};
+function drawP(el,du){
+  const d=du>0?du:0,f=d>0?clp(el/d,0,1):0,s=Math.floor(d>0?clp(el,0,d):0);
+  if(s!==lS){lS=s;tx("timeElapsed",fmt(s));}
+  $("sleeveProgressArc").setAttribute("stroke-dashoffset",String(Math.round(ARC*(1-f))));
+  const h=d>0?Math.min(N-1,Math.floor(f*N)):-1;
+  if(h!==lH){lH=h;for(let i=0;i<N;i++)bars[i].className=h<0?"wf-bar":(i===h?"wf-bar h":(i<h?"wf-bar p":"wf-bar"));}
+}
+const stopRaf=()=>{if(raf!==null){cancelAnimationFrame(raf);raf=null;}};
+const tick=()=>{raf=null;if(sc){drawP(sF*aDu,aDu);return;}if(!snap||!snap.isPlaying||aDu<=0)return;drawP(clp(aEl+(performance.now()-aMs)/1000,0,aDu),aDu);raf=requestAnimationFrame(tick);};
+const syncRaf=()=>{if(snap&&snap.isPlaying&&aDu>0&&!sc){if(raf===null)raf=requestAnimationFrame(tick);}else{stopRaf();drawP(sc?sF*aDu:aEl,aDu);}};
+const pF=x=>{const r=wf.getBoundingClientRect();return r.width>0?clp((x-r.left)/r.width,0,1):0;};
+on(wf,"pointerdown",e=>{if(!snap||!snap.currentTrack||aDu<=0)return;e.preventDefault();wf.setPointerCapture(e.pointerId);sc=true;sF=pF(e.clientX);syncRaf();});
+on(wf,"pointermove",e=>{if(sc){sF=pF(e.clientX);drawP(sF*aDu,aDu);}});
+const endSc=(e,c)=>{if(!sc)return;if(c){sF=pF(e.clientX);aEl=sF*aDu;aMs=performance.now();send("seek",{fraction:sF});}sc=false;syncRaf();};
+on(wf,"pointerup",e=>endSc(e,true));on(wf,"pointercancel",e=>endSc(e,false));
+const dacMenu=()=>{$("dacDropdownBtn").setAttribute("aria-expanded",String(dacO));tg("dacDropdownMenu","hidden",!dacO);tg("dacChevron","open",dacO);};
+const rConn=()=>{const b=$("connBtn");b.classList.toggle("rc",!conn);b.title=conn?(snap&&snap.hostName?`Connected to ${snap.hostName} \u00b7 LAN Session Protected`:"LAN Session Protected"):"Reconnecting to YM Pro\u2026";$("connIcon").innerHTML=conn?SL:SW;};
+function render(s){
+  snap=s;const sp=s.signalPath||{},tr=s.currentTrack||null,devs=Array.isArray(s.devices)?s.devices:[],q=Array.isArray(s.queue)?s.queue:[];
+  rConn();
+  const pl=$("statusModePill"),pt=!tr?["pill id","Standby"]:(sp.ratioBadge&&sp.ratioBadge!=="1:1"&&String(sp.qualityTitle||"").toLowerCase().includes("downsampl")?["pill dn","Downsampled"]:(sp.dspActive?["pill dsp","DSP Active"]:(sp.isBitPerfect?["pill bp","Bit-Perfect"]:["pill ls","Lossless"])));
+  pl.className=pt[0];tx("statusModeText",pt[1]);
+  tx("headerDacName",sp.deviceName||"System Output");
+  if(tr){const r=khz(tr.sampleRateHz),p=[];if(tr.bitDepth>0)p.push(`${tr.bitDepth}-bit`);if(r)p.push(r);tx("headerRateText",p.join(" \u00b7 ")||(tr.formatLabel||"Lossless"));}
+  else tx("headerRateText",sp.clockRateLabel&&sp.clockRateLabel!=="\u2013"?sp.clockRateLabel:"Standby");
+  tg("hogChip","hidden",!sp.isHogMode);tx("tab-queue",`Queue (${q.length})`);
+  const img=$("artworkImg"),fb=$("artworkFallback"),u=tr?sArt(tr.artworkURL):"";
+  if(u){if(aSrc!==u){aSrc=u;img.classList.remove("loaded");fb.classList.remove("hide");img.onload=()=>{if(aSrc===u){img.classList.add("loaded");fb.classList.add("hide");}};img.onerror=()=>{if(aSrc===u){img.classList.remove("loaded");fb.classList.remove("hide");}};img.src=u;}}
+  else{aSrc="";img.removeAttribute("src");img.classList.remove("loaded");fb.classList.remove("hide");}
+  tg("hiResBadge","hidden",!(tr&&tr.isHiRes));tx("artFormatPill",tr&&tr.formatLabel?tr.formatLabel:"IDLE");
+  tx("fallbackSub",tr?(tr.artist||"YM Pro"):"YM Pro");tx("fallbackTitle",tr?(tr.album||tr.title||"Now Playing"):"Ready for Playback");
+  tx("trackTitle",tr?(tr.title||"Unknown Title"):"Nothing Playing");
+  tx("trackMeta",tr?([tr.artist,tr.album].filter(Boolean).join(" \u00b7 ")||"Unknown Artist"):"Select a track in YM Pro");
+  tg("favBtn","on",Boolean(tr&&tr.isFavorite));$("favBtn").disabled=!tr;
+  peaks(tr?tr.waveformPeaks:null);
+  aDu=Number(s.durationSeconds||(tr&&tr.durationSeconds)||0);
+  aEl=Number(s.elapsedSeconds||(aDu>0&&typeof s.progress==="number"?s.progress*aDu:0));
+  aMs=performance.now();lS=-1;lH=-2;tx("timeTotal",fmt(aDu));
+  tx("ratioCaption",!tr?"Standby":(sp.isBitPerfect&&!sp.dspActive?"1:1 Native HAL":(sp.ratioBadge&&sp.ratioBadge!=="1:1"?`${sp.ratioBadge} Downsampled`:(sp.dspActive?"32-bit Float DSP":"System Mixer"))));
+  syncRaf();
+  $("playGlyph").innerHTML=s.isPlaying?SA:SP;tg("playOrb","buf",Boolean(s.isBuffering));
+  $("shuffleBtn").className="t-btn fc "+(s.isShuffled?"on":"mu");
+  const rb=$("repeatBtn"),rm=s.repeatMode||"off";rb.textContent=rm==="one"?"1":(rm==="all"?"ALL":"OFF");rb.className="t-btn fc rpt m12 "+(rm!=="off"?"on":"mu");
+  const lk=Boolean(s.isVolumeLocked),pct=clp(Math.round((Number(s.volume)||0)*100),0,100);
+  tg("volumeSlider","hidden",lk);tg("volumeLockLabel","hidden",!lk);tx("volumeVal",lk?"LOCKED":`${pct}%`);
+  $("muteIcon").innerHTML=!lk&&pct===0?SM:SV;if(!dV)$("volumeSlider").value=String(pct);
+  tx("signalHeadline",sp.qualityTitle||"Signal Path Idle");tx("signalClockRate",sp.clockRateLabel||"\u2013");
+  tx("signalClockSub",tr&&tr.bitDepth>0?(sp.ratioBadge?`${tr.bitDepth}-bit \u00b7 ${sp.ratioBadge}`:`${tr.bitDepth}-bit`):(sp.ratioBadge||(tr?"Lossless":"Standby")));
+  tx("spSource",sp.sourceFormat||"No track playing");tx("spDsp",sp.dspSummary||"Bypassed (Bit-Transparent)");
+  const hs=sp.halRateSummary||"Standby";tx("spClock",sp.ratioBadge&&!hs.includes(sp.ratioBadge)?`${hs} (${sp.ratioBadge})`:hs);
+  tx("spEndpointLabel",sp.deviceName||"System Output");
+  const bp=Boolean(sp.isBitPerfect),hg=Boolean(sp.isHogMode);
+  $("cardBpBtn").className="sw fb"+(bp?" on":"");tx("bpSwitchState",bp?"ON":"OFF");$("bpSwitchState").className="sw-s m12"+(bp?" bp":"");
+  $("cardHogBtn").className="sw fb"+(hg?" on":"");tx("hogSwitchState",hg?"ON":"OFF");$("hogSwitchState").className="sw-s m12"+(hg?" hg":"");
+  tg("dspLockNote","hidden",!sp.dspActive);
+  const sel=devs.find(d=>d.isSelected)||devs.find(d=>d.uid===sp.deviceUID)||null;
+  tx("dacTriggerName",sel?sel.name:(sp.deviceName||"System Output"));
+  tx("dacTriggerMeta",sel?(sel.meta||"CoreAudio Output"):"CoreAudio Output");
+  drawDacs(devs,sel?sel.uid:sp.deviceUID);drawQ(q,Number.isInteger(s.queueIndex)?s.queueIndex:-1,Boolean(s.isPlaying));
+}
+function drawDacs(devs,uid){
+  const dl=$("dacList");dl.innerHTML="";
+  if(!devs.length){const e=mk("div","dac-opt");e.appendChild(mk("div","dac-om","No audio output devices reported"));dl.appendChild(e);return;}
+  devs.forEach(d=>{
+    const sel=Boolean(d.isSelected)||(uid&&d.uid===uid),b=mk("button","dac-opt fb"+(sel?" sel":""));b.type="button";
+    on(b,"click",()=>{dacO=false;dacMenu();sendHw("setOutputDevice",{uid:d.uid});});
+    const l=mk("div");l.style.minWidth="0";l.appendChild(mk("div","dac-on trunc",d.name||"Audio Device"));l.appendChild(mk("div","dac-om trunc",d.meta||(d.isDefault?"Follow macOS Route":"CoreAudio Output")));b.appendChild(l);
+    if(sel)b.insertAdjacentHTML("beforeend",'<svg width="16" height="16" fill="none" stroke="#c785ff" stroke-width="2.5" viewBox="0 0 24 24" style="flex-shrink:0"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>');
+    dl.appendChild(b);
+  });
+}
+function drawQ(q,qI,pl){
+  const ql=$("queueList");ql.innerHTML="";
+  if(!q.length){ql.appendChild(mk("div","q-empty","Queue is empty"));return;}
+  q.forEach((it,i)=>{
+    const act=i===qI,row=mk("div","q-row fb"+(act?" on":""));on(row,"click",()=>send("jumpToQueueIndex",{index:i}));
+    const l=mk("div","q-l fx"),ix=mk("div","q-ix m12");
+    if(act){const m=mk("div","mtr");for(let b=0;b<3;b++)m.appendChild(mk("span","m-b"+(pl?"":" paused")));ix.appendChild(m);}else ix.textContent=String(i+1);
+    l.appendChild(ix);
+    const th=mk("div","q-th"),a=sArt(it.artworkURL);if(a){const im=mk("img");im.loading="lazy";im.alt="";im.src=a;on(im,"error",()=>im.remove());th.appendChild(im);}l.appendChild(th);
+    const inf=mk("div","q-in");inf.appendChild(mk("div","q-tt trunc",it.title||"Unknown Title"));
+    const sp=[it.formatLabel,it.sampleRateLabel].filter(Boolean).join(" ");inf.appendChild(mk("div","q-sb trunc",[it.artist,sp].filter(Boolean).join(" \u00b7 ")));
+    l.appendChild(inf);row.appendChild(l);
+    const r=mk("div","q-r fx");r.appendChild(mk("span","q-dur m12 tabnum",fmt(it.durationSeconds)));
+    const dl=mk("button","q-del fc","\u00d7");dl.type="button";dl.title="Remove";on(dl,"click",e=>{e.stopPropagation();send("removeQueueItem",{id:it.id});});
+    r.appendChild(dl);row.appendChild(r);ql.appendChild(row);
+  });
+}
+document.querySelectorAll(".tab-btn").forEach(b=>on(b,"click",()=>tab(b.dataset.tabTarget)));
+on($("headerDacBtn"),"click",()=>{if(window.innerWidth<768)tab("signal");else{const p=$("panel-signal");p.classList.remove("pulse");void p.offsetWidth;p.classList.add("pulse");}});
+on($("connBtn"),"click",()=>{if(conn)toast(`LAN Paired${snap&&snap.hostName?` (${snap.hostName})`:""} \u00b7 Session Protected`);else{toast("Reconnecting to YM Pro\u2026");sched(0);}});
+on($("favBtn"),"click",()=>send("toggleFavorite"));
+on($("shuffleBtn"),"click",()=>send("setShuffle",{enabled:!(snap&&snap.isShuffled)}));
+on($("prevBtn"),"click",()=>send("previous"));
+on($("playOrb"),"click",()=>send("togglePlay"));
+on($("nextBtn"),"click",()=>send("next"));
+on($("repeatBtn"),"click",()=>send("cycleRepeat"));
+on($("clearQueueBtn"),"click",()=>send("clearQueue"));
+on($("muteBtn"),"click",()=>{if(snap&&snap.allowHardwareControl===false){toast("Hardware DAC disabled");return;}if(snap&&snap.isVolumeLocked){toast("Volume locked in Bit-Perfect mode");return;}send("toggleMute");});
+on($("volumeSlider"),"input",e=>{
+  if(snap&&snap.allowHardwareControl===false){e.target.value=String(clp(Math.round((Number(snap.volume)||0)*100),0,100));toast("Hardware DAC disabled");return;}
+  dV=true;clearTimeout(vT);const p=clp(Number(e.target.value)||0,0,100);tx("volumeVal",`${p}%`);$("muteIcon").innerHTML=p===0?SM:SV;
+  const now=performance.now();if(now-lVA>=75){lVA=now;send("setVolume",{value:p/100});}
+});
+on($("volumeSlider"),"change",e=>{if(snap&&snap.allowHardwareControl===false)return;const p=clp(Number(e.target.value)||0,0,100);lVA=performance.now();send("setVolume",{value:p/100});vT=setTimeout(()=>{dV=false;},260);});
+on($("cardBpBtn"),"click",()=>{if(snap&&snap.signalPath&&snap.signalPath.dspActive){toast("Disabled while EQ or Crossfeed is active");return;}sendHw("setBitPerfect",{enabled:!(snap&&snap.signalPath&&snap.signalPath.isBitPerfect)});});
+on($("cardHogBtn"),"click",()=>{if(snap&&snap.signalPath&&snap.signalPath.dspActive){toast("Disabled while EQ or Crossfeed is active");return;}sendHw("setHogMode",{enabled:!(snap&&snap.signalPath&&snap.signalPath.isHogMode)});});
+on($("dacDropdownBtn"),"click",e=>{e.stopPropagation();dacO=!dacO;dacMenu();});
+on(document,"click",e=>{const w=$("dacDropdownWrap");if(dacO&&w&&!w.contains(e.target)){dacO=false;dacMenu();}});
+on(document,"keydown",e=>{if(e.key==="Escape"&&dacO){dacO=false;dacMenu();}});
+
+const pIn=$("pinInput"),pCs=Array.from(document.querySelectorAll(".pin-c")),PIN_MSG="Enter the 6-digit PIN shown in YM Pro on your Mac.",REV_MSG="Session revoked or expired. Enter PIN or scan QR to pair.";
+function syncPin(){
+  const v=pIn.value.replace(/\D/g,"").slice(0,6);if(pIn.value!==v)pIn.value=v;
+  const f=document.activeElement===pIn;
+  pCs.forEach((c,i)=>{const ch=v[i]||"";c.textContent=ch;c.classList.toggle("on",Boolean(ch));c.classList.toggle("cur",f&&i===Math.min(v.length,5));});
+  $("pairSubmitBtn").disabled=pBusy||Date.now()<rlU||v.length!==6;
+}
+on(pIn,"input",syncPin);on(pIn,"focus",syncPin);on(pIn,"blur",syncPin);on($("pinWrap"),"click",()=>pIn.focus());
+const clrErr=()=>{tx("authAlert","");$("authAlert").className="auth-err hidden";};
+const showErr=(m,r)=>{tx("authAlert",m);$("authAlert").className="auth-err"+(r?" rl":"");};
+function startRL(secs){
+  rlU=Date.now()+Math.max(1,Math.ceil(Number(secs)||60))*1000;clearInterval(rlT);
+  const t=()=>{const r=Math.ceil((rlU-Date.now())/1000);if(r<=0){clearInterval(rlT);rlT=null;rlU=0;clrErr();syncPin();return;}showErr(`Too many failed attempts \u00b7 Try again in ${r}s`,true);syncPin();};
+  t();rlT=setInterval(t,1000);
+}
+async function postPair(body){
+  pBusy=true;tx("pairSubmitBtn","Pairing\u2026");syncPin();clrErr();
+  try{
+    const res=await fetch("/api/pair",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-YMPro-Client":"1"},body:JSON.stringify(body)});
+    let d={};try{d=await res.json();}catch(_){}
+    if(res.ok){pIn.value="";syncPin();tx("authSubtitle","Paired! Connecting live session\u2026");connWS();return true;}
+    if(res.status===429){const h=parseInt(res.headers.get("Retry-After")||"",10);startRL(d.retryAfterSeconds??d.retryAfter??(Number.isFinite(h)?h:60));return false;}
+    showErr(d.message||d.error||"Invalid or expired pairing code. Check YM Pro on your Mac.",false);
+    if(body.pin){pIn.value="";syncPin();pIn.focus();}
+    return false;
+  }catch(_){showErr("Could not reach YM Pro on Mac. Check Wi-Fi and try again.",false);return false;}
+  finally{pBusy=false;tx("pairSubmitBtn","Pair Device");syncPin();}
+}
+on($("pairForm"),"submit",async e=>{e.preventDefault();const p=pIn.value.replace(/\D/g,"");if(p.length===6&&!pBusy&&Date.now()>=rlU)await postPair({pin:p});});
+function kick(m){clearTimeout(rcT);rcT=null;if(ws){try{ws.close();}catch(_){}ws=null;}auth=false;conn=false;snap=null;stopRaf();view("auth");tx("authSubtitle",PIN_MSG);if(m)showErr(m,false);syncPin();}
+function sched(ov){clearTimeout(rcT);if(!auth)return;const d=typeof ov==="number"?ov:Math.min(15000,1000*Math.pow(2,rcN))+Math.floor(Math.random()*350);rcT=setTimeout(()=>{rcN+=1;connWS();},d);}
+const probe=async()=>{try{return(await fetch("/",{cache:"no-store",credentials:"same-origin"})).ok;}catch(_){return false;}};
+function connWS(){
+  clearTimeout(rcT);if(ws&&(ws.readyState===WebSocket.OPEN||ws.readyState===WebSocket.CONNECTING)){try{ws.close();}catch(_){}}
+  const s=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");ws=s;let op=false;
+  on(s,"open",()=>{if(ws!==s)return;op=true;conn=true;rcN=0;rConn();});
+  on(s,"message",ev=>{
+    if(ws!==s)return;let m;try{m=JSON.parse(ev.data);}catch(_){return;}if(!m||typeof m!=="object")return;
+    if(m.type==="state"){auth=true;conn=true;view("app");render(m.snapshot||m);}
+    else if(m.type==="progress"){
+      if(!snap)return;snap.isPlaying=Boolean(m.isPlaying);
+      if(typeof m.durationSeconds==="number")aDu=m.durationSeconds;
+      if(typeof m.elapsedSeconds==="number")aEl=m.elapsedSeconds;else if(typeof m.progress==="number"&&aDu>0)aEl=m.progress*aDu;
+      aMs=performance.now();$("playGlyph").innerHTML=snap.isPlaying?SA:SP;document.querySelectorAll(".m-b").forEach(b=>b.classList.toggle("paused",!snap.isPlaying));syncRaf();
+    }else if(m.type==="error"){
+      const c=String(m.code||"").toLowerCase();
+      if(c==="unauthorized"||c==="unauthenticated"||c==="session_expired"){kick(m.message||"Session expired. Please pair again.");return;}
+      toast(m.message||"Remote command failed");
+    }
+  });
+  on(s,"close",async ev=>{
+    if(ws!==s)return;conn=false;rConn();
+    if(ev.code===1008||ev.code===4001){kick(REV_MSG);return;}
+    if(!auth){const ok=await probe();view("auth");if(!ok)showErr("Cannot reach YM Pro on Mac. Ensure Remote Control is enabled.",false);syncPin();return;}
+    if(!op&&await probe()){kick(REV_MSG);return;}
+    sched();
+  });
+}
+on(document,"visibilitychange",()=>{if(document.visibilityState==="visible"&&auth&&(!ws||ws.readyState===WebSocket.CLOSED)){rcN=0;connWS();}});
+on(window,"online",()=>{if(auth&&(!ws||ws.readyState===WebSocket.CLOSED)){rcN=0;connWS();}});
+(async()=>{
+  const m=(window.location.hash||"").match(/#(?:.*&)?pair=([^&]+)/);
+  if(m&&m[1]){const t=decodeURIComponent(m[1]);try{history.replaceState(null,"","/");}catch(_){}view("auth");tx("authSubtitle","Verifying QR pairing token\u2026");if(!await postPair({token:t}))tx("authSubtitle",PIN_MSG);return;}
+  view("boot");connWS();
+})();
+})();
+</script>
+</body>
+</html>
