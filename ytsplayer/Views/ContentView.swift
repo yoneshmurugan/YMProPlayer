@@ -633,10 +633,17 @@ private struct SidebarSupportButton: View {
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                    #if DIRECT_DISTRIBUTION
+                    Text("Free forever · GitHub Sponsors")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(.primary.opacity(0.72))
+                        .lineLimit(1)
+                    #else
                     Text(tipJar.totalTipsCount > 0 ? "Active Supporter · Free forever" : "Free forever · Tip jar")
                         .font(.system(size: 10, weight: .medium, design: .rounded))
                         .foregroundStyle(.primary.opacity(0.72))
                         .lineLimit(1)
+                    #endif
                 }
 
                 Spacer(minLength: 4)

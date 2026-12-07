@@ -6,6 +6,10 @@ options:
   xcodeVersion: "16.0"
   generateEmptyDirectories: true
   createIntermediateGroups: true
+configs:
+  Debug: debug
+  Release: release
+  Direct: release
 
 packages:
   GRDB:
@@ -89,6 +93,8 @@ targets:
         SWIFT_OPTIMIZATION_LEVEL: -Onone
         GCC_OPTIMIZATION_LEVEL: "0"
         DEBUG_INFORMATION_FORMAT: dwarf
+      Direct:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIRECT_DISTRIBUTION"
     entitlements:
       path: ytsplayer/ytsplayer.entitlements
       properties:
@@ -173,6 +179,8 @@ targets:
           - /opt/homebrew/include
           - ytsplayer/Engine
         SWIFT_VERSION: "6.0"
+      Direct:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIRECT_DISTRIBUTION"
     dependencies:
       - target: YM Pro
       - package: GRDB

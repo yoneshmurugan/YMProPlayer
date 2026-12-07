@@ -17,6 +17,23 @@ struct TipTierDescriptor: Identifiable, Equatable {
     let fallbackSubtitle: String
 }
 
+#if DIRECT_DISTRIBUTION
+struct DirectSponsorTierDescriptor: Identifiable, Equatable {
+    let id: String
+    let icon: String
+    let title: String
+    let amountLabel: String
+    let subtitle: String
+    let isFeatured: Bool
+}
+
+enum GitHubUpdateCheckResult: Equatable {
+    case upToDate(version: String)
+    case updateAvailable(version: String, url: URL)
+    case failed(message: String)
+}
+#endif
+
 @MainActor
 final class TipJarManager: ObservableObject {
     static let shared = TipJarManager()
@@ -49,9 +66,104 @@ final class TipJarManager: ObservableObject {
     ]
 
     #if DIRECT_DISTRIBUTION
-    /// Only compiled for direct notarized GitHub DMG builds; omitted from Mac App Store builds per Guideline 3.1.1.
+    /// Only compiled for direct GitHub release builds; omitted from Mac App Store builds per Guideline 3.1.1.
     static let directSponsorURL = URL(string: "https://github.com/sponsors/yoneshmurugan")!
+    static let directRepoURL = URL(string: "https://github.com/yoneshmurugan/YMProPlayer")!
+    static let directLatestReleaseURL = URL(string: "https://github.com/yoneshmurugan/YMProPlayer/releases/latest")!
+    static let directLatestReleaseAPIEndpoint = URL(string: "https://api.github.com/repos/yoneshmurugan/YMProPlayer/releases/latest")!
+
+    static let directSponsorTiers: [DirectSponsorTierDescriptor] = [
+        DirectSponsorTierDescriptor(
+            id: "small",
+            icon: "music.note",
+            title: "Small Tip",
+            amountLabel: "$1",
+            subtitle: "A modest contribution to show appreciation and help keep YM Pro free.",
+            isFeatured: false
+        ),
+        DirectSponsorTierDescriptor(
+            id: "coffee",
+            icon: "cup.and.saucer",
+            title: "Buy Me a Coffee",
+            amountLabel: "$3",
+            subtitle: "A small tip to help fuel bug fixes and maintenance for YM Pro.",
+            isFeatured: false
+        ),
+        DirectSponsorTierDescriptor(
+            id: "dac",
+            icon: "hifispeaker.2",
+            title: "Hi-Res Supporter",
+            amountLabel: "$10",
+            subtitle: "Support ongoing CoreAudio HAL engineering and new lossless audio features.",
+            isFeatured: true
+        ),
+        DirectSponsorTierDescriptor(
+            id: "patron",
+            icon: "waveform.circle",
+            title: "Audiophile Patron",
+            amountLabel: "$25",
+            subtitle: "Generous patronage helping fund test DAC hardware and open-source maintenance.",
+            isFeatured: false
+        )
+    ]
+
+    static func checkForLatestRelease(
+        currentVersion: String,
+        session: URLSession = .shared
+    ) async -> GitHubUpdateCheckResult {
+        var request = URLRequest(url: directLatestReleaseAPIEndpoint)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("YMPro/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 10
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                return .failed(message: "Could not reach GitHub Releases.")
+            }
+            guard let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tagName = payload["tag_name"] as? String else {
+                return .failed(message: "Unexpected response from GitHub Releases.")
+            }
+            let normalized = normalizedVersionString(tagName)
+            let releaseURL = (payload["html_url"] as? String).flatMap(URL.init(string:)) ?? directLatestReleaseURL
+            if isVersion(normalized, newerThan: currentVersion) {
+                return .updateAvailable(version: normalized, url: releaseURL)
+            }
+            return .upToDate(version: normalized)
+        } catch {
+            return .failed(message: "Could not check for updates right now.")
+        }
+    }
     #endif
+
+    static func normalizedVersionString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return String(trimmed.dropFirst())
+        }
+        return trimmed
+    }
+
+    static func isVersion(_ remoteVersion: String, newerThan currentVersion: String) -> Bool {
+        let remoteParts = normalizedVersionString(remoteVersion)
+            .split(separator: ".")
+            .map { Int($0.prefix(while: \.isNumber)) ?? 0 }
+        let currentParts = normalizedVersionString(currentVersion)
+            .split(separator: ".")
+            .map { Int($0.prefix(while: \.isNumber)) ?? 0 }
+
+        let count = max(remoteParts.count, currentParts.count)
+        for index in 0..<count {
+            let remotePart = index < remoteParts.count ? remoteParts[index] : 0
+            let currentPart = index < currentParts.count ? currentParts[index] : 0
+            if remotePart != currentPart {
+                return remotePart > currentPart
+            }
+        }
+        return false
+    }
 
     private static let tipsCountKey = "ymproTotalTipsCount"
 
@@ -69,9 +181,11 @@ final class TipJarManager: ObservableObject {
     init(userDefaults: UserDefaults = .standard, startTransactionListener: Bool = true) {
         self.userDefaults = userDefaults
         self.totalTipsCount = userDefaults.integer(forKey: Self.tipsCountKey)
+        #if !DIRECT_DISTRIBUTION
         if startTransactionListener {
             self.transactionListenerTask = listenForTransactionUpdates()
         }
+        #endif
     }
 
     deinit {
@@ -83,6 +197,9 @@ final class TipJarManager: ObservableObject {
     }
 
     func loadProducts(force: Bool = false) async {
+        #if DIRECT_DISTRIBUTION
+        return
+        #else
         if isLoadingProducts { return }
         if !force && !productsByID.isEmpty { return }
 
@@ -108,6 +225,7 @@ final class TipJarManager: ObservableObject {
             self.statusMessage = "Could not load App Store tip options right now."
             self.statusIsError = true
         }
+        #endif
     }
 
     func purchase(_ tier: TipTierDescriptor, purchaseAction: PurchaseAction? = nil) async {
@@ -167,6 +285,7 @@ final class TipJarManager: ObservableObject {
         statusIsError = false
     }
 
+    #if !DIRECT_DISTRIBUTION
     private func listenForTransactionUpdates() -> Task<Void, Never> {
         Task { [weak self] in
             for await result in Transaction.updates {
@@ -179,4 +298,5 @@ final class TipJarManager: ObservableObject {
             }
         }
     }
+    #endif
 }

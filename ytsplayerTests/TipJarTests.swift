@@ -219,6 +219,18 @@ final class TipJarTests: XCTestCase {
         let copiedPNG = try XCTUnwrap(pasteboard.data(forType: .png))
         XCTAssertEqual(Array(copiedPNG.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
     }
+
+    func testNormalizedVersionAndSemverUpdateComparison() {
+        XCTAssertEqual(TipJarManager.normalizedVersionString("V2.3.1"), "2.3.1")
+        XCTAssertEqual(TipJarManager.normalizedVersionString("  v2.4.0 "), "2.4.0")
+        XCTAssertEqual(TipJarManager.normalizedVersionString("2.3.1"), "2.3.1")
+
+        XCTAssertTrue(TipJarManager.isVersion("V2.3.2", newerThan: "2.3.1"))
+        XCTAssertTrue(TipJarManager.isVersion("v2.4.0", newerThan: "2.3.1"))
+        XCTAssertTrue(TipJarManager.isVersion("2.3.10", newerThan: "2.3.2"))
+        XCTAssertFalse(TipJarManager.isVersion("V2.3.1", newerThan: "2.3.1"))
+        XCTAssertFalse(TipJarManager.isVersion("v2.2.2", newerThan: "2.3.1"))
+    }
 }
 
 private enum XCTSerializationHelper {

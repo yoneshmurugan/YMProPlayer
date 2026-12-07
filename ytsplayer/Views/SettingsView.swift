@@ -32,6 +32,10 @@ struct SettingsView: View {
 
     @State private var selectedTab: String
     @State private var showWhatsNew = false
+    #if DIRECT_DISTRIBUTION
+    @State private var isCheckingUpdates = false
+    @State private var updateCheckResult: GitHubUpdateCheckResult? = nil
+    #endif
 
     private var currentAppVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
@@ -495,6 +499,42 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.bordered)
 
+                    #if DIRECT_DISTRIBUTION
+                    Button(action: {
+                        guard !isCheckingUpdates else { return }
+                        isCheckingUpdates = true
+                        let version = currentAppVersion
+                        Task {
+                            let result = await TipJarManager.checkForLatestRelease(currentVersion: version)
+                            updateCheckResult = result
+                            isCheckingUpdates = false
+                        }
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text(isCheckingUpdates ? "Checking…" : "Check for Updates")
+                        }
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(themeManager.accentColor.color)
+                    .disabled(isCheckingUpdates)
+
+                    Button(action: {
+                        NSWorkspace.shared.open(TipJarManager.directRepoURL)
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "star.fill")
+                            Text("Star on GitHub")
+                        }
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    #else
                     Button(action: {
                         if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
                             NSWorkspace.shared.open(url)
@@ -510,6 +550,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(themeManager.accentColor.color)
+                    #endif
                     
                     Button(action: {
                         if let url = URL(string: "https://github.com/yoneshmurugan/YMProPlayer/issues/new") {
@@ -527,6 +568,38 @@ struct SettingsView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.secondary)
                 }
+
+                #if DIRECT_DISTRIBUTION
+                if let updateCheckResult {
+                    HStack(spacing: 10) {
+                        switch updateCheckResult {
+                        case .upToDate(let version):
+                            Label("You're up to date (v\(version))", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        case .updateAvailable(let version, let url):
+                            Label("YM Pro v\(version) is available on GitHub", systemImage: "arrow.down.circle.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(themeManager.accentColor.color)
+                            Button("Download Release") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 12, weight: .semibold))
+                        case .failed(let message):
+                            Label(message, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.orange)
+                            Button("Open Releases") {
+                                NSWorkspace.shared.open(TipJarManager.directLatestReleaseURL)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .padding(.top, 10)
+                }
+                #endif
                 
                 Divider()
                     .padding(.horizontal, 24)
@@ -715,7 +788,9 @@ struct AboutFeatureCard: View {
 private struct SupportSettingsView: View {
     let accent: Color
     @ObservedObject private var tipJar = TipJarManager.shared
+    #if !DIRECT_DISTRIBUTION
     @Environment(\.purchase) private var purchaseAction
+    #endif
     @State private var totalTracksPlayed: Int = 0
 
     var body: some View {
@@ -740,6 +815,7 @@ private struct SupportSettingsView: View {
 
                             Spacer(minLength: 8)
 
+                            #if !DIRECT_DISTRIBUTION
                             if tipJar.totalTipsCount > 0 {
                                 Text("Active Supporter · Backed \(tipJar.totalTipsCount)x")
                                     .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -748,6 +824,7 @@ private struct SupportSettingsView: View {
                                     .background(accent.opacity(0.14), in: Capsule())
                                     .foregroundStyle(accent)
                             }
+                            #endif
                         }
 
                         Text("YM Pro is engineered solo without venture funding, telemetry, or subscriptions — just direct CoreAudio HAL access so your collection sounds the way it was mastered.")
@@ -808,7 +885,7 @@ private struct SupportSettingsView: View {
                     }
                 }
 
-                // Contribution Tiers (3 equal-width conversion cards)
+                // Contribution Tiers (App Store StoreKit 2 vs Direct GitHub Sponsors)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("CONTRIBUTION TIERS")
@@ -816,9 +893,15 @@ private struct SupportSettingsView: View {
                             .tracking(0.8)
                             .foregroundStyle(.secondary)
                         Spacer()
+                        #if DIRECT_DISTRIBUTION
+                        Text("0% platform fees · One-time or monthly via GitHub Sponsors")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                        #else
                         Text("One-time via Mac App Store · No subscription")
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
+                        #endif
                     }
 
                     if totalTracksPlayed > 0 {
@@ -834,12 +917,19 @@ private struct SupportSettingsView: View {
                         ],
                         spacing: 12
                     ) {
+                        #if DIRECT_DISTRIBUTION
+                        ForEach(TipJarManager.directSponsorTiers) { tier in
+                            directSponsorTierCard(tier: tier)
+                        }
+                        #else
                         ForEach(TipJarManager.tiers) { tier in
                             supportTierCard(tier: tier, isFeatured: tier.id == "com.yonesh.ympro.mac.tip.dac")
                         }
+                        #endif
                     }
                 }
 
+                #if !DIRECT_DISTRIBUTION
                 if let message = tipJar.statusMessage {
                     HStack(spacing: 8) {
                         Image(systemName: tipJar.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -863,20 +953,50 @@ private struct SupportSettingsView: View {
                     )
                     .foregroundStyle(tipJar.statusIsError ? Color.orange : accent)
                 }
+                #endif
 
                 // Zero-pressure goodwill footer
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Cannot contribute financially right now?")
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        #if DIRECT_DISTRIBUTION
+                        Text("Starring YM Pro on GitHub or sharing your Signal Path card helps more listeners find the project.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        #else
                         Text("Sharing YM Pro with another listener or leaving an honest rating helps the project reach more people.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                        #endif
                     }
 
                     Spacer(minLength: 10)
 
+                    #if DIRECT_DISTRIBUTION
+                    Button {
+                        NSWorkspace.shared.open(TipJarManager.directRepoURL)
+                    } label: {
+                        Text("Star on GitHub")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        NSWorkspace.shared.open(TipJarManager.directSponsorURL)
+                    } label: {
+                        Text("Open GitHub Sponsors")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accent)
+                    #else
                     Button {
                         if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
                             NSWorkspace.shared.open(url)
@@ -888,18 +1008,6 @@ private struct SupportSettingsView: View {
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.bordered)
-
-                    #if DIRECT_DISTRIBUTION
-                    Button {
-                        NSWorkspace.shared.open(TipJarManager.directSponsorURL)
-                    } label: {
-                        Text("GitHub Sponsors")
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(accent)
                     #endif
                 }
                 .padding(14)
@@ -912,6 +1020,11 @@ private struct SupportSettingsView: View {
             .padding(24)
         }
         .task {
+            #if DIRECT_DISTRIBUTION
+            totalTracksPlayed = await Task.detached(priority: .utility) {
+                (try? AppDatabase.shared.fetchTotalPlayCount()) ?? 0
+            }.value
+            #else
             async let productsLoad: Void = tipJar.loadProducts()
             async let playCountLoad: Int = Task.detached(priority: .utility) {
                 (try? AppDatabase.shared.fetchTotalPlayCount()) ?? 0
@@ -919,6 +1032,7 @@ private struct SupportSettingsView: View {
 
             totalTracksPlayed = await playCountLoad
             _ = await productsLoad
+            #endif
         }
     }
 
@@ -953,46 +1067,43 @@ private struct SupportSettingsView: View {
         )
     }
 
+    #if DIRECT_DISTRIBUTION
+    private func directSponsorTierCard(tier: DirectSponsorTierDescriptor) -> some View {
+        tierCardChrome(
+            icon: tier.icon,
+            title: tier.title,
+            subtitle: tier.subtitle,
+            isFeatured: tier.isFeatured,
+            isEnabled: true
+        ) {
+            Button {
+                NSWorkspace.shared.open(TipJarManager.directSponsorURL)
+            } label: {
+                Text("Sponsor \(tier.amountLabel)")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        tier.isFeatured ? accent : Color.primary.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .foregroundStyle(tier.isFeatured ? Color.white : Color.primary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+    #else
     private func supportTierCard(tier: TipTierDescriptor, isFeatured: Bool) -> some View {
         let product = tipJar.product(for: tier)
         let isPurchasing = tipJar.purchasingProductID == tier.id
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
-                Image(systemName: tier.icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(isFeatured ? accent : .primary.opacity(0.8))
-                    .frame(width: 30, height: 30)
-                    .background((isFeatured ? accent : Color.primary).opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                Spacer()
-
-                if isFeatured {
-                    Text("Most Chosen")
-                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(accent.opacity(0.16), in: Capsule())
-                        .foregroundStyle(accent)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(product?.displayName ?? tier.fallbackTitle)
-                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text(product?.description ?? tier.fallbackSubtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(minHeight: 30, alignment: .topLeading)
-            }
-
-            Spacer(minLength: 4)
-
+        return tierCardChrome(
+            icon: tier.icon,
+            title: product?.displayName ?? tier.fallbackTitle,
+            subtitle: product?.description ?? tier.fallbackSubtitle,
+            isFeatured: isFeatured,
+            isEnabled: product != nil
+        ) {
             Button {
                 Task {
                     await tipJar.purchase(tier, purchaseAction: purchaseAction)
@@ -1027,6 +1138,55 @@ private struct SupportSettingsView: View {
             .buttonStyle(.plain)
             .disabled(product == nil || tipJar.purchasingProductID != nil)
         }
+    }
+    #endif
+
+    private func tierCardChrome<ActionButton: View>(
+        icon: String,
+        title: String,
+        subtitle: String,
+        isFeatured: Bool,
+        isEnabled: Bool,
+        @ViewBuilder actionButton: () -> ActionButton
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isFeatured ? accent : .primary.opacity(0.8))
+                    .frame(width: 30, height: 30)
+                    .background((isFeatured ? accent : Color.primary).opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                Spacer()
+
+                if isFeatured {
+                    Text("Most Chosen")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.16), in: Capsule())
+                        .foregroundStyle(accent)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 30, alignment: .topLeading)
+            }
+
+            Spacer(minLength: 4)
+
+            actionButton()
+        }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
         .background(
@@ -1036,7 +1196,7 @@ private struct SupportSettingsView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(
-                    isFeatured ? accent.opacity(0.45) : Color.primary.opacity(0.1),
+                    isFeatured ? accent.opacity(isEnabled ? 0.45 : 0.30) : Color.primary.opacity(0.1),
                     lineWidth: isFeatured ? 1.25 : 1
                 )
         )
