@@ -9,6 +9,9 @@ import CoreAudio
 
 /// Complete remote state snapshot broadcast on initial connect and state transitions.
 struct RemoteStateSnapshot: Codable, Equatable, Sendable {
+    static let maxQueueWindowCount = 60
+    static let queueWindowLeadingContext = 10
+
     let isPlaying: Bool
     let elapsedSeconds: Double
     let durationSeconds: Double
@@ -26,6 +29,30 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
     let currentTrack: RemoteTrackDTO?
     let queue: [RemoteQueueItemDTO]
     let queueIndex: Int
+    let totalQueueCount: Int
+    let queueWindowOffset: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case isPlaying
+        case elapsedSeconds
+        case durationSeconds
+        case progress
+        case isBuffering
+        case isShuffled
+        case repeatMode
+        case volume
+        case isVolumeLocked
+        case hasHardwareVolume
+        case allowHardwareControl
+        case hostName
+        case signalPath
+        case devices
+        case currentTrack
+        case queue
+        case queueIndex
+        case totalQueueCount
+        case queueWindowOffset
+    }
 
     init(
         isPlaying: Bool,
@@ -44,7 +71,9 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         devices: [RemoteDeviceDTO],
         currentTrack: RemoteTrackDTO?,
         queue: [RemoteQueueItemDTO],
-        queueIndex: Int
+        queueIndex: Int,
+        totalQueueCount: Int? = nil,
+        queueWindowOffset: Int = 0
     ) {
         self.isPlaying = isPlaying
         self.elapsedSeconds = Self.nonNegativeFinite(elapsedSeconds)
@@ -63,6 +92,37 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         self.currentTrack = currentTrack
         self.queue = queue
         self.queueIndex = queueIndex
+        self.totalQueueCount = max(0, totalQueueCount ?? queue.count)
+        self.queueWindowOffset = max(0, queueWindowOffset)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedQueue = try container.decode([RemoteQueueItemDTO].self, forKey: .queue)
+        let decodedTotalQueueCount = try container.decodeIfPresent(Int.self, forKey: .totalQueueCount) ?? decodedQueue.count
+        let decodedQueueWindowOffset = try container.decodeIfPresent(Int.self, forKey: .queueWindowOffset) ?? 0
+
+        self.init(
+            isPlaying: try container.decode(Bool.self, forKey: .isPlaying),
+            elapsedSeconds: try container.decode(Double.self, forKey: .elapsedSeconds),
+            durationSeconds: try container.decode(Double.self, forKey: .durationSeconds),
+            progress: try container.decode(Double.self, forKey: .progress),
+            isBuffering: try container.decode(Bool.self, forKey: .isBuffering),
+            isShuffled: try container.decode(Bool.self, forKey: .isShuffled),
+            repeatMode: try container.decode(String.self, forKey: .repeatMode),
+            volume: try container.decode(Double.self, forKey: .volume),
+            isVolumeLocked: try container.decode(Bool.self, forKey: .isVolumeLocked),
+            hasHardwareVolume: try container.decode(Bool.self, forKey: .hasHardwareVolume),
+            allowHardwareControl: try container.decode(Bool.self, forKey: .allowHardwareControl),
+            hostName: try container.decode(String.self, forKey: .hostName),
+            signalPath: try container.decode(RemoteSignalPathDTO.self, forKey: .signalPath),
+            devices: try container.decode([RemoteDeviceDTO].self, forKey: .devices),
+            currentTrack: try container.decodeIfPresent(RemoteTrackDTO.self, forKey: .currentTrack),
+            queue: decodedQueue,
+            queueIndex: try container.decode(Int.self, forKey: .queueIndex),
+            totalQueueCount: decodedTotalQueueCount,
+            queueWindowOffset: decodedQueueWindowOffset
+        )
     }
 
     @MainActor
@@ -112,8 +172,11 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         let currentTrackDTO = track.map {
             RemoteTrackDTO.from(track: $0, waveformPeaks: waveformPeaks)
         }
-        let queueDTOs = playbackVM.queue.map { RemoteQueueItemDTO.from(item: $0) }
-        let safeQueueIndex = playbackVM.queue.indices.contains(playbackVM.queueIndex) ? playbackVM.queueIndex : 0
+        let windowedQueue = windowedQueueSlice(
+            items: playbackVM.queue,
+            activeIndex: playbackVM.queueIndex,
+            maxCount: maxQueueWindowCount
+        )
 
         return RemoteStateSnapshot(
             isPlaying: playbackVM.isPlaying,
@@ -131,8 +194,41 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
             signalPath: signalPath,
             devices: devices,
             currentTrack: currentTrackDTO,
-            queue: queueDTOs,
-            queueIndex: safeQueueIndex
+            queue: windowedQueue.items,
+            queueIndex: windowedQueue.relativeIndex,
+            totalQueueCount: playbackVM.queue.count,
+            queueWindowOffset: windowedQueue.offset
+        )
+    }
+
+    /// Slices the playback queue into a bounded window centered near `activeIndex` with up to `queueWindowLeadingContext` prior rows.
+    static func windowedQueueSlice(
+        items: [QueueItem],
+        activeIndex: Int,
+        maxCount: Int = maxQueueWindowCount
+    ) -> (items: [RemoteQueueItemDTO], offset: Int, relativeIndex: Int) {
+        guard !items.isEmpty, maxCount > 0 else {
+            return (items: [], offset: 0, relativeIndex: 0)
+        }
+        let total = items.count
+        let safeIndex = items.indices.contains(activeIndex) ? activeIndex : 0
+        guard total > maxCount else {
+            return (
+                items: items.map { RemoteQueueItemDTO.from(item: $0) },
+                offset: 0,
+                relativeIndex: safeIndex
+            )
+        }
+
+        // Clamp leadingContext below maxCount so activeIndex always stays inside the returned slice.
+        let leadingContext = min(queueWindowLeadingContext, max(0, maxCount - 1))
+        let windowStart = max(0, min(total - maxCount, safeIndex - leadingContext))
+        let windowEnd = min(total, windowStart + maxCount)
+        let slice = items[windowStart..<windowEnd].map { RemoteQueueItemDTO.from(item: $0) }
+        return (
+            items: slice,
+            offset: windowStart,
+            relativeIndex: safeIndex - windowStart
         )
     }
 
@@ -374,13 +470,9 @@ struct RemoteTrackDTO: Codable, Equatable, Sendable {
     }
 
     static func from(track: TrackViewModel, waveformPeaks: [Int]? = nil) -> RemoteTrackDTO {
-        let artist = (track.artistName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-            $0.isEmpty ? nil : $0
-        } ?? "Unknown Artist"
-        let album = (track.albumTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-            $0.isEmpty ? nil : $0
-        }
-        let isHiRes = track.bitDepth >= 24 || track.sampleRate >= 96000
+        let artist = normalizedDisplayLabel(track.artistName, fallback: "Unknown Artist")
+        let album = normalizedOptionalLabel(track.albumTitle)
+        let isHiRes = isHiRes(bitDepth: track.bitDepth, sampleRate: track.sampleRate)
 
         return RemoteTrackDTO(
             id: track.id,
@@ -411,6 +503,22 @@ struct RemoteTrackDTO: Codable, Equatable, Sendable {
             return nil
         }
         return "/api/artwork/\(safeFilename)"
+    }
+
+    static func isHiRes(bitDepth: Int, sampleRate: Int) -> Bool {
+        bitDepth >= 24 || sampleRate >= 96000
+    }
+
+    static func normalizedOptionalLabel(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func normalizedDisplayLabel(_ raw: String?, fallback: String) -> String {
+        normalizedOptionalLabel(raw) ?? fallback
     }
 
     static func normalizedWaveformPeaks(_ raw: [Int]?) -> [Int] {
@@ -467,9 +575,7 @@ struct RemoteQueueItemDTO: Codable, Equatable, Sendable {
 
     static func from(item: QueueItem) -> RemoteQueueItemDTO {
         let track = item.track
-        let artist = (track.artistName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-            $0.isEmpty ? nil : $0
-        } ?? "Unknown Artist"
+        let artist = RemoteTrackDTO.normalizedDisplayLabel(track.artistName, fallback: "Unknown Artist")
 
         return RemoteQueueItemDTO(
             id: item.id.uuidString,
@@ -480,6 +586,475 @@ struct RemoteQueueItemDTO: Codable, Equatable, Sendable {
             sampleRateLabel: SignalPathFormatting.formatSampleRate(Double(track.sampleRate)),
             durationSeconds: RemoteStateSnapshot.nonNegativeFinite(track.duration),
             artworkURL: RemoteTrackDTO.safeArtworkURL(forArtworkPath: track.albumArtworkPath)
+        )
+    }
+}
+
+// MARK: - Milestone 2 Library & Queue DTOs
+
+/// Library count summary included in home feed responses.
+struct RemoteLibraryTotalsDTO: Codable, Equatable, Sendable {
+    let tracks: Int
+    let albums: Int
+    let artists: Int
+    let playlists: Int
+
+    init(tracks: Int, albums: Int, artists: Int, playlists: Int) {
+        self.tracks = max(0, tracks)
+        self.albums = max(0, albums)
+        self.artists = max(0, artists)
+        self.playlists = max(0, playlists)
+    }
+}
+
+/// Library album summary DTO (never exposes local filesystem paths).
+struct RemoteLibraryAlbumDTO: Codable, Equatable, Sendable {
+    let id: Int64
+    let title: String
+    let artistId: Int64?
+    let artistName: String
+    let year: Int?
+    let trackCount: Int
+    let isHiRes: Bool
+    let artworkURL: String?
+
+    init(
+        id: Int64,
+        title: String,
+        artistId: Int64? = nil,
+        artistName: String,
+        year: Int?,
+        trackCount: Int,
+        isHiRes: Bool,
+        artworkURL: String?
+    ) {
+        self.id = id
+        self.title = title
+        self.artistId = artistId
+        self.artistName = artistName
+        self.year = year
+        self.trackCount = max(0, trackCount)
+        self.isHiRes = isHiRes
+        self.artworkURL = artworkURL
+    }
+
+    static func from(album: AlbumViewModel, artistId: Int64? = nil) -> RemoteLibraryAlbumDTO {
+        RemoteLibraryAlbumDTO(
+            id: album.id,
+            title: album.title,
+            artistId: artistId,
+            artistName: RemoteTrackDTO.normalizedDisplayLabel(album.artistName, fallback: "Unknown Artist"),
+            year: album.year,
+            trackCount: max(0, album.trackCount),
+            isHiRes: album.isHiRes,
+            artworkURL: RemoteTrackDTO.safeArtworkURL(forArtworkPath: album.artworkCachePath)
+        )
+    }
+}
+
+/// Library artist summary DTO (never exposes local filesystem paths).
+struct RemoteLibraryArtistDTO: Codable, Equatable, Sendable {
+    let id: Int64
+    let name: String
+    let albumCount: Int
+    let trackCount: Int
+    let artworkURL: String?
+
+    init(
+        id: Int64,
+        name: String,
+        albumCount: Int,
+        trackCount: Int,
+        artworkURL: String?
+    ) {
+        self.id = id
+        self.name = name
+        self.albumCount = max(0, albumCount)
+        self.trackCount = max(0, trackCount)
+        self.artworkURL = artworkURL
+    }
+
+    static func from(artist: ArtistViewModel) -> RemoteLibraryArtistDTO {
+        RemoteLibraryArtistDTO(
+            id: artist.id,
+            name: artist.name,
+            albumCount: max(0, artist.albumCount),
+            trackCount: max(0, artist.trackCount),
+            artworkURL: RemoteTrackDTO.safeArtworkURL(forArtworkPath: artist.artworkCachePath)
+        )
+    }
+}
+
+/// Library playlist summary DTO (never exposes local filesystem paths).
+struct RemoteLibraryPlaylistDTO: Codable, Equatable, Sendable {
+    let id: Int64
+    let name: String
+    let trackCount: Int
+    let totalDurationSeconds: Double
+    let isSmart: Bool
+    let artworkURL: String?
+
+    init(
+        id: Int64,
+        name: String,
+        trackCount: Int,
+        totalDurationSeconds: Double,
+        isSmart: Bool,
+        artworkURL: String?
+    ) {
+        self.id = id
+        self.name = name
+        self.trackCount = max(0, trackCount)
+        self.totalDurationSeconds = RemoteStateSnapshot.nonNegativeFinite(totalDurationSeconds)
+        self.isSmart = isSmart
+        self.artworkURL = artworkURL
+    }
+
+    static func from(playlist: PlaylistViewModel) -> RemoteLibraryPlaylistDTO {
+        RemoteLibraryPlaylistDTO(
+            id: playlist.id,
+            name: playlist.name,
+            trackCount: max(0, playlist.trackCount),
+            totalDurationSeconds: RemoteStateSnapshot.nonNegativeFinite(playlist.totalDuration),
+            isSmart: playlist.isSmart,
+            artworkURL: RemoteTrackDTO.safeArtworkURL(forArtworkPath: playlist.firstArtworkCachePath)
+        )
+    }
+}
+
+/// Library track row DTO (never exposes local filesystem `filePath`).
+struct RemoteLibraryTrackDTO: Codable, Equatable, Sendable {
+    let id: Int64
+    let albumId: Int64?
+    let artistId: Int64?
+    let trackNumber: Int
+    let discNumber: Int
+    let title: String
+    let artistName: String
+    let albumTitle: String
+    let durationSeconds: Double
+    let formatLabel: String
+    let bitDepth: Int
+    let sampleRateHz: Int
+    let isHiRes: Bool
+    let isFavorite: Bool
+    let artworkURL: String?
+
+    init(
+        id: Int64,
+        albumId: Int64? = nil,
+        artistId: Int64? = nil,
+        trackNumber: Int,
+        discNumber: Int,
+        title: String,
+        artistName: String,
+        albumTitle: String,
+        durationSeconds: Double,
+        formatLabel: String,
+        bitDepth: Int,
+        sampleRateHz: Int,
+        isHiRes: Bool,
+        isFavorite: Bool,
+        artworkURL: String?
+    ) {
+        self.id = id
+        self.albumId = albumId
+        self.artistId = artistId
+        self.trackNumber = max(0, trackNumber)
+        self.discNumber = max(0, discNumber)
+        self.title = title
+        self.artistName = artistName
+        self.albumTitle = albumTitle
+        self.durationSeconds = RemoteStateSnapshot.nonNegativeFinite(durationSeconds)
+        self.formatLabel = formatLabel
+        self.bitDepth = max(0, bitDepth)
+        self.sampleRateHz = max(0, sampleRateHz)
+        self.isHiRes = isHiRes
+        self.isFavorite = isFavorite
+        self.artworkURL = artworkURL
+    }
+
+    static func from(
+        track: TrackViewModel,
+        albumId: Int64? = nil,
+        artistId: Int64? = nil
+    ) -> RemoteLibraryTrackDTO {
+        RemoteLibraryTrackDTO(
+            id: track.id,
+            albumId: albumId,
+            artistId: artistId,
+            trackNumber: max(0, track.trackNumber ?? 0),
+            discNumber: max(0, track.discNumber ?? 1),
+            title: track.title,
+            artistName: RemoteTrackDTO.normalizedDisplayLabel(track.artistName, fallback: "Unknown Artist"),
+            albumTitle: RemoteTrackDTO.normalizedDisplayLabel(track.albumTitle, fallback: "Unknown Album"),
+            durationSeconds: RemoteStateSnapshot.nonNegativeFinite(track.duration),
+            formatLabel: RemoteTrackDTO.formatLabel(forFilePath: track.filePath),
+            bitDepth: max(0, track.bitDepth),
+            sampleRateHz: max(0, track.sampleRate),
+            isHiRes: RemoteTrackDTO.isHiRes(bitDepth: track.bitDepth, sampleRate: track.sampleRate),
+            isFavorite: track.isFavorite,
+            artworkURL: RemoteTrackDTO.safeArtworkURL(forArtworkPath: track.albumArtworkPath)
+        )
+    }
+}
+
+/// Home discovery response payload (`GET /api/library/home`).
+struct RemoteHomeResponseDTO: Codable, Equatable, Sendable {
+    let continueAlbum: RemoteLibraryAlbumDTO?
+    let recentAlbums: [RemoteLibraryAlbumDTO]
+    let mostPlayedAlbums: [RemoteLibraryAlbumDTO]
+    let quickPicks: [RemoteLibraryTrackDTO]
+    let totals: RemoteLibraryTotalsDTO
+}
+
+/// Paginated albums response (`GET /api/library/albums`).
+struct RemotePagedAlbumsDTO: Codable, Equatable, Sendable {
+    let items: [RemoteLibraryAlbumDTO]
+    let total: Int
+    let offset: Int
+    let limit: Int
+    let hasMore: Bool
+
+    init(
+        items: [RemoteLibraryAlbumDTO],
+        total: Int,
+        offset: Int,
+        limit: Int,
+        hasMore: Bool
+    ) {
+        self.items = items
+        self.total = max(0, total)
+        self.offset = max(0, offset)
+        self.limit = max(0, limit)
+        self.hasMore = hasMore
+    }
+}
+
+/// Paginated artists response (`GET /api/library/artists`).
+struct RemotePagedArtistsDTO: Codable, Equatable, Sendable {
+    let items: [RemoteLibraryArtistDTO]
+    let total: Int
+    let offset: Int
+    let limit: Int
+    let hasMore: Bool
+
+    init(
+        items: [RemoteLibraryArtistDTO],
+        total: Int,
+        offset: Int,
+        limit: Int,
+        hasMore: Bool
+    ) {
+        self.items = items
+        self.total = max(0, total)
+        self.offset = max(0, offset)
+        self.limit = max(0, limit)
+        self.hasMore = hasMore
+    }
+}
+
+/// Paginated tracks response (`GET /api/library/tracks`).
+struct RemotePagedTracksDTO: Codable, Equatable, Sendable {
+    let items: [RemoteLibraryTrackDTO]
+    let total: Int
+    let offset: Int
+    let limit: Int
+    let hasMore: Bool
+    let sort: String
+
+    private enum CodingKeys: String, CodingKey {
+        case items
+        case total
+        case offset
+        case limit
+        case hasMore
+        case sort
+    }
+
+    init(
+        items: [RemoteLibraryTrackDTO],
+        total: Int,
+        offset: Int,
+        limit: Int,
+        hasMore: Bool? = nil,
+        sort: String
+    ) {
+        let safeTotal = max(0, total)
+        let safeOffset = max(0, offset)
+        let safeLimit = max(0, limit)
+        self.items = items
+        self.total = safeTotal
+        self.offset = safeOffset
+        self.limit = safeLimit
+        self.hasMore = hasMore ?? (safeOffset + items.count < safeTotal)
+        self.sort = sort
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedItems = try container.decode([RemoteLibraryTrackDTO].self, forKey: .items)
+        let decodedTotal = max(0, try container.decode(Int.self, forKey: .total))
+        let decodedOffset = max(0, try container.decode(Int.self, forKey: .offset))
+        let decodedLimit = max(0, try container.decode(Int.self, forKey: .limit))
+        let decodedHasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore)
+        let decodedSort = try container.decode(String.self, forKey: .sort)
+
+        self.init(
+            items: decodedItems,
+            total: decodedTotal,
+            offset: decodedOffset,
+            limit: decodedLimit,
+            hasMore: decodedHasMore,
+            sort: decodedSort
+        )
+    }
+}
+
+/// Album drill-down response (`GET /api/library/albums/:id`).
+struct RemoteAlbumDetailDTO: Codable, Equatable, Sendable {
+    let album: RemoteLibraryAlbumDTO
+    let tracks: [RemoteLibraryTrackDTO]
+}
+
+/// Artist drill-down response (`GET /api/library/artists/:id`).
+struct RemoteArtistDetailDTO: Codable, Equatable, Sendable {
+    let artist: RemoteLibraryArtistDTO
+    let albums: [RemoteLibraryAlbumDTO]
+    let tracks: [RemoteLibraryTrackDTO]
+}
+
+/// Playlist drill-down response (`GET /api/library/playlists/:id`).
+struct RemotePlaylistDetailDTO: Codable, Equatable, Sendable {
+    let playlist: RemoteLibraryPlaylistDTO
+    let tracks: [RemoteLibraryTrackDTO]
+}
+
+/// Playlists index response (`GET /api/library/playlists`).
+struct RemotePlaylistsResponseDTO: Codable, Equatable, Sendable {
+    let items: [RemoteLibraryPlaylistDTO]
+}
+
+/// Unified library search response (`GET /api/library/search`).
+struct RemoteSearchResponseDTO: Codable, Equatable, Sendable {
+    let query: String
+    let tracks: [RemoteLibraryTrackDTO]
+    let albums: [RemoteLibraryAlbumDTO]
+    let artists: [RemoteLibraryArtistDTO]
+    let playlists: [RemoteLibraryPlaylistDTO]
+}
+
+/// Paginated queue response (`GET /api/queue`).
+struct RemoteQueuePageDTO: Codable, Equatable, Sendable {
+    let items: [RemoteQueueItemDTO]
+    let total: Int
+    let offset: Int
+    let limit: Int
+    let queueIndex: Int
+    let hasMore: Bool
+
+    init(
+        items: [RemoteQueueItemDTO],
+        total: Int,
+        offset: Int,
+        limit: Int,
+        queueIndex: Int,
+        hasMore: Bool
+    ) {
+        self.items = items
+        self.total = max(0, total)
+        self.offset = max(0, offset)
+        self.limit = max(0, limit)
+        self.queueIndex = max(0, queueIndex)
+        self.hasMore = hasMore
+    }
+
+    static func from(
+        queue: [QueueItem],
+        activeIndex: Int,
+        offset: Int,
+        limit: Int
+    ) -> RemoteQueuePageDTO {
+        let total = queue.count
+        let safeOffset = max(0, min(total, offset))
+        let safeLimit = max(0, limit)
+        let end = min(total, safeOffset + safeLimit)
+        let pageItems = queue[safeOffset..<end].map { RemoteQueueItemDTO.from(item: $0) }
+        let safeQueueIndex = queue.indices.contains(activeIndex) ? activeIndex : 0
+        return RemoteQueuePageDTO(
+            items: pageItems,
+            total: total,
+            offset: safeOffset,
+            limit: safeLimit,
+            queueIndex: safeQueueIndex,
+            hasMore: end < total
+        )
+    }
+}
+
+/// Client-to-server library play/queue mutation request (`POST /api/library/play`).
+struct RemoteLibraryPlayRequest: Codable, Equatable, Sendable {
+    enum TargetKind: String, Codable, Sendable {
+        case track
+        case album
+        case artist
+        case playlist
+    }
+
+    enum PlayMode: String, Codable, Sendable {
+        case playNow
+        case playNext
+        case addQueue
+    }
+
+    let kind: TargetKind
+    let id: Int64
+    let startTrackId: Int64?
+    let mode: PlayMode
+    let shuffle: Bool?
+    let sort: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case id
+        case startTrackId
+        case mode
+        case shuffle
+        case sort
+    }
+
+    init(
+        kind: TargetKind,
+        id: Int64,
+        startTrackId: Int64? = nil,
+        mode: PlayMode = .playNow,
+        shuffle: Bool? = nil,
+        sort: String? = nil
+    ) {
+        self.kind = kind
+        self.id = id
+        self.startTrackId = startTrackId
+        self.mode = mode
+        self.shuffle = shuffle
+        self.sort = sort
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedKind = try container.decode(TargetKind.self, forKey: .kind)
+        let decodedId = try container.decode(Int64.self, forKey: .id)
+        let decodedStartTrackId = try container.decodeIfPresent(Int64.self, forKey: .startTrackId)
+        let decodedMode = try container.decodeIfPresent(PlayMode.self, forKey: .mode) ?? .playNow
+        let decodedShuffle = try container.decodeIfPresent(Bool.self, forKey: .shuffle)
+        let decodedSort = try container.decodeIfPresent(String.self, forKey: .sort)
+
+        self.init(
+            kind: decodedKind,
+            id: decodedId,
+            startTrackId: decodedStartTrackId,
+            mode: decodedMode,
+            shuffle: decodedShuffle,
+            sort: decodedSort
         )
     }
 }
