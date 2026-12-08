@@ -469,6 +469,16 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(rootData, bundledHTML)
         let rootHTMLText = try XCTUnwrap(String(data: rootData, encoding: .utf8))
         XCTAssertTrue(rootHTMLText.contains("<title>YM Pro Remote</title>"))
+        XCTAssertFalse(rootHTMLText.contains("http://"))
+        XCTAssertFalse(rootHTMLText.contains("https://"))
+        // Regression guard: album card artist subtitle (.asb) must not collide with full-screen action sheet backdrop (.asbg)
+        XCTAssertFalse(rootHTMLText.contains(".asb{position:fixed"))
+        XCTAssertTrue(rootHTMLText.contains(".asbg{position:fixed"))
+        XCTAssertTrue(rootHTMLText.contains(#"id="actionSheetBackdrop" class="asbg hd""#))
+        XCTAssertTrue(rootHTMLText.contains(#"<div class="asb tc">"#))
+        XCTAssertTrue(rootHTMLText.contains(#"id="headerDacName" class="dnm tc""#))
+        XCTAssertTrue(rootHTMLText.contains(".av.dlg{"))
+        XCTAssertTrue(rootHTMLText.contains(".dpb{"))
 
         // 2. Unauthenticated GET /api/artwork/test.jpg -> 401
         let artworkURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/artwork/test.jpg"))
