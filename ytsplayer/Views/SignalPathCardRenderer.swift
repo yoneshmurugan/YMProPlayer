@@ -29,113 +29,112 @@ enum SignalPathFormatting {
         }
         return NSImage(contentsOf: fileURL)
     }
+
+    static func formatBitrate(_ bps: Int?) -> String? {
+        guard let bps, bps > 0 else { return nil }
+        let kbps = Int((Double(bps) / 1000.0).rounded())
+        return kbps > 0 ? "\(kbps) kbps" : nil
+    }
 }
 
-struct SignalPathCardSnapshot {
-    let trackTitle: String
-    let artistName: String
-    let albumTitle: String?
-    let artworkImage: NSImage?
-    let statusTitle: String
-    let statusIcon: String
-    let statusColor: Color
+/// Shared signal path snapshot builder consumed by the Mac popover, Share Card PNG, and Remote API.
+struct SignalPathDetails: Equatable, Sendable {
+    let qualityTitle: String
+    let qualitySubtitle: String
     let isHiRes: Bool
     let isBitPerfect: Bool
     let isHogMode: Bool
-    let sourceFormat: String
-    let sourceBadge: String?
-    let dspSummary: String
     let dspActive: Bool
+    let dspEngineActive: Bool
+    let sourceFormat: String
+    let trackDetail: String
+    let gaplessLabel: String
+    let decoderName: String
+    let resamplerLabel: String
     let halRateSummary: String
-    let halRatioBadge: String?
-    let outputDeviceName: String
-
-    init(
-        trackTitle: String,
-        artistName: String,
-        albumTitle: String? = nil,
-        artworkImage: NSImage? = nil,
-        statusTitle: String = "Lossless · Bit-Perfect",
-        statusIcon: String = "checkmark.seal.fill",
-        statusColor: Color = Color(red: 0.78, green: 0.52, blue: 1.0),
-        isHiRes: Bool = false,
-        isBitPerfect: Bool = true,
-        isHogMode: Bool = false,
-        sourceFormat: String = "FLAC · 96 kHz · 24-bit · Stereo",
-        sourceBadge: String? = "HI-RES",
-        dspSummary: String = "Bypassed (Bit-Transparent)",
-        dspActive: Bool = false,
-        halRateSummary: String = "Native 96 kHz",
-        halRatioBadge: String? = "1:1",
-        outputDeviceName: String = "MacBook Pro Speakers"
-    ) {
-        self.trackTitle = trackTitle
-        self.artistName = artistName
-        self.albumTitle = albumTitle
-        self.artworkImage = artworkImage
-        self.statusTitle = statusTitle
-        self.statusIcon = statusIcon
-        self.statusColor = statusColor
-        self.isHiRes = isHiRes
-        self.isBitPerfect = isBitPerfect
-        self.isHogMode = isHogMode
-        self.sourceFormat = sourceFormat
-        self.sourceBadge = sourceBadge
-        self.dspSummary = dspSummary
-        self.dspActive = dspActive
-        self.halRateSummary = halRateSummary
-        self.halRatioBadge = halRatioBadge
-        self.outputDeviceName = outputDeviceName
-    }
+    let ratioBadge: String?
+    let clockRateLabel: String
+    let dspSummary: String
+    let dspFormatLabel: String
+    let equalizerDetail: String
+    let crossfeedDetail: String
+    let replayGainDetail: String
+    let volumeDetail: String
+    let buffersLabel: String
+    let latencyLabel: String
+    let outputModeLabel: String
+    let outputFormatLabel: String
+    let transportLabel: String
+    let deviceName: String
 
     @MainActor
     static func from(
         playbackVM: PlaybackViewModel,
-        replayGainMode: String = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
-    ) -> SignalPathCardSnapshot {
+        replayGainMode: String = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off",
+        isGaplessEnabled: Bool = (UserDefaults.standard.object(forKey: "isGaplessEnabled") as? Bool) ?? true
+    ) -> SignalPathDetails {
         let track = playbackVM.currentTrack
-        let artwork = SignalPathFormatting.loadCachedArtwork(path: track?.albumArtworkPath)
         let dspEngineActive = playbackVM.eqEnabled || playbackVM.crossfeedEnabled
         let anyDSPActive = dspEngineActive
             || playbackVM.activeReplayGainDB != nil
             || (!playbackVM.isBitPerfect && playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999)
 
-        let status: (title: String, icon: String, color: Color) = {
-            guard track != nil else {
-                return ("Signal Path Idle", "waveform", .secondary)
-            }
-            if playbackVM.currentDownsampleRatio > 1 {
-                return ("Downsampled Output", "arrow.down.right.circle.fill", .orange)
-            }
-            if dspEngineActive || playbackVM.activeReplayGainDB != nil {
-                return ("Enhanced (DSP Active)", "slider.horizontal.3", .blue)
-            }
-            if playbackVM.isBitPerfect {
-                return ("Lossless · Bit-Perfect", "checkmark.seal.fill", Color(red: 0.78, green: 0.52, blue: 1.0))
-            }
-            if playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999 {
-                return ("Enhanced (DSP Active)", "slider.horizontal.3", .blue)
-            }
-            return ("Lossless Signal Path", "checkmark.seal.fill", .cyan)
-        }()
+        let qualityTitle: String
+        let qualitySubtitle: String
+        if track == nil {
+            qualityTitle = "Signal Path Idle"
+            qualitySubtitle = "Play a track to inspect live audio routing"
+        } else if playbackVM.currentDownsampleRatio > 1 {
+            qualityTitle = "Downsampled Output"
+            qualitySubtitle = "Integer \(playbackVM.currentDownsampleRatio):1 decimation to match DAC clock"
+        } else if dspEngineActive || playbackVM.activeReplayGainDB != nil {
+            qualityTitle = "Enhanced (32-Bit DSP)"
+            qualitySubtitle = "Float32 processing pipeline before DAC output"
+        } else if playbackVM.isBitPerfect {
+            qualityTitle = "Lossless · Bit-Perfect"
+            qualitySubtitle = "1:1 direct stream to CoreAudio HAL"
+        } else if playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999 {
+            qualityTitle = "Enhanced (32-Bit DSP)"
+            qualitySubtitle = "Float32 gain attenuation before DAC output"
+        } else {
+            qualityTitle = "Lossless Signal Path"
+            qualitySubtitle = "Bit-accurate decode via CoreAudio mixer"
+        }
 
         let sourceFormat: String
-        let sourceBadge: String?
+        let trackDetail: String
         let isHiRes: Bool
+        let decoderName: String
         if let track {
-            let ext = (track.filePath as NSString).pathExtension.uppercased()
+            let ext = (track.filePath as NSString).pathExtension.lowercased()
+            let formatLabel = ext.isEmpty ? "AUDIO" : ext.uppercased()
             let rate = SignalPathFormatting.formatSampleRate(Double(track.sampleRate))
             let depth = track.bitDepth > 0 ? "\(track.bitDepth)-bit" : ""
-            let channels = track.channels == 2 ? "Stereo" : "\(track.channels)ch"
-            sourceFormat = [ext.isEmpty ? "AUDIO" : ext, rate, depth, channels]
+            let channels = track.channels == 2 ? "2 ch" : "\(track.channels) ch"
+            let bitrateStr = SignalPathFormatting.formatBitrate(track.bitrate)
+            sourceFormat = [formatLabel, rate, depth, track.channels == 2 ? "Stereo" : "\(track.channels)ch"]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            trackDetail = [formatLabel, depth, rate, bitrateStr, channels]
+                .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
             isHiRes = track.bitDepth >= 24 || track.sampleRate >= 96000
-            sourceBadge = isHiRes ? "HI-RES" : "LOSSLESS"
+            decoderName = ext == "flac" ? "libFLAC Native Decoder" : "CoreAudio ExtAudioFile"
         } else {
             sourceFormat = "No track playing"
-            sourceBadge = nil
+            trackDetail = "No track playing"
             isHiRes = false
+            decoderName = "Standby"
+        }
+
+        let gaplessLabel: String
+        if !isGaplessEnabled {
+            gaplessLabel = "Gapless Off"
+        } else if playbackVM.isGaplessEnqueued {
+            gaplessLabel = "Gapless Enqueued"
+        } else {
+            gaplessLabel = "Gapless Enabled"
         }
 
         var dspParts: [String] = []
@@ -157,47 +156,313 @@ struct SignalPathCardSnapshot {
             dspParts.append("SW Gain \(pct)%")
         }
         let dspSummary = dspParts.isEmpty ? "Bypassed (Bit-Transparent)" : dspParts.joined(separator: " · ")
+        let dspFormatLabel = anyDSPActive ? "32-bit Float Active" : "Bypassed (Bit-Transparent)"
 
-        let halRateSummary: String
-        let halRatioBadge: String?
-        if playbackVM.currentSampleRate > 0 {
-            let sourceRate = Double(playbackVM.currentSampleRate)
-            let hwRate = playbackVM.currentHardwareSampleRate > 0 ? playbackVM.currentHardwareSampleRate : sourceRate
-            if playbackVM.currentDownsampleRatio > 1 {
-                halRateSummary = "\(SignalPathFormatting.formatSampleRate(sourceRate)) → \(SignalPathFormatting.formatSampleRate(hwRate))"
-                halRatioBadge = "\(playbackVM.currentDownsampleRatio):1"
-            } else {
-                halRateSummary = "Native \(SignalPathFormatting.formatSampleRate(hwRate))"
-                halRatioBadge = "1:1"
-            }
-        } else if playbackVM.currentHardwareSampleRate > 0 {
-            halRateSummary = "\(SignalPathFormatting.formatSampleRate(playbackVM.currentHardwareSampleRate)) HAL"
-            halRatioBadge = nil
+        let equalizerDetail: String
+        if playbackVM.eqEnabled {
+            let preampText = String(format: "%+.1f dB", playbackVM.eqPreampDB)
+            equalizerDetail = "10-Band · \(playbackVM.activeEQPresetName) · Preamp \(preampText)"
         } else {
-            halRateSummary = "Standby"
-            halRatioBadge = nil
+            equalizerDetail = "Off (10-Band 31.5Hz – 16kHz)"
         }
 
-        let deviceName = playbackVM.currentDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let crossfeedDetail = playbackVM.crossfeedEnabled ? "Bauer Crossfeed On" : "Off"
+
+        let replayGainDetail: String
+        if let rgDB = playbackVM.activeReplayGainDB {
+            let modeLabel = replayGainMode == "album" ? "Album Gain" : "Track Gain"
+            replayGainDetail = "\(modeLabel) (\(String(format: "%+.2f dB", rgDB)))"
+        } else if replayGainMode == "off" {
+            replayGainDetail = "Off"
+        } else {
+            replayGainDetail = "\(replayGainMode.capitalized) (No Track Tag)"
+        }
+
+        let pct = Int((playbackVM.volume * 100).rounded())
+        let volumeDetail: String
+        if playbackVM.isBitPerfect {
+            if playbackVM.hasHardwareVolume && !playbackVM.isHogMode {
+                volumeDetail = "Hardware DAC (\(pct)%)"
+            } else {
+                volumeDetail = "Fixed 100% (Bit-Perfect Bypass)"
+            }
+        } else if playbackVM.usesSoftwareVolume {
+            volumeDetail = "Software 32-bit Float (\(pct)%)"
+        } else {
+            volumeDetail = "Hardware DAC (\(pct)%)"
+        }
+
+        let halRateSummary: String
+        let ratioBadge: String?
+        let resamplerLabel: String
+        let effectiveRateHz: Double
+        if track != nil && playbackVM.currentSampleRate > 0 {
+            let sourceRate = Double(playbackVM.currentSampleRate)
+            let hwRate = playbackVM.currentHardwareSampleRate > 0 ? playbackVM.currentHardwareSampleRate : sourceRate
+            effectiveRateHz = hwRate
+            if playbackVM.currentDownsampleRatio > 1 {
+                let transition = "\(SignalPathFormatting.formatSampleRate(sourceRate)) → \(SignalPathFormatting.formatSampleRate(hwRate))"
+                halRateSummary = transition
+                ratioBadge = "\(playbackVM.currentDownsampleRatio):1"
+                resamplerLabel = "Integer \(playbackVM.currentDownsampleRatio):1 · \(transition)"
+            } else {
+                let hwStr = SignalPathFormatting.formatSampleRate(hwRate)
+                halRateSummary = "Native \(hwStr)"
+                ratioBadge = "1:1"
+                resamplerLabel = "Native 1:1 (\(hwStr) · Bypassed)"
+            }
+        } else if playbackVM.currentHardwareSampleRate > 0 {
+            effectiveRateHz = playbackVM.currentHardwareSampleRate
+            let hwStr = SignalPathFormatting.formatSampleRate(effectiveRateHz)
+            halRateSummary = "\(hwStr) HAL"
+            ratioBadge = nil
+            resamplerLabel = track == nil ? "Standby (\(hwStr) Clock)" : "Native 1:1 (\(hwStr))"
+        } else {
+            effectiveRateHz = 0
+            halRateSummary = "Standby"
+            ratioBadge = nil
+            resamplerLabel = "Standby"
+        }
+
+        let clockRateLabel = effectiveRateHz > 0
+            ? String(format: "%.1f kHz", effectiveRateHz / 1000.0)
+            : "Standby"
+
+        let telemetry = playbackVM.halEngine.currentOutputTelemetry(
+            sampleRateHz: effectiveRateHz > 0 ? effectiveRateHz : 44_100
+        )
+
+        var bufParts: [String] = []
+        if telemetry.bufferFrameSize > 0 {
+            bufParts.append("HAL \(telemetry.bufferFrameSize) frames (\(String(format: "%.1f", telemetry.bufferMs)) ms)")
+        }
+        if telemetry.ringBufferCapacitySeconds > 0 {
+            bufParts.append("Ring \(String(format: "%.1f", telemetry.ringBufferBufferedSeconds))s / \(Int(telemetry.ringBufferCapacitySeconds.rounded()))s")
+        }
+        let buffersLabel = bufParts.isEmpty ? "Standby" : bufParts.joined(separator: " · ")
+
+        let latencyLabel = telemetry.latencyMs > 0
+            ? String(format: "%.1f ms (%u frames)", telemetry.latencyMs, telemetry.latencyFrames)
+            : "–"
+
+        let outputModeLabel = playbackVM.isHogMode ? "Exclusive Hog Mode" : "CoreAudio Shared HAL"
+
+        let hwBitStr: String
+        if telemetry.physicalBitDepth > 0 {
+            hwBitStr = "\(telemetry.physicalBitDepth)-bit \(telemetry.physicalIsFloat ? "Float" : "Int")"
+        } else {
+            hwBitStr = ""
+        }
+        let rateStr = effectiveRateHz > 0 ? SignalPathFormatting.formatSampleRate(effectiveRateHz) : "Standby"
+        let outputFormatLabel: String
+        if track != nil && !hwBitStr.isEmpty {
+            if anyDSPActive {
+                outputFormatLabel = "32-bit Float → \(hwBitStr) · \(rateStr)"
+            } else {
+                outputFormatLabel = "\(hwBitStr) · \(rateStr)"
+            }
+        } else if !hwBitStr.isEmpty {
+            outputFormatLabel = "\(hwBitStr) · \(rateStr)"
+        } else {
+            outputFormatLabel = rateStr
+        }
+
+        let rawDeviceName = playbackVM.currentDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = rawDeviceName.isEmpty ? "System Output" : rawDeviceName
+
+        return SignalPathDetails(
+            qualityTitle: qualityTitle,
+            qualitySubtitle: qualitySubtitle,
+            isHiRes: isHiRes,
+            isBitPerfect: playbackVM.isBitPerfect,
+            isHogMode: playbackVM.isHogMode,
+            dspActive: anyDSPActive,
+            dspEngineActive: dspEngineActive,
+            sourceFormat: sourceFormat,
+            trackDetail: trackDetail,
+            gaplessLabel: gaplessLabel,
+            decoderName: decoderName,
+            resamplerLabel: resamplerLabel,
+            halRateSummary: halRateSummary,
+            ratioBadge: ratioBadge,
+            clockRateLabel: clockRateLabel,
+            dspSummary: dspSummary,
+            dspFormatLabel: dspFormatLabel,
+            equalizerDetail: equalizerDetail,
+            crossfeedDetail: crossfeedDetail,
+            replayGainDetail: replayGainDetail,
+            volumeDetail: volumeDetail,
+            buffersLabel: buffersLabel,
+            latencyLabel: latencyLabel,
+            outputModeLabel: outputModeLabel,
+            outputFormatLabel: outputFormatLabel,
+            transportLabel: telemetry.transportLabel,
+            deviceName: deviceName
+        )
+    }
+}
+
+struct SignalPathCardSnapshot {
+    let trackTitle: String
+    let artistName: String
+    let albumTitle: String?
+    let artworkImage: NSImage?
+    let statusTitle: String
+    let statusIcon: String
+    let statusColor: Color
+    let isHiRes: Bool
+    let isBitPerfect: Bool
+    let isHogMode: Bool
+    let sourceFormat: String
+    let sourceBadge: String?
+    let decoderName: String
+    let resamplerLabel: String
+    let dspSummary: String
+    let dspFormatLabel: String
+    let equalizerDetail: String
+    let crossfeedDetail: String
+    let replayGainDetail: String
+    let volumeDetail: String
+    let buffersLabel: String
+    let dspActive: Bool
+    let halRateSummary: String
+    let halRatioBadge: String?
+    let clockRateLabel: String
+    let outputModeLabel: String
+    let outputFormatSummary: String
+    let latencyLabel: String
+    let transportLabel: String
+    let gaplessLabel: String
+    let outputDeviceName: String
+
+    init(
+        trackTitle: String,
+        artistName: String,
+        albumTitle: String? = nil,
+        artworkImage: NSImage? = nil,
+        statusTitle: String = "Lossless · Bit-Perfect",
+        statusIcon: String = "checkmark.seal.fill",
+        statusColor: Color = Color(red: 0.78, green: 0.52, blue: 1.0),
+        isHiRes: Bool = false,
+        isBitPerfect: Bool = true,
+        isHogMode: Bool = false,
+        sourceFormat: String = "FLAC · 24-bit · 96 kHz · 2931 kbps · 2 ch",
+        sourceBadge: String? = "HI-RES",
+        decoderName: String = "libFLAC Native Decoder",
+        resamplerLabel: String = "Native 1:1 (96 kHz · Bypassed)",
+        dspSummary: String = "Bypassed (Bit-Transparent)",
+        dspFormatLabel: String = "Bypassed (Bit-Transparent)",
+        equalizerDetail: String = "Off (10-Band 31.5Hz – 16kHz)",
+        crossfeedDetail: String = "Off",
+        replayGainDetail: String = "Off",
+        volumeDetail: String = "Fixed 100% (Bit-Perfect Bypass)",
+        buffersLabel: String = "Standby",
+        dspActive: Bool = false,
+        halRateSummary: String = "Native 96 kHz",
+        halRatioBadge: String? = "1:1",
+        clockRateLabel: String = "96.0 kHz",
+        outputModeLabel: String = "CoreAudio Shared HAL",
+        outputFormatSummary: String = "24-bit Int · 96 kHz",
+        latencyLabel: String = "–",
+        transportLabel: String = "CoreAudio HAL",
+        gaplessLabel: String = "Gapless Enabled",
+        outputDeviceName: String = "MacBook Pro Speakers"
+    ) {
+        self.trackTitle = trackTitle
+        self.artistName = artistName
+        self.albumTitle = albumTitle
+        self.artworkImage = artworkImage
+        self.statusTitle = statusTitle
+        self.statusIcon = statusIcon
+        self.statusColor = statusColor
+        self.isHiRes = isHiRes
+        self.isBitPerfect = isBitPerfect
+        self.isHogMode = isHogMode
+        self.sourceFormat = sourceFormat
+        self.sourceBadge = sourceBadge
+        self.decoderName = decoderName
+        self.resamplerLabel = resamplerLabel
+        self.dspSummary = dspSummary
+        self.dspFormatLabel = dspFormatLabel
+        self.equalizerDetail = equalizerDetail
+        self.crossfeedDetail = crossfeedDetail
+        self.replayGainDetail = replayGainDetail
+        self.volumeDetail = volumeDetail
+        self.buffersLabel = buffersLabel
+        self.dspActive = dspActive
+        self.halRateSummary = halRateSummary
+        self.halRatioBadge = halRatioBadge
+        self.clockRateLabel = clockRateLabel
+        self.outputModeLabel = outputModeLabel
+        self.outputFormatSummary = outputFormatSummary
+        self.latencyLabel = latencyLabel
+        self.transportLabel = transportLabel
+        self.gaplessLabel = gaplessLabel
+        self.outputDeviceName = outputDeviceName
+    }
+
+    @MainActor
+    static func from(
+        playbackVM: PlaybackViewModel,
+        replayGainMode: String = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
+    ) -> SignalPathCardSnapshot {
+        let track = playbackVM.currentTrack
+        let artwork = SignalPathFormatting.loadCachedArtwork(path: track?.albumArtworkPath)
+        let details = SignalPathDetails.from(playbackVM: playbackVM, replayGainMode: replayGainMode)
+
+        let statusIcon: String
+        let statusColor: Color
+        if track == nil {
+            statusIcon = "waveform"
+            statusColor = .secondary
+        } else if playbackVM.currentDownsampleRatio > 1 {
+            statusIcon = "arrow.down.right.circle.fill"
+            statusColor = .orange
+        } else if details.dspActive {
+            statusIcon = "slider.horizontal.3"
+            statusColor = .blue
+        } else if details.isBitPerfect {
+            statusIcon = "checkmark.seal.fill"
+            statusColor = Color(red: 0.78, green: 0.52, blue: 1.0)
+        } else {
+            statusIcon = "checkmark.seal.fill"
+            statusColor = .cyan
+        }
+
+        let sourceBadge: String? = track == nil ? nil : (details.isHiRes ? "HI-RES" : "LOSSLESS")
 
         return SignalPathCardSnapshot(
             trackTitle: track?.title ?? "YM Pro Audio Engine",
             artistName: track?.artistName ?? (track == nil ? "Ready for Bit-Perfect Playback" : "Unknown Artist"),
             albumTitle: track?.albumTitle,
             artworkImage: artwork,
-            statusTitle: status.title,
-            statusIcon: status.icon,
-            statusColor: status.color,
-            isHiRes: isHiRes,
-            isBitPerfect: playbackVM.isBitPerfect,
-            isHogMode: playbackVM.isHogMode,
-            sourceFormat: sourceFormat,
+            statusTitle: details.qualityTitle,
+            statusIcon: statusIcon,
+            statusColor: statusColor,
+            isHiRes: details.isHiRes,
+            isBitPerfect: details.isBitPerfect,
+            isHogMode: details.isHogMode,
+            sourceFormat: details.trackDetail,
             sourceBadge: sourceBadge,
-            dspSummary: dspSummary,
-            dspActive: anyDSPActive,
-            halRateSummary: halRateSummary,
-            halRatioBadge: halRatioBadge,
-            outputDeviceName: deviceName.isEmpty ? "System Output" : deviceName
+            decoderName: details.decoderName,
+            resamplerLabel: details.resamplerLabel,
+            dspSummary: details.dspSummary,
+            dspFormatLabel: details.dspFormatLabel,
+            equalizerDetail: details.equalizerDetail,
+            crossfeedDetail: details.crossfeedDetail,
+            replayGainDetail: details.replayGainDetail,
+            volumeDetail: details.volumeDetail,
+            buffersLabel: details.buffersLabel,
+            dspActive: details.dspActive,
+            halRateSummary: details.halRateSummary,
+            halRatioBadge: details.ratioBadge,
+            clockRateLabel: details.clockRateLabel,
+            outputModeLabel: details.outputModeLabel,
+            outputFormatSummary: details.outputFormatLabel,
+            latencyLabel: details.latencyLabel,
+            transportLabel: details.transportLabel,
+            gaplessLabel: details.gaplessLabel,
+            outputDeviceName: details.deviceName
         )
     }
 }
@@ -225,24 +490,24 @@ struct SignalPathCardView: View {
             // Ambient lighting tuned to the active signal quality
             Circle()
                 .fill(effectiveAccent.opacity(0.24))
-                .frame(width: 340, height: 340)
-                .blur(radius: 90)
-                .offset(x: -180, y: -110)
+                .frame(width: 360, height: 360)
+                .blur(radius: 100)
+                .offset(x: -170, y: -200)
 
             Circle()
                 .fill(Color.cyan.opacity(0.14))
-                .frame(width: 300, height: 300)
-                .blur(radius: 95)
-                .offset(x: 200, y: 120)
+                .frame(width: 320, height: 320)
+                .blur(radius: 105)
+                .offset(x: 190, y: 210)
 
             // Frosted-glass inner card surface (explicit gradients/strokes for crisp ImageRenderer output)
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 headerRow
-                pipelineRow
+                pipelineChainCard
                 Spacer(minLength: 0)
                 footerRow
             }
-            .padding(20)
+            .padding(18)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(
                 LinearGradient(
@@ -329,7 +594,7 @@ struct SignalPathCardView: View {
                     .scaledToFit()
             }
         }
-        .frame(width: 82, height: 82)
+        .frame(width: 74, height: 74)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -355,144 +620,250 @@ struct SignalPathCardView: View {
         )
     }
 
-    private var pipelineRow: some View {
-        HStack(spacing: 8) {
-            pipelineStageCard(
+    private var pipelineChainCard: some View {
+        let trackAccent = Color(red: 0.78, green: 0.52, blue: 1.0)
+        let decoderAccent = Color(red: 0.65, green: 0.55, blue: 1.0)
+        let resamplerAccent: Color = (snapshot.halRatioBadge ?? "1:1") == "1:1" ? .cyan : .orange
+        let dspAccent: Color = snapshot.dspActive ? .blue : .mint
+        let outAccent: Color = snapshot.isHogMode ? .orange : .cyan
+
+        return VStack(alignment: .leading, spacing: 0) {
+            cardStageRow(
                 icon: "music.note",
-                label: "SOURCE FORMAT",
-                value: snapshot.sourceFormat,
+                title: "Track",
                 badge: snapshot.sourceBadge,
-                accent: Color(red: 0.78, green: 0.52, blue: 1.0)
+                accent: trackAccent,
+                lines: [snapshot.sourceFormat, snapshot.gaplessLabel],
+                showArrow: true
             )
 
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Color.white.opacity(0.35))
-
-            pipelineStageCard(
-                icon: "slider.horizontal.3",
-                label: "DSP",
-                value: snapshot.dspSummary,
-                badge: snapshot.dspActive ? "ACTIVE" : "BYPASS",
-                accent: snapshot.dspActive ? .blue : .mint
+            cardStageRow(
+                icon: "cpu",
+                title: "Decoder",
+                badge: nil,
+                accent: decoderAccent,
+                lines: [snapshot.decoderName],
+                showArrow: true
             )
 
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Color.white.opacity(0.35))
-
-            pipelineStageCard(
+            cardStageRow(
                 icon: "waveform.path",
-                label: "COREAUDIO HAL",
-                value: snapshot.halRateSummary,
+                title: "Resampler",
                 badge: snapshot.halRatioBadge,
-                accent: .cyan
+                accent: resamplerAccent,
+                lines: [snapshot.resamplerLabel],
+                showArrow: true
+            )
+
+            cardDSPStageRow(accent: dspAccent)
+
+            cardStageRow(
+                icon: "dot.radiowaves.left.and.right",
+                title: "Output",
+                badge: snapshot.isHogMode ? "EXCLUSIVE" : "SHARED HAL",
+                accent: outAccent,
+                lines: [
+                    "\(snapshot.outputModeLabel) · \(snapshot.outputFormatSummary)",
+                    snapshot.latencyLabel == "–" ? nil : "Latency: \(snapshot.latencyLabel)"
+                ].compactMap { $0 },
+                showArrow: true
+            )
+
+            cardStageRow(
+                icon: "hifispeaker.2.fill",
+                title: "Output Device",
+                badge: snapshot.transportLabel,
+                accent: snapshot.isHogMode ? .orange : trackAccent,
+                lines: [snapshot.outputDeviceName],
+                showArrow: false
             )
         }
-    }
-
-    private func pipelineStageCard(
-        icon: String,
-        label: String,
-        value: String,
-        badge: String?,
-        accent: Color
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(accent)
-
-                Text(label)
-                    .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                    .tracking(0.3)
-                    .foregroundStyle(Color.white.opacity(0.60))
-                    .lineLimit(1)
-
-                Spacer(minLength: 2)
-
-                if let badge, !badge.isEmpty {
-                    Text(badge)
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundStyle(accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(accent.opacity(0.16), in: Capsule())
-                        .fixedSize()
-                }
-            }
-
-            Text(value)
-                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, minHeight: 78, maxHeight: 78, alignment: .topLeading)
-        .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(Color.white.opacity(0.10), lineWidth: 1)
         )
     }
 
-    private var footerRow: some View {
-        VStack(spacing: 10) {
-            Rectangle()
-                .fill(Color.white.opacity(0.10))
-                .frame(height: 1)
+    private func cardStageRow(
+        icon: String,
+        title: String,
+        badge: String?,
+        accent: Color,
+        lines: [String],
+        showArrow: Bool
+    ) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(spacing: 0) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(accent.opacity(0.18))
+                        .frame(width: 22, height: 22)
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
 
-            HStack(spacing: 10) {
-                HStack(spacing: 7) {
-                    Image(systemName: "hifispeaker.2.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(snapshot.isHogMode ? .orange : effectiveAccent)
+                if showArrow {
+                    cardArrowStem(height: lines.count > 1 ? 26 : 16)
+                }
+            }
+            .frame(width: 22)
 
-                    Text(snapshot.outputDeviceName)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
 
-                    Text(snapshot.isHogMode ? "Hog Exclusive" : "Shared HAL")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(snapshot.isHogMode ? .orange : Color.white.opacity(0.70))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            (snapshot.isHogMode ? Color.orange : Color.white).opacity(0.12),
-                            in: Capsule()
-                        )
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 7) {
-                    Image("Logo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 20, height: 20)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
-                        )
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("YM Pro")
-                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                        Text("Bit-Perfect CoreAudio")
-                            .font(.system(size: 8.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(Color.white.opacity(0.55))
+                    if let badge, !badge.isEmpty {
+                        cardBadgePill(badge, accent: accent)
                     }
+
+                    Spacer(minLength: 0)
                 }
+
+                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                    Text(line)
+                        .font(.system(size: 10.5, weight: idx == 0 ? .medium : .regular, design: .monospaced))
+                        .foregroundStyle(idx == 0 ? Color.white.opacity(0.90) : Color.white.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.bottom, showArrow ? 6 : 0)
+        }
+    }
+
+    private func cardDSPStageRow(accent: Color) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(spacing: 0) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(accent.opacity(0.18))
+                        .frame(width: 22, height: 22)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.22))
+                    .frame(width: 1.5)
+                    .frame(maxHeight: .infinity)
+                    .padding(.vertical, 2)
+
+                Image(systemName: "arrowtriangle.down.fill")
+                    .font(.system(size: 6))
+                    .foregroundStyle(Color.white.opacity(0.38))
+                    .padding(.bottom, 2)
+            }
+            .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("DSP")
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+
+                    cardBadgePill(snapshot.dspActive ? "FLOAT32" : "BYPASS", accent: accent)
+
+                    Text("· \(snapshot.dspFormatLabel)")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(alignment: .top, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        cardDSPSubParam("Equalizer", value: snapshot.equalizerDetail)
+                        cardDSPSubParam("ReplayGain", value: snapshot.replayGainDetail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        cardDSPSubParam("Crossfeed", value: snapshot.crossfeedDetail)
+                        cardDSPSubParam("Volume Control", value: snapshot.volumeDetail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                cardDSPSubParam("Buffers", value: snapshot.buffersLabel)
+            }
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func cardDSPSubParam(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .foregroundStyle(Color.white.opacity(0.55))
+            Text(value)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.90))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func cardArrowStem(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.white.opacity(0.22))
+                .frame(width: 1.5, height: max(6, height - 6))
+            Image(systemName: "arrowtriangle.down.fill")
+                .font(.system(size: 6))
+                .foregroundStyle(Color.white.opacity(0.38))
+        }
+        .padding(.top, 2)
+    }
+
+    private func cardBadgePill(_ text: String, accent: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+            .foregroundStyle(accent)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(accent.opacity(0.16), in: Capsule())
+            .fixedSize()
+    }
+
+    private var footerRow: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image("Logo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 20, height: 20)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+                    )
+
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("YM Pro")
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text("Bit-Perfect CoreAudio")
+                        .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                if let ratio = snapshot.halRatioBadge, !ratio.isEmpty {
+                    cardBadgePill(ratio, accent: ratio == "1:1" ? .cyan : .orange)
+                }
+                Text(snapshot.clockRateLabel)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color.green)
             }
         }
     }
@@ -500,7 +871,7 @@ struct SignalPathCardView: View {
 
 @MainActor
 enum SignalPathCardExporter {
-    static let cardSize = CGSize(width: 640, height: 340)
+    static let cardSize = CGSize(width: 620, height: 616)
     static let renderScale: CGFloat = 2.0
 
     static func renderImage(snapshot: SignalPathCardSnapshot) -> NSImage? {

@@ -265,114 +265,54 @@ struct RemoteSignalPathDTO: Codable, Equatable, Sendable {
     let isBitPerfect: Bool
     let isHogMode: Bool
     let dspActive: Bool
+    let trackDetail: String?
+    let gaplessLabel: String?
+    let decoderName: String?
+    let resamplerLabel: String?
+    let dspFormatLabel: String?
+    let equalizerDetail: String?
+    let crossfeedDetail: String?
+    let replayGainDetail: String?
+    let volumeDetail: String?
+    let buffersLabel: String?
+    let latencyLabel: String?
+    let outputModeLabel: String?
+    let outputFormatLabel: String?
+    let transportLabel: String?
 
     @MainActor
     static func from(
         playbackVM: PlaybackViewModel,
         replayGainMode: String = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
     ) -> RemoteSignalPathDTO {
-        let track = playbackVM.currentTrack
-        let dspEngineActive = playbackVM.eqEnabled || playbackVM.crossfeedEnabled
-
-        let qualityTitle: String
-        let qualitySubtitle: String
-        if track == nil {
-            qualityTitle = "Signal Path Idle"
-            qualitySubtitle = "Play a track to inspect live audio routing"
-        } else if playbackVM.currentDownsampleRatio > 1 {
-            qualityTitle = "Downsampled Output"
-            qualitySubtitle = "Integer sample rate division to match DAC capability"
-        } else if dspEngineActive || playbackVM.activeReplayGainDB != nil {
-            qualityTitle = "Enhanced (DSP Active)"
-            qualitySubtitle = "Real-time 32-bit float DSP processing applied"
-        } else if playbackVM.isBitPerfect {
-            qualityTitle = "Lossless · Bit-Perfect"
-            qualitySubtitle = "1:1 direct stream to DAC with zero software alteration"
-        } else if playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999 {
-            qualityTitle = "Enhanced (DSP Active)"
-            qualitySubtitle = "Real-time 32-bit float DSP processing applied"
-        } else {
-            qualityTitle = "Lossless Signal Path"
-            qualitySubtitle = "Bit-accurate decoding with clean system mixer routing"
-        }
-
-        let sourceFormat: String
-        if let track {
-            let format = RemoteTrackDTO.formatLabel(forFilePath: track.filePath)
-            let rate = SignalPathFormatting.formatSampleRate(Double(track.sampleRate))
-            let depth = track.bitDepth > 0 ? "\(track.bitDepth)-bit" : ""
-            let channels = track.channels == 2 ? "Stereo" : "\(track.channels)ch"
-            sourceFormat = [format, rate, depth, channels]
-                .filter { !$0.isEmpty }
-                .joined(separator: " · ")
-        } else {
-            sourceFormat = "No track playing"
-        }
-
-        var dspParts: [String] = []
-        if playbackVM.eqEnabled {
-            let preampStr = abs(playbackVM.eqPreampDB) >= 0.05
-                ? String(format: " %+.1f dB", playbackVM.eqPreampDB)
-                : ""
-            dspParts.append("EQ: \(playbackVM.activeEQPresetName)\(preampStr)")
-        }
-        if playbackVM.crossfeedEnabled {
-            dspParts.append("Crossfeed")
-        }
-        if let rgDB = playbackVM.activeReplayGainDB {
-            let rgPrefix = replayGainMode == "album" ? "Album" : "Track"
-            dspParts.append("\(rgPrefix) \(String(format: "%+.1f dB", rgDB))")
-        }
-        if !playbackVM.isBitPerfect && playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999 {
-            let pct = Int((playbackVM.volume * 100).rounded())
-            dspParts.append("SW Gain \(pct)%")
-        }
-        let dspSummary = dspParts.isEmpty ? "Bypassed (Bit-Transparent)" : dspParts.joined(separator: " · ")
-
-        let halRateSummary: String
-        let ratioBadge: String?
-        let effectiveRateHz: Double
-        if playbackVM.currentSampleRate > 0 {
-            let sourceRate = Double(playbackVM.currentSampleRate)
-            let hwRate = playbackVM.currentHardwareSampleRate > 0 ? playbackVM.currentHardwareSampleRate : sourceRate
-            effectiveRateHz = hwRate
-            if playbackVM.currentDownsampleRatio > 1 {
-                halRateSummary = "\(SignalPathFormatting.formatSampleRate(sourceRate)) → \(SignalPathFormatting.formatSampleRate(hwRate))"
-                ratioBadge = "\(playbackVM.currentDownsampleRatio):1"
-            } else {
-                halRateSummary = "Native \(SignalPathFormatting.formatSampleRate(hwRate))"
-                ratioBadge = "1:1"
-            }
-        } else if playbackVM.currentHardwareSampleRate > 0 {
-            effectiveRateHz = playbackVM.currentHardwareSampleRate
-            halRateSummary = "\(SignalPathFormatting.formatSampleRate(effectiveRateHz)) HAL"
-            ratioBadge = nil
-        } else {
-            effectiveRateHz = 0
-            halRateSummary = "Standby"
-            ratioBadge = nil
-        }
-
-        let clockRateLabel = effectiveRateHz > 0
-            ? String(format: "%.1f kHz", effectiveRateHz / 1000.0)
-            : "Standby"
-
-        let rawDeviceName = playbackVM.currentDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let deviceName = rawDeviceName.isEmpty ? "System Output" : rawDeviceName
-
+        let info = SignalPathDetails.from(playbackVM: playbackVM, replayGainMode: replayGainMode)
         return RemoteSignalPathDTO(
-            qualityTitle: qualityTitle,
-            qualitySubtitle: qualitySubtitle,
-            sourceFormat: sourceFormat,
-            dspSummary: dspSummary,
-            halRateSummary: halRateSummary,
-            clockRateLabel: clockRateLabel,
-            ratioBadge: ratioBadge,
-            deviceName: deviceName,
+            qualityTitle: info.qualityTitle,
+            qualitySubtitle: info.qualitySubtitle,
+            sourceFormat: info.sourceFormat,
+            dspSummary: info.dspSummary,
+            halRateSummary: info.halRateSummary,
+            clockRateLabel: info.clockRateLabel,
+            ratioBadge: info.ratioBadge,
+            deviceName: info.deviceName,
             deviceUID: playbackVM.halEngine.currentDeviceUID,
-            isBitPerfect: playbackVM.isBitPerfect,
-            isHogMode: playbackVM.isHogMode,
-            dspActive: dspEngineActive
+            isBitPerfect: info.isBitPerfect,
+            isHogMode: info.isHogMode,
+            dspActive: info.dspEngineActive,
+            trackDetail: info.trackDetail,
+            gaplessLabel: info.gaplessLabel,
+            decoderName: info.decoderName,
+            resamplerLabel: info.resamplerLabel,
+            dspFormatLabel: info.dspFormatLabel,
+            equalizerDetail: info.equalizerDetail,
+            crossfeedDetail: info.crossfeedDetail,
+            replayGainDetail: info.replayGainDetail,
+            volumeDetail: info.volumeDetail,
+            buffersLabel: info.buffersLabel,
+            latencyLabel: info.latencyLabel,
+            outputModeLabel: info.outputModeLabel,
+            outputFormatLabel: info.outputFormatLabel,
+            transportLabel: info.transportLabel
         )
     }
 }

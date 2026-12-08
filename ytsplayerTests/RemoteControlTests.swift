@@ -481,12 +481,21 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertTrue(rootHTMLText.contains(".dpb{"))
         XCTAssertTrue(rootHTMLText.contains(".qdh{"))
         XCTAssertTrue(rootHTMLText.contains(#"send("moveQueueItem""#))
+        XCTAssertTrue(rootHTMLText.contains(#"id="shareSignalBtn""#))
+        XCTAssertTrue(rootHTMLText.contains("/api/signal-card.png"))
+        XCTAssertTrue(rootHTMLText.contains(#"id="spDecoder""#))
+        XCTAssertTrue(rootHTMLText.contains(#"id="spBuf""#))
 
-        // 2. Unauthenticated GET /api/artwork/test.jpg -> 401
+        // 2. Unauthenticated GET /api/artwork/test.jpg and /api/signal-card.png -> 401
         let artworkURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/artwork/test.jpg"))
         let (_, artResp) = try await session.data(from: artworkURL)
         let artHTTP = try XCTUnwrap(artResp as? HTTPURLResponse)
         XCTAssertEqual(artHTTP.statusCode, 401)
+
+        let cardURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/signal-card.png"))
+        let (_, cardUnauthResp) = try await session.data(from: cardURL)
+        let cardUnauthHTTP = try XCTUnwrap(cardUnauthResp as? HTTPURLResponse)
+        XCTAssertEqual(cardUnauthHTTP.statusCode, 401)
 
         // 3. Unauthenticated WebSocket upgrade /ws -> 401
         let wsClient = WebSocketTestClient()
@@ -636,6 +645,18 @@ final class RemoteControlTests: XCTestCase {
         let traversalResp = try await RawLoopbackHTTPClient.send(host: "127.0.0.1", port: port, rawRequest: traversalRawReq)
         XCTAssertEqual(traversalResp.statusCode, 404)
 
+        // 2b. Authenticated GET /api/signal-card.png -> 200 valid PNG
+        let cardURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/signal-card.png"))
+        var cardReq = URLRequest(url: cardURL)
+        cardReq.setValue("Bearer \(sessionToken)", forHTTPHeaderField: "Authorization")
+        let (cardData, cardResp) = try await session.data(for: cardReq)
+        let cardHTTP = try XCTUnwrap(cardResp as? HTTPURLResponse)
+        XCTAssertEqual(cardHTTP.statusCode, 200)
+        XCTAssertEqual(cardHTTP.value(forHTTPHeaderField: "Content-Type"), "image/png")
+        XCTAssertEqual(cardHTTP.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+        XCTAssertGreaterThan(cardData.count, 1000)
+        XCTAssertEqual(Array(cardData.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
+
         // 3. Connect authenticated URLSessionWebSocketTask via ympro-auth.<sessionToken>
         let wsClient = WebSocketTestClient()
         defer { wsClient.close() }
@@ -651,6 +672,10 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertTrue(initialSnapshot.allowHardwareControl)
         XCTAssertEqual(initialSnapshot.currentTrack?.title, "So What")
         XCTAssertEqual(initialSnapshot.currentTrack?.artworkURL, "/api/artwork/\(testArtworkName)")
+        XCTAssertEqual(initialSnapshot.signalPath.decoderName, "libFLAC Native Decoder")
+        XCTAssertNotNil(initialSnapshot.signalPath.trackDetail)
+        XCTAssertNotNil(initialSnapshot.signalPath.buffersLabel)
+        XCTAssertNotNil(initialSnapshot.signalPath.transportLabel)
         XCTAssertEqual(initialSnapshot.queue.count, 2)
         XCTAssertEqual(harness.server.connectedClientsCount, 1)
 

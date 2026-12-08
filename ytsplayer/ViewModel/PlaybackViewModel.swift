@@ -324,6 +324,8 @@ final class PlaybackViewModel: ObservableObject {
     private let db: DatabasePool?
     private var gaplessTrackEnqueued: Bool = false
     private var enqueuedGaplessItemId: UUID?
+
+    var isGaplessEnqueued: Bool { gaplessTrackEnqueued }
     private var pollerCancellable: AnyCancellable?
     private var deviceCancellable: AnyCancellable?
     private var hogCancellable: AnyCancellable?

@@ -1584,6 +1584,160 @@ final class CoreAudioHALEngine {
         // 3. Per-device DeviceIsAlive & DataSource listeners on currentDeviceID
         registerCurrentDeviceListeners()
     }
+
+    // MARK: - Live Signal Path Telemetry
+
+    struct OutputTelemetry: Equatable, Sendable {
+        let bufferFrameSize: UInt32
+        let latencyFrames: UInt32
+        let bufferMs: Double
+        let latencyMs: Double
+        let ringBufferBufferedSeconds: Double
+        let ringBufferCapacitySeconds: Double
+        let physicalBitDepth: Int
+        let physicalIsFloat: Bool
+        let transportLabel: String
+    }
+
+    /// Reads live HAL buffer size, latency, stream physical bit depth, transport type, and ring buffer depth.
+    func currentOutputTelemetry(sampleRateHz: Double) -> OutputTelemetry {
+        let rate = sampleRateHz > 0 ? sampleRateHz : 44_100.0
+        let bufferedFrames = context.pointee.ringBuffer.map { Double(RingBuffer_AvailableToRead($0)) } ?? 0
+        let capacityFrames = Double(context.pointee.ringBuffer?.pointee.capacityFrames ?? 0)
+        let ringBufferedSec = bufferedFrames / rate
+        let ringCapacitySec = capacityFrames / rate
+
+        guard currentDeviceID != kAudioObjectUnknown else {
+            return OutputTelemetry(
+                bufferFrameSize: 0,
+                latencyFrames: 0,
+                bufferMs: 0,
+                latencyMs: 0,
+                ringBufferBufferedSeconds: ringBufferedSec,
+                ringBufferCapacitySeconds: ringCapacitySec,
+                physicalBitDepth: 0,
+                physicalIsFloat: true,
+                transportLabel: "System Output"
+            )
+        }
+
+        let bufferFrames = readUInt32Property(
+            objectID: currentDeviceID,
+            selector: kAudioDevicePropertyBufferFrameSize,
+            scope: kAudioDevicePropertyScopeOutput
+        ) ?? readUInt32Property(
+            objectID: currentDeviceID,
+            selector: kAudioDevicePropertyBufferFrameSize,
+            scope: kAudioObjectPropertyScopeGlobal
+        ) ?? 0
+
+        let deviceLatency = readUInt32Property(
+            objectID: currentDeviceID,
+            selector: kAudioDevicePropertyLatency,
+            scope: kAudioDevicePropertyScopeOutput
+        ) ?? 0
+
+        let safetyOffset = readUInt32Property(
+            objectID: currentDeviceID,
+            selector: kAudioDevicePropertySafetyOffset,
+            scope: kAudioDevicePropertyScopeOutput
+        ) ?? 0
+
+        var streamLatency: UInt32 = 0
+        var physicalBitDepth = 0
+        var physicalIsFloat = true
+        if let firstStreamID = firstOutputStreamID(for: currentDeviceID) {
+            streamLatency = readUInt32Property(
+                objectID: firstStreamID,
+                selector: kAudioStreamPropertyLatency,
+                scope: kAudioObjectPropertyScopeGlobal
+            ) ?? 0
+
+            var physAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyPhysicalFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var asbd = AudioStreamBasicDescription()
+            var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            if AudioObjectGetPropertyData(firstStreamID, &physAddr, 0, nil, &asbdSize, &asbd) == noErr {
+                physicalBitDepth = Int(asbd.mBitsPerChannel)
+                physicalIsFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            }
+        }
+
+        let totalLatencyFrames = bufferFrames &+ deviceLatency &+ safetyOffset &+ streamLatency
+        let bufferMs = rate > 0 && bufferFrames > 0 ? (Double(bufferFrames) / rate) * 1000.0 : 0.0
+        let latencyMs = rate > 0 && totalLatencyFrames > 0 ? (Double(totalLatencyFrames) / rate) * 1000.0 : 0.0
+
+        let transportRaw = readUInt32Property(
+            objectID: currentDeviceID,
+            selector: kAudioDevicePropertyTransportType,
+            scope: kAudioObjectPropertyScopeGlobal
+        ) ?? 0
+        let transportLabel = Self.transportDisplayName(for: transportRaw)
+
+        return OutputTelemetry(
+            bufferFrameSize: bufferFrames,
+            latencyFrames: totalLatencyFrames,
+            bufferMs: bufferMs,
+            latencyMs: latencyMs,
+            ringBufferBufferedSeconds: ringBufferedSec,
+            ringBufferCapacitySeconds: ringCapacitySec,
+            physicalBitDepth: physicalBitDepth,
+            physicalIsFloat: physicalIsFloat,
+            transportLabel: transportLabel
+        )
+    }
+
+    private func readUInt32Property(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope
+    ) -> UInt32? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(objectID, &addr) else { return nil }
+        var val: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &val) == noErr ? val : nil
+    }
+
+    private func firstOutputStreamID(for deviceID: AudioObjectID) -> AudioStreamID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioStreamID>.size) else {
+            return nil
+        }
+        let count = Int(size) / MemoryLayout<AudioStreamID>.size
+        var streamIDs = [AudioStreamID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &streamIDs) == noErr else {
+            return nil
+        }
+        return streamIDs.first
+    }
+
+    private static func transportDisplayName(for rawType: UInt32) -> String {
+        switch rawType {
+        case kAudioDeviceTransportTypeBuiltIn: return "Built-In"
+        case kAudioDeviceTransportTypeUSB: return "USB Audio"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "Bluetooth"
+        case kAudioDeviceTransportTypeAirPlay: return "AirPlay"
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "HDMI / DP"
+        case kAudioDeviceTransportTypeThunderbolt: return "Thunderbolt"
+        case kAudioDeviceTransportTypeAggregate: return "Aggregate"
+        case kAudioDeviceTransportTypeVirtual: return "Virtual"
+        default: return "CoreAudio HAL"
+        }
+    }
 }
 import Foundation
 import CoreAudio

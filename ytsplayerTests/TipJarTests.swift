@@ -210,8 +210,14 @@ final class TipJarTests: XCTestCase {
         let idleImage = try XCTUnwrap(SignalPathCardExporter.renderImage(snapshot: idleSnapshot))
         XCTAssertEqual(idleImage.size, SignalPathCardExporter.cardSize)
         let idleBitmap = try XCTUnwrap(idleImage.representations.compactMap { $0 as? NSBitmapImageRep }.first)
-        XCTAssertEqual(idleBitmap.pixelsWide, 1280)
-        XCTAssertEqual(idleBitmap.pixelsHigh, 680)
+        XCTAssertEqual(
+            idleBitmap.pixelsWide,
+            Int(SignalPathCardExporter.cardSize.width * SignalPathCardExporter.renderScale)
+        )
+        XCTAssertEqual(
+            idleBitmap.pixelsHigh,
+            Int(SignalPathCardExporter.cardSize.height * SignalPathCardExporter.renderScale)
+        )
 
         let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.yonesh.ympro.tests.signalpath.\(UUID().uuidString)"))
         defer { pasteboard.releaseGlobally() }

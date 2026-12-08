@@ -368,6 +368,13 @@ final class RemoteControlServer: ObservableObject {
             return await server.resolveLogoPNGData()
         }
 
+        transport.signalCardDataProvider = { [weak self] in
+            await MainActor.run {
+                guard let playbackVM = self?.playbackVM else { return nil }
+                return SignalPathCardExporter.pngData(playbackVM: playbackVM)
+            }
+        }
+
         transport.apiRequestHandler = { [weak self, db] request in
             await RemoteLibraryAPI.handleRequest(request, server: self, db: db)
         }
@@ -2067,6 +2074,7 @@ private final class RemoteTransport: @unchecked Sendable {
     var onWebSocketTextMessage: (@Sendable (UUID, String) -> Void)?
     var onPairAttemptProcessed: (@Sendable () -> Void)?
     var logoDataProvider: (@Sendable () async -> Data?)?
+    var signalCardDataProvider: (@Sendable () async -> Data?)?
     var apiRequestHandler: (@Sendable (RemoteHTTPRequest) async -> HTTPAPIResult)?
 
     init(security: RemoteSecurityManager, advertiseBonjour: Bool) {
@@ -2565,6 +2573,13 @@ private final class RemoteTransport: @unchecked Sendable {
             }
             serveLogo(request, on: context, includeBody: request.method != "HEAD")
 
+        case "/api/signal-card.png":
+            guard request.method == "GET" || request.method == "HEAD" else {
+                sendMethodNotAllowed(on: context, allowed: "GET, HEAD")
+                return
+            }
+            serveSignalCardLocked(request, on: context, includeBody: request.method != "HEAD")
+
         case "/api/pair":
             guard request.method == "POST" else {
                 sendMethodNotAllowed(on: context, allowed: "POST")
@@ -2717,6 +2732,59 @@ private final class RemoteTransport: @unchecked Sendable {
                         ("Content-Type", "image/png"),
                         ("X-Content-Type-Options", "nosniff"),
                         ("Cache-Control", "public, max-age=86400")
+                    ],
+                    body: pngData,
+                    includeBody: includeBody,
+                    keepAlive: keepAlive
+                )
+                self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
+            }
+        }
+    }
+
+    private func serveSignalCardLocked(_ request: RemoteHTTPRequest, on context: ConnectionContext, includeBody: Bool) {
+        let initialKeepAlive = request.wantsKeepAlive && !context.clientDidEOF
+        guard security.validateRequest(headers: request.headers) != nil else {
+            let response = HTTPResponseBuilder.jsonError(
+                status: 401,
+                reason: "Unauthorized",
+                code: "unauthorized",
+                message: "Authentication required.",
+                includeBody: includeBody,
+                keepAlive: initialKeepAlive
+            )
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: initialKeepAlive)
+            return
+        }
+
+        let clientID = context.id
+        let provider = signalCardDataProvider
+        Task { [weak self] in
+            let pngData = await provider?()
+            self?.networkQueue.async { [weak self] in
+                guard let self, let current = self.connections[clientID], current.mode == .http else { return }
+                let keepAlive = request.wantsKeepAlive && !current.clientDidEOF
+                guard let pngData else {
+                    let response = HTTPResponseBuilder.jsonError(
+                        status: 500,
+                        reason: "Internal Server Error",
+                        code: "render_failed",
+                        message: "Could not render signal path card.",
+                        includeBody: includeBody,
+                        keepAlive: keepAlive
+                    )
+                    self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
+                    return
+                }
+
+                let response = HTTPResponseBuilder.build(
+                    status: 200,
+                    reason: "OK",
+                    headers: [
+                        ("Content-Type", "image/png"),
+                        ("Content-Disposition", "inline; filename=\"YM-Pro-Signal-Path.png\""),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store")
                     ],
                     body: pngData,
                     includeBody: includeBody,

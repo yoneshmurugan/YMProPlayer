@@ -11,6 +11,7 @@ struct SignalPathPopoverView: View {
     @ObservedObject var playbackVM: PlaybackViewModel
     @AppStorage("outputDeviceUID") private var selectedDeviceUID: String = ""
     @AppStorage("replayGainMode") private var replayGainMode: String = "off"
+    @AppStorage("isGaplessEnabled") private var isGaplessEnabled: Bool = true
 
     @State private var outputDevices: [AudioDevice] = CoreAudioController.shared.getAvailableOutputDevices()
     @State private var isDevicePickerExpanded = false
@@ -20,148 +21,104 @@ struct SignalPathPopoverView: View {
 
     var onOpenEqualizer: (() -> Void)? = nil
 
-    private enum SignalQuality {
-        case idle
-        case losslessBitPerfect
-        case lossless
-        case enhanced
-        case downsampled
-
-        var title: String {
-            switch self {
-            case .idle: return "Signal Path Idle"
-            case .losslessBitPerfect: return "Lossless · Bit-Perfect"
-            case .lossless: return "Lossless Signal Path"
-            case .enhanced: return "Enhanced (DSP Active)"
-            case .downsampled: return "Downsampled Output"
-            }
-        }
-
-        var subtitle: String {
-            switch self {
-            case .idle: return "Play a track to inspect live audio routing"
-            case .losslessBitPerfect: return "1:1 direct stream to DAC with zero software alteration"
-            case .lossless: return "Bit-accurate decoding with clean system mixer routing"
-            case .enhanced: return "Real-time 32-bit float DSP processing applied"
-            case .downsampled: return "Integer sample rate division to match DAC capability"
-            }
-        }
-
-        var color: Color {
-            switch self {
-            case .idle: return .secondary
-            case .losslessBitPerfect: return Color(red: 0.78, green: 0.52, blue: 1.0)
-            case .lossless: return .cyan
-            case .enhanced: return .blue
-            case .downsampled: return .orange
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .idle: return "waveform"
-            case .losslessBitPerfect: return "sparkles"
-            case .lossless: return "checkmark.seal.fill"
-            case .enhanced: return "slider.horizontal.3"
-            case .downsampled: return "arrow.down.right.circle.fill"
-            }
-        }
+    private var details: SignalPathDetails {
+        SignalPathDetails.from(
+            playbackVM: playbackVM,
+            replayGainMode: replayGainMode,
+            isGaplessEnabled: isGaplessEnabled
+        )
     }
 
-    private var overallQuality: SignalQuality {
-        guard playbackVM.currentTrack != nil else { return .idle }
-        if playbackVM.currentDownsampleRatio > 1 { return .downsampled }
-        if playbackVM.eqEnabled || playbackVM.crossfeedEnabled || playbackVM.activeReplayGainDB != nil {
-            return .enhanced
-        }
-        if playbackVM.isBitPerfect {
-            return .losslessBitPerfect
-        }
-        if playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999 {
-            return .enhanced
-        }
-        return .lossless
+    private var qualityAccent: Color {
+        guard playbackVM.currentTrack != nil else { return .secondary }
+        if playbackVM.currentDownsampleRatio > 1 { return .orange }
+        if details.dspActive { return .blue }
+        if details.isBitPerfect { return Color(red: 0.78, green: 0.52, blue: 1.0) }
+        return .cyan
+    }
+
+    private var qualityIcon: String {
+        guard playbackVM.currentTrack != nil else { return "waveform" }
+        if playbackVM.currentDownsampleRatio > 1 { return "arrow.down.right.circle.fill" }
+        if details.dspActive { return "slider.horizontal.3" }
+        if details.isBitPerfect { return "sparkles" }
+        return "checkmark.seal.fill"
     }
 
     private var dspActive: Bool {
-        playbackVM.eqEnabled || playbackVM.crossfeedEnabled
+        details.dspEngineActive
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            qualityHeader
+        let info = details
+        VStack(alignment: .leading, spacing: 12) {
+            qualityHeader(info)
 
             Divider()
-                .opacity(0.4)
+                .opacity(0.35)
 
-            // ── Pipeline Stages ────────────────────────────────────────────
-            VStack(alignment: .leading, spacing: 0) {
-                stageRow(
-                    icon: "music.note",
-                    title: "Source Format",
-                    detail: sourceFormatDetail,
-                    badge: sourceFormatBadge,
-                    accent: playbackVM.currentTrack != nil ? .purple : .secondary,
-                    isLast: false
-                )
+            // ── Pipeline Stages (Track → Decoder → Resampler → DSP Tree → Output → Device) ──
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    signalStageNode(
+                        icon: "music.note",
+                        title: "Track",
+                        accent: playbackVM.currentTrack != nil ? Color(red: 0.78, green: 0.52, blue: 1.0) : .secondary,
+                        badge: playbackVM.currentTrack == nil ? nil : (info.isHiRes ? "HI-RES" : "LOSSLESS"),
+                        lines: playbackVM.currentTrack != nil
+                            ? [info.trackDetail, info.gaplessLabel]
+                            : [info.trackDetail],
+                        showArrowAfter: true
+                    )
 
-                stageRow(
-                    icon: "gauge.with.dots.needle.67percent",
-                    title: "ReplayGain",
-                    detail: replayGainDetail,
-                    badge: replayGainBadge,
-                    accent: playbackVM.activeReplayGainDB != nil ? .blue : .secondary,
-                    isLast: false
-                )
+                    signalStageNode(
+                        icon: "cpu",
+                        title: "Decoder",
+                        accent: playbackVM.currentTrack != nil ? Color(red: 0.65, green: 0.55, blue: 1.0) : .secondary,
+                        badge: nil,
+                        lines: [info.decoderName],
+                        showArrowAfter: true
+                    )
 
-                stageRow(
-                    icon: "dial.max",
-                    title: "EQ & Preamp / Crossfeed",
-                    detail: dspDetail,
-                    badge: dspBadge,
-                    accent: dspActive ? .blue : .secondary,
-                    actionLabel: "Studio…",
-                    action: {
-                        dismiss()
-                        if let onOpenEqualizer {
-                            onOpenEqualizer()
-                        } else {
-                            NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
-                        }
-                    },
-                    isLast: false
-                )
+                    signalStageNode(
+                        icon: "waveform.path",
+                        title: "Resampler",
+                        accent: playbackVM.currentDownsampleRatio > 1 ? .orange : (playbackVM.currentSampleRate > 0 ? .cyan : .secondary),
+                        badge: info.ratioBadge,
+                        lines: [info.resamplerLabel],
+                        showArrowAfter: true
+                    )
 
-                stageRow(
-                    icon: "waveform.path",
-                    title: "Sample Rate Conversion",
-                    detail: sampleRateDetail,
-                    badge: sampleRateBadge,
-                    accent: playbackVM.currentDownsampleRatio > 1 ? .orange : (playbackVM.currentSampleRate > 0 ? .cyan : .secondary),
-                    isLast: false
-                )
+                    dspStageTree(info)
 
-                stageRow(
-                    icon: playbackVM.isVolumeControlLocked ? "lock.fill" : "speaker.wave.2.fill",
-                    title: "Volume Control",
-                    detail: volumeDetail,
-                    badge: volumeBadge,
-                    accent: playbackVM.isBitPerfect ? Color(red: 0.78, green: 0.52, blue: 1.0) : (playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999 ? .blue : .cyan),
-                    isLast: false
-                )
+                    signalStageNode(
+                        icon: "dot.radiowaves.left.and.right",
+                        title: "Output",
+                        accent: info.isHogMode ? .orange : .cyan,
+                        badge: info.isHogMode ? "EXCLUSIVE" : "SHARED HAL",
+                        lines: [
+                            info.outputModeLabel,
+                            info.outputFormatLabel,
+                            info.latencyLabel == "–" ? nil : "Latency: \(info.latencyLabel)"
+                        ].compactMap { $0 },
+                        showArrowAfter: true
+                    )
 
-                stageRow(
-                    icon: "hifispeaker.2.fill",
-                    title: "CoreAudio HAL Output",
-                    detail: playbackVM.currentDeviceName,
-                    badge: playbackVM.isHogMode ? "Hog Exclusive" : "Shared HAL",
-                    accent: playbackVM.isHogMode ? .orange : .purple,
-                    isLast: true
-                )
+                    signalStageNode(
+                        icon: "hifispeaker.2.fill",
+                        title: "Output Device",
+                        accent: info.isHogMode ? .orange : Color(red: 0.78, green: 0.52, blue: 1.0),
+                        badge: info.transportLabel,
+                        lines: [info.deviceName],
+                        showArrowAfter: false
+                    )
+                }
+                .padding(.vertical, 2)
             }
+            .frame(maxHeight: 340)
 
             Divider()
-                .opacity(0.4)
+                .opacity(0.35)
 
             // ── Quick Output Device Switcher ──────────────────────────────
             VStack(alignment: .leading, spacing: 8) {
@@ -257,7 +214,7 @@ struct SignalPathPopoverView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .padding(16)
-        .frame(width: 360)
+        .frame(width: 392)
         .onAppear {
             outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
         }
@@ -272,25 +229,26 @@ struct SignalPathPopoverView: View {
 
     // MARK: - Subviews
 
-    private var qualityHeader: some View {
-        HStack(spacing: 12) {
+    private func qualityHeader(_ info: SignalPathDetails) -> some View {
+        let accent = qualityAccent
+        return HStack(spacing: 12) {
             ZStack {
                 Circle()
-                    .fill(overallQuality.color.opacity(0.18))
-                    .frame(width: 38, height: 38)
+                    .fill(accent.opacity(0.18))
+                    .frame(width: 36, height: 36)
                 Circle()
-                    .stroke(overallQuality.color.opacity(0.55), lineWidth: 1)
-                    .frame(width: 38, height: 38)
-                Image(systemName: overallQuality.icon)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(overallQuality.color)
+                    .stroke(accent.opacity(0.55), lineWidth: 1)
+                    .frame(width: 36, height: 36)
+                Image(systemName: qualityIcon)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(accent)
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(overallQuality.title)
+                Text(info.qualityTitle)
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
-                Text(overallQuality.subtitle)
+                Text(info.qualitySubtitle)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -357,38 +315,27 @@ struct SignalPathPopoverView: View {
         }
     }
 
-    private func stageRow(
+    private func signalStageNode(
         icon: String,
         title: String,
-        detail: String,
-        badge: String?,
         accent: Color,
-        actionLabel: String? = nil,
-        action: (() -> Void)? = nil,
-        isLast: Bool
+        badge: String?,
+        lines: [String],
+        showArrowAfter: Bool
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            // Vertical pipeline rail
+        HStack(alignment: .top, spacing: 11) {
             VStack(spacing: 0) {
                 ZStack {
-                    Circle()
-                        .fill(accent.opacity(0.2))
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(accent.opacity(0.16))
                         .frame(width: 24, height: 24)
                     Image(systemName: icon)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(accent)
                 }
 
-                if !isLast {
-                    Rectangle()
-                        .fill(
-                            LinearGradient(
-                                colors: [accent.opacity(0.45), Color.primary.opacity(0.12)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: 1.5, height: 22)
+                if showArrowAfter {
+                    arrowConnector(height: 18)
                 }
             }
             .frame(width: 24)
@@ -396,17 +343,8 @@ struct SignalPathPopoverView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
-
-                    Spacer(minLength: 4)
-
-                    if let actionLabel, let action {
-                        Button(actionLabel, action: action)
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundStyle(Color.accentColor)
-                    }
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
 
                     if let badge, !badge.isEmpty {
                         Text(badge)
@@ -416,103 +354,111 @@ struct SignalPathPopoverView: View {
                             .padding(.vertical, 2)
                             .background(accent.opacity(0.14), in: Capsule())
                     }
+
+                    Spacer(minLength: 0)
                 }
 
-                Text(detail)
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                    Text(line)
+                        .font(.system(size: 11, weight: idx == 0 ? .medium : .regular, design: .monospaced))
+                        .foregroundStyle(idx == 0 ? Color.primary.opacity(0.90) : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .padding(.top, 1)
+            .padding(.bottom, showArrowAfter ? 8 : 2)
         }
     }
 
-    // MARK: - Stage Strings
+    private func dspStageTree(_ info: SignalPathDetails) -> some View {
+        let accent: Color = info.dspActive ? .blue : .secondary
+        return HStack(alignment: .top, spacing: 11) {
+            VStack(spacing: 0) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(accent.opacity(0.16))
+                        .frame(width: 24, height: 24)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
 
-    private var sourceFormatDetail: String {
-        guard let track = playbackVM.currentTrack else { return "No track playing" }
-        let ext = (track.filePath as NSString).pathExtension.uppercased()
-        let rate = formatSampleRate(Double(track.sampleRate))
-        let depth = track.bitDepth > 0 ? "\(track.bitDepth)-bit" : ""
-        let ch = track.channels == 2 ? "Stereo" : "\(track.channels)ch"
-        return [ext.isEmpty ? "AUDIO" : ext, rate, depth, ch]
-            .filter { !$0.isEmpty }
-            .joined(separator: " · ")
-    }
+                // Continuous vertical rail spanning the DSP sub-parameters ending in a directional arrow
+                Rectangle()
+                    .fill(Color.primary.opacity(0.22))
+                    .frame(width: 1.5)
+                    .frame(maxHeight: .infinity)
+                    .padding(.vertical, 2)
 
-    private var sourceFormatBadge: String? {
-        guard let track = playbackVM.currentTrack else { return nil }
-        return track.bitDepth >= 24 || track.sampleRate >= 96000 ? "HI-RES" : "LOSSLESS"
-    }
-
-    private var replayGainDetail: String {
-        if let db = playbackVM.activeReplayGainDB {
-            let modeLabel = replayGainMode == "album" ? "Album Gain" : "Track Gain"
-            return "\(modeLabel) (\(String(format: "%+.2f dB", db)))"
-        }
-        return replayGainMode == "off" ? "Off (Bit-Transparent)" : "No ReplayGain Tag"
-    }
-
-    private var replayGainBadge: String? {
-        playbackVM.activeReplayGainDB != nil ? "ACTIVE" : "BYPASS"
-    }
-
-    private var dspDetail: String {
-        var parts: [String] = []
-        if playbackVM.eqEnabled {
-            let preampStr = abs(playbackVM.eqPreampDB) >= 0.05
-                ? String(format: " %+.1f dB", playbackVM.eqPreampDB)
-                : ""
-            parts.append("EQ: \(playbackVM.activeEQPresetName)\(preampStr)")
-        }
-        if playbackVM.crossfeedEnabled {
-            parts.append("Bauer Crossfeed")
-        }
-        return parts.isEmpty ? "Bypassed (Bit-Transparent)" : parts.joined(separator: " · ")
-    }
-
-    private var dspBadge: String? {
-        dspActive ? "32-BIT FLOAT" : "BYPASS"
-    }
-
-    private var sampleRateDetail: String {
-        guard playbackVM.currentSampleRate > 0 else { return "Waiting for stream" }
-        let sourceRate = Double(playbackVM.currentSampleRate)
-        let hwRate = playbackVM.currentHardwareSampleRate > 0 ? playbackVM.currentHardwareSampleRate : sourceRate
-        if playbackVM.currentDownsampleRatio > 1 {
-            return "\(formatSampleRate(sourceRate)) → \(formatSampleRate(hwRate))"
-        }
-        return "Native \(formatSampleRate(hwRate)) (No Resampling)"
-    }
-
-    private var sampleRateBadge: String? {
-        guard playbackVM.currentSampleRate > 0 else { return nil }
-        return playbackVM.currentDownsampleRatio > 1 ? "\(playbackVM.currentDownsampleRatio):1" : "1:1"
-    }
-
-    private var volumeDetail: String {
-        let pct = Int((playbackVM.volume * 100).rounded())
-        if playbackVM.isBitPerfect {
-            if playbackVM.hasHardwareVolume && !playbackVM.isHogMode {
-                return "Hardware DAC Volume (\(pct)%)"
+                Image(systemName: "arrowtriangle.down.fill")
+                    .font(.system(size: 6.5))
+                    .foregroundStyle(Color.primary.opacity(0.38))
+                    .padding(.bottom, 2)
             }
-            return "Fixed 100% (Bit-Perfect Bypass)"
+            .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("DSP")
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+
+                    Text(info.dspActive ? "FLOAT32" : "BYPASS")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.14), in: Capsule())
+
+                    Spacer(minLength: 4)
+
+                    Button("Studio…") {
+                        dismiss()
+                        if let onOpenEqualizer {
+                            onOpenEqualizer()
+                        } else {
+                            NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.accentColor)
+                }
+
+                Text(info.dspFormatLabel)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.primary.opacity(0.9))
+
+                dspSubParam("Equalizer", value: info.equalizerDetail)
+                dspSubParam("Crossfeed", value: info.crossfeedDetail)
+                dspSubParam("ReplayGain", value: info.replayGainDetail)
+                dspSubParam("Volume Control", value: info.volumeDetail)
+                dspSubParam("Buffers", value: info.buffersLabel)
+            }
+            .padding(.bottom, 8)
         }
-        if playbackVM.usesSoftwareVolume {
-            return "Software Gain (\(pct)%)"
-        }
-        return "Hardware Volume (\(pct)%)"
     }
 
-    private var volumeBadge: String? {
-        if playbackVM.isBitPerfect && (!playbackVM.hasHardwareVolume || playbackVM.isHogMode) {
-            return "FIXED"
+    private func dspSubParam(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                .foregroundStyle(.primary.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
         }
-        return playbackVM.usesSoftwareVolume ? "SW" : "HW"
     }
 
-    private func formatSampleRate(_ hz: Double) -> String {
-        SignalPathFormatting.formatSampleRate(hz)
+    private func arrowConnector(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.22))
+                .frame(width: 1.5, height: max(6, height - 6))
+            Image(systemName: "arrowtriangle.down.fill")
+                .font(.system(size: 6.5))
+                .foregroundStyle(Color.primary.opacity(0.38))
+        }
+        .padding(.top, 2)
     }
 }
