@@ -901,6 +901,608 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertTrue(collector.snapshot[1].isFreshPairing)
     }
 
+    // MARK: - 4. Milestone 2 Library, Windowed Queue, Play Guards & HTTP/1.1 Keep-Alive
+
+    @MainActor
+    func testLibraryEndpointsReturn503WhenDatabaseIsUnavailable() async throws {
+        let harness = try await makeRunningServerHarness(includeDatabase: false)
+        defer { harness.tearDown() }
+
+        let port = harness.server.activePort
+        let session = Self.makeEphemeralURLSession()
+        defer { session.invalidateAndCancel() }
+
+        let sessionToken = try await pairAndGetSessionToken(
+            port: port,
+            pairingToken: harness.security.pairingToken,
+            session: session
+        )
+
+        let homeURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/home"))
+        let (homeData, homeHTTP) = try await performAuthenticatedGET(
+            url: homeURL,
+            sessionToken: sessionToken,
+            session: session
+        )
+        XCTAssertEqual(homeHTTP.statusCode, 503)
+        let errorObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: homeData) as? [String: Any])
+        XCTAssertEqual(errorObj["error"] as? String, "database_unavailable")
+
+        // Queue endpoint does not require the library database and remains available.
+        let queueURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/queue?offset=0&limit=50"))
+        let (queueData, queueHTTP) = try await performAuthenticatedGET(
+            url: queueURL,
+            sessionToken: sessionToken,
+            session: session
+        )
+        XCTAssertEqual(queueHTTP.statusCode, 200)
+        let queueDTO = try JSONDecoder().decode(RemoteQueuePageDTO.self, from: queueData)
+        XCTAssertEqual(queueDTO.total, 0)
+        XCTAssertTrue(queueDTO.items.isEmpty)
+    }
+
+    @MainActor
+    func testLibraryScalePaginationSearchAndZeroFilePathLeak() async throws {
+        let (harness, seed) = try await makeRunningServerHarness { db, tempDir in
+            try Self.seedLargeSyntheticLibrary(in: db, tempBasePath: tempDir.path)
+        }
+        defer { harness.tearDown() }
+
+        let port = harness.server.activePort
+        let session = Self.makeEphemeralURLSession()
+        defer { session.invalidateAndCancel() }
+
+        // 1. All library & queue endpoints must reject unauthenticated callers with 401.
+        let unauthPaths = [
+            "/api/library/home",
+            "/api/library/albums",
+            "/api/library/albums/\(seed.compositeAlbumId)",
+            "/api/library/artists",
+            "/api/library/artists/\(seed.targetArtistId)",
+            "/api/library/playlists",
+            "/api/library/playlists/-3",
+            "/api/library/tracks",
+            "/api/library/search?q=Album&filter=all",
+            "/api/queue"
+        ]
+        for path in unauthPaths {
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)\(path)"))
+            let (data, resp) = try await session.data(from: url)
+            let http = try XCTUnwrap(resp as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, 401, "Expected 401 Unauthorized for unauthenticated GET \(path)")
+            let errObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(errObj["error"] as? String, "unauthorized")
+        }
+
+        // 2. Pair via /api/pair to obtain sessionToken.
+        let sessionToken = try await pairAndGetSessionToken(
+            port: port,
+            pairingToken: harness.security.pairingToken,
+            session: session
+        )
+
+        var rawPayloadsForLeakCheck: [(context: String, data: Data)] = []
+        let decoder = JSONDecoder()
+
+        // 3. GET /api/library/home
+        let homeURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/home"))
+        let (homeData, homeHTTP) = try await performAuthenticatedGET(url: homeURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(homeHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/home", homeData))
+
+        let homeDTO = try decoder.decode(RemoteHomeResponseDTO.self, from: homeData)
+        XCTAssertEqual(homeDTO.totals.tracks, 10_500)
+        XCTAssertEqual(homeDTO.totals.albums, 300)
+        XCTAssertEqual(homeDTO.totals.artists, 60)
+        XCTAssertEqual(homeDTO.totals.playlists, 2)
+        XCTAssertEqual(homeDTO.recentAlbums.count, 15)
+        XCTAssertEqual(homeDTO.quickPicks.count, 15)
+        XCTAssertFalse(homeDTO.mostPlayedAlbums.isEmpty)
+
+        // 4. GET /api/library/albums?limit=40&offset=40 and composite album detail
+        let albumsPageURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/albums?limit=40&offset=40"))
+        let (albumsPageData, albumsPageHTTP) = try await performAuthenticatedGET(url: albumsPageURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(albumsPageHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/albums?limit=40&offset=40", albumsPageData))
+
+        let albumsPage = try decoder.decode(RemotePagedAlbumsDTO.self, from: albumsPageData)
+        XCTAssertEqual(albumsPage.items.count, 40)
+        XCTAssertEqual(albumsPage.total, 300)
+        XCTAssertEqual(albumsPage.offset, 40)
+        XCTAssertEqual(albumsPage.limit, 40)
+        XCTAssertTrue(albumsPage.hasMore)
+
+        let compositeAlbumURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/albums/\(seed.compositeAlbumId)"))
+        let (compositeAlbumData, compositeAlbumHTTP) = try await performAuthenticatedGET(url: compositeAlbumURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(compositeAlbumHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/albums/\(seed.compositeAlbumId)", compositeAlbumData))
+
+        let compositeDetail = try decoder.decode(RemoteAlbumDetailDTO.self, from: compositeAlbumData)
+        XCTAssertEqual(compositeDetail.album.title, "Album 000 Composite")
+        XCTAssertEqual(compositeDetail.album.trackCount, 35)
+        XCTAssertEqual(compositeDetail.tracks.count, 35)
+        XCTAssertEqual(compositeDetail.tracks.filter { $0.discNumber == 1 }.count, 20)
+        XCTAssertEqual(compositeDetail.tracks.filter { $0.discNumber == 2 }.count, 15)
+
+        // 5. GET /api/library/artists?limit=40&offset=0 and artist detail
+        let artistsPageURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/artists?limit=40&offset=0"))
+        let (artistsPageData, artistsPageHTTP) = try await performAuthenticatedGET(url: artistsPageURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(artistsPageHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/artists?limit=40&offset=0", artistsPageData))
+
+        let artistsPage = try decoder.decode(RemotePagedArtistsDTO.self, from: artistsPageData)
+        XCTAssertEqual(artistsPage.items.count, 40)
+        XCTAssertEqual(artistsPage.total, 60)
+        XCTAssertEqual(artistsPage.offset, 0)
+        XCTAssertEqual(artistsPage.limit, 40)
+        XCTAssertTrue(artistsPage.hasMore)
+
+        let artistDetailURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/artists/\(seed.targetArtistId)"))
+        let (artistDetailData, artistDetailHTTP) = try await performAuthenticatedGET(url: artistDetailURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(artistDetailHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/artists/\(seed.targetArtistId)", artistDetailData))
+
+        let artistDetail = try decoder.decode(RemoteArtistDetailDTO.self, from: artistDetailData)
+        XCTAssertEqual(artistDetail.artist.id, seed.targetArtistId)
+        XCTAssertEqual(artistDetail.artist.albumCount, 5)
+        XCTAssertEqual(artistDetail.artist.trackCount, 175)
+        XCTAssertEqual(artistDetail.albums.count, 5)
+        XCTAssertEqual(artistDetail.tracks.count, 175)
+
+        // 6. GET /api/library/playlists, virtual Hi-Res playlist (-3), custom & smart playlists
+        let playlistsURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/playlists"))
+        let (playlistsData, playlistsHTTP) = try await performAuthenticatedGET(url: playlistsURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(playlistsHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/playlists", playlistsData))
+
+        let playlistsIndex = try decoder.decode(RemotePlaylistsResponseDTO.self, from: playlistsData)
+        XCTAssertEqual(playlistsIndex.items.count, 2)
+        let customSummary = try XCTUnwrap(playlistsIndex.items.first(where: { $0.id == seed.customPlaylistId }))
+        XCTAssertFalse(customSummary.isSmart)
+        XCTAssertEqual(customSummary.trackCount, seed.customPlaylistTrackIDs.count)
+        let smartSummary = try XCTUnwrap(playlistsIndex.items.first(where: { $0.id == seed.smartPlaylistId }))
+        XCTAssertTrue(smartSummary.isSmart)
+        XCTAssertEqual(smartSummary.trackCount, seed.smartPlaylistTrackIDs.count)
+
+        let hiResPlaylistURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/playlists/-3"))
+        let (hiResPlaylistData, hiResPlaylistHTTP) = try await performAuthenticatedGET(url: hiResPlaylistURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(hiResPlaylistHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/playlists/-3", hiResPlaylistData))
+
+        let hiResDetail = try decoder.decode(RemotePlaylistDetailDTO.self, from: hiResPlaylistData)
+        XCTAssertEqual(hiResDetail.playlist.id, -3)
+        XCTAssertTrue(hiResDetail.playlist.isSmart)
+        XCTAssertEqual(hiResDetail.playlist.trackCount, seed.hiResTrackCount)
+        XCTAssertEqual(hiResDetail.tracks.count, seed.hiResTrackCount)
+        XCTAssertTrue(hiResDetail.tracks.allSatisfy { $0.bitDepth >= 24 && $0.isHiRes })
+
+        let customPlaylistURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/playlists/\(seed.customPlaylistId)"))
+        let (customPlaylistData, customPlaylistHTTP) = try await performAuthenticatedGET(url: customPlaylistURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(customPlaylistHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/playlists/\(seed.customPlaylistId)", customPlaylistData))
+
+        let customDetail = try decoder.decode(RemotePlaylistDetailDTO.self, from: customPlaylistData)
+        XCTAssertFalse(customDetail.playlist.isSmart)
+        XCTAssertEqual(customDetail.tracks.map(\.id), seed.customPlaylistTrackIDs)
+
+        let smartPlaylistURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/playlists/\(seed.smartPlaylistId)"))
+        let (smartPlaylistData, smartPlaylistHTTP) = try await performAuthenticatedGET(url: smartPlaylistURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(smartPlaylistHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/playlists/\(seed.smartPlaylistId)", smartPlaylistData))
+
+        let smartDetail = try decoder.decode(RemotePlaylistDetailDTO.self, from: smartPlaylistData)
+        XCTAssertTrue(smartDetail.playlist.isSmart)
+        XCTAssertEqual(smartDetail.tracks.count, seed.smartPlaylistTrackIDs.count)
+        XCTAssertEqual(Set(smartDetail.tracks.map(\.id)), Set(seed.smartPlaylistTrackIDs))
+
+        // 7. GET /api/library/tracks?limit=50&offset=5000&sort=sampleRate
+        let tracksPageURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/tracks?limit=50&offset=5000&sort=sampleRate"))
+        let (tracksPageData, tracksPageHTTP) = try await performAuthenticatedGET(url: tracksPageURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(tracksPageHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/tracks?limit=50&offset=5000&sort=sampleRate", tracksPageData))
+
+        let tracksPage = try decoder.decode(RemotePagedTracksDTO.self, from: tracksPageData)
+        XCTAssertEqual(tracksPage.items.count, 50)
+        XCTAssertEqual(tracksPage.total, 10_500)
+        XCTAssertEqual(tracksPage.offset, 5000)
+        XCTAssertEqual(tracksPage.limit, 50)
+        XCTAssertTrue(tracksPage.hasMore)
+        XCTAssertEqual(tracksPage.sort, "sampleRate")
+        XCTAssertTrue(zip(tracksPage.items, tracksPage.items.dropFirst()).allSatisfy { $0.sampleRateHz >= $1.sampleRateHz })
+        XCTAssertTrue(tracksPage.items.prefix(40).allSatisfy { $0.sampleRateHz == 48_000 })
+        XCTAssertTrue(tracksPage.items.suffix(10).allSatisfy { $0.sampleRateHz == 44_100 })
+
+        // 8. FTS5 deep track search & SQL LIKE escaped album search (% and _)
+        var ftsSearchComponents = URLComponents()
+        ftsSearchComponents.scheme = "http"
+        ftsSearchComponents.host = "127.0.0.1"
+        ftsSearchComponents.port = Int(port)
+        ftsSearchComponents.path = "/api/library/search"
+        ftsSearchComponents.queryItems = [
+            URLQueryItem(name: "q", value: seed.deepTrackToken),
+            URLQueryItem(name: "filter", value: "all")
+        ]
+        let ftsSearchURL = try XCTUnwrap(ftsSearchComponents.url)
+        let (ftsData, ftsHTTP) = try await performAuthenticatedGET(url: ftsSearchURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(ftsHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/search (FTS5)", ftsData))
+
+        let ftsResult = try decoder.decode(RemoteSearchResponseDTO.self, from: ftsData)
+        XCTAssertTrue(
+            ftsResult.tracks.contains(where: { $0.id == seed.deepTrackId && $0.title.contains(seed.deepTrackToken) }),
+            "FTS5 search should find deep track #10450 across 10,500 tracks"
+        )
+
+        var likeSearchComponents = URLComponents()
+        likeSearchComponents.scheme = "http"
+        likeSearchComponents.host = "127.0.0.1"
+        likeSearchComponents.port = Int(port)
+        likeSearchComponents.path = "/api/library/search"
+        likeSearchComponents.queryItems = [
+            URLQueryItem(name: "q", value: "100% Pure_Vinyl"),
+            URLQueryItem(name: "filter", value: "all")
+        ]
+        let likeSearchURL = try XCTUnwrap(likeSearchComponents.url)
+        let (likeData, likeHTTP) = try await performAuthenticatedGET(url: likeSearchURL, sessionToken: sessionToken, session: session)
+        XCTAssertEqual(likeHTTP.statusCode, 200)
+        rawPayloadsForLeakCheck.append(("GET /api/library/search (LIKE escaping)", likeData))
+
+        let likeResult = try decoder.decode(RemoteSearchResponseDTO.self, from: likeData)
+        XCTAssertEqual(likeResult.albums.count, 1, "SQL LIKE escaping must not match decoy '100X PureAVinyl'")
+        let matchedAlbum = try XCTUnwrap(likeResult.albums.first)
+        XCTAssertEqual(matchedAlbum.id, seed.likeTargetAlbumId)
+        XCTAssertEqual(matchedAlbum.title, "100% Pure_Vinyl")
+        XCTAssertEqual(matchedAlbum.trackCount, 35)
+        XCTAssertTrue(matchedAlbum.isHiRes)
+
+        // 9. Assert zero filePath or local filesystem path leakage across all responses.
+        let forbiddenMarkers = [
+            "filePath",
+            "SecretVault",
+            harness.tempDir.path,
+            harness.tempDir.lastPathComponent,
+            FileManager.default.temporaryDirectory.path,
+            "/Users/",
+            "/var/",
+            "/tmp/",
+            ".flac",
+            ".wav"
+        ]
+        for entry in rawPayloadsForLeakCheck {
+            try assertNoFilePathLeak(in: entry.data, forbiddenSubstrings: forbiddenMarkers, context: entry.context)
+        }
+    }
+
+    @MainActor
+    func testWindowedQueueSyncAndQueuePaginationForTenThousandTracks() async throws {
+        let harness = try await makeRunningServerHarness()
+        defer { harness.tearDown() }
+
+        let tracks = (0..<10_500).map { idx in
+            TrackViewModel(
+                id: Int64(idx + 1),
+                filePath: "\(harness.tempDir.path)/missing_queue_audio/track_\(idx).flac",
+                title: "Queue Track \(idx)",
+                trackNumber: (idx % 35) + 1,
+                discNumber: 1,
+                duration: 200.0,
+                sampleRate: 96_000,
+                bitDepth: 24,
+                artistName: "Queue Artist \(idx % 20)",
+                albumTitle: "Queue Album \(idx / 35)",
+                albumArtworkPath: "cover_\(idx % 300).jpg",
+                lyrics: nil,
+                fileSize: 25_000_000,
+                bitrate: 2_300_000,
+                channels: 2,
+                playCount: 0,
+                isFavorite: false
+            )
+        }
+
+        harness.playbackVM.enqueue(tracks: tracks)
+        XCTAssertEqual(harness.playbackVM.queue.count, 10_500)
+        XCTAssertEqual(harness.playbackVM.queueIndex, 0)
+
+        let directInitialSnapshot = RemoteStateSnapshot.from(playbackVM: harness.playbackVM)
+        XCTAssertLessThanOrEqual(directInitialSnapshot.queue.count, RemoteStateSnapshot.maxQueueWindowCount)
+        XCTAssertEqual(directInitialSnapshot.queue.count, 60)
+        XCTAssertEqual(directInitialSnapshot.totalQueueCount, 10_500)
+        XCTAssertEqual(directInitialSnapshot.queueWindowOffset, 0)
+        XCTAssertEqual(directInitialSnapshot.queueIndex, 0)
+
+        let port = harness.server.activePort
+        let session = Self.makeEphemeralURLSession()
+        defer { session.invalidateAndCancel() }
+        let sessionToken = try await pairAndGetSessionToken(
+            port: port,
+            pairingToken: harness.security.pairingToken,
+            session: session
+        )
+
+        let wsClient = WebSocketTestClient()
+        defer { wsClient.close() }
+        let wsURL = try XCTUnwrap(URL(string: "ws://127.0.0.1:\(port)/ws"))
+        wsClient.connect(url: wsURL, protocols: [RemoteSecurityManager.webSocketAuthProtocolPrefix + sessionToken])
+
+        let initialMsg = try await wsClient.receiveNextServerMessage()
+        guard case .state(let wsInitialSnapshot) = initialMsg else {
+            return XCTFail("Expected initial WebSocket state snapshot, got \(initialMsg)")
+        }
+        XCTAssertLessThanOrEqual(wsInitialSnapshot.queue.count, RemoteStateSnapshot.maxQueueWindowCount)
+        XCTAssertEqual(wsInitialSnapshot.queue.count, 60)
+        XCTAssertEqual(wsInitialSnapshot.totalQueueCount, 10_500)
+        XCTAssertEqual(wsInitialSnapshot.queueWindowOffset, 0)
+        XCTAssertEqual(wsInitialSnapshot.queueIndex, 0)
+        XCTAssertEqual(wsInitialSnapshot.queue.first?.trackId, tracks[0].id)
+        XCTAssertEqual(wsInitialSnapshot.queue.last?.trackId, tracks[59].id)
+
+        // Jump to middle index 5000 and verify windowed queue slice centers cleanly with 10-row leading context.
+        harness.playbackVM.jumpToQueueIndex(5000)
+        XCTAssertEqual(harness.playbackVM.queueIndex, 5000)
+
+        let expectedMidOffset = 5000 - RemoteStateSnapshot.queueWindowLeadingContext
+        let midMsg = try await wsClient.receiveNextServerMessage { msg in
+            if case .state(let snap) = msg {
+                return snap.queueWindowOffset == expectedMidOffset && snap.currentTrack?.id == tracks[5000].id
+            }
+            return false
+        }
+        guard case .state(let wsMidSnapshot) = midMsg else {
+            return XCTFail("Expected updated WebSocket snapshot after jumping to index 5000")
+        }
+        XCTAssertLessThanOrEqual(wsMidSnapshot.queue.count, RemoteStateSnapshot.maxQueueWindowCount)
+        XCTAssertEqual(wsMidSnapshot.queue.count, 60)
+        XCTAssertEqual(wsMidSnapshot.totalQueueCount, 10_500)
+        XCTAssertEqual(wsMidSnapshot.queueWindowOffset, expectedMidOffset)
+        XCTAssertEqual(wsMidSnapshot.queueIndex, RemoteStateSnapshot.queueWindowLeadingContext)
+        XCTAssertEqual(wsMidSnapshot.queue[wsMidSnapshot.queueIndex].trackId, tracks[5000].id)
+        XCTAssertEqual(wsMidSnapshot.queue.first?.trackId, tracks[4990].id)
+        XCTAssertEqual(wsMidSnapshot.queue.last?.trackId, tracks[5049].id)
+
+        let midSnapshotJSON = try JSONEncoder().encode(wsMidSnapshot)
+        try assertNoFilePathLeak(
+            in: midSnapshotJSON,
+            forbiddenSubstrings: ["filePath", "missing_queue_audio", harness.tempDir.path, "/Users/", ".flac"],
+            context: "WebSocket RemoteStateSnapshot (index 5000)"
+        )
+
+        // Verify tail clamping via WebSocket jumpToQueueIndex command at the end of a 10,500-item queue.
+        try await wsClient.sendText(#"{"type":"command","action":"jumpToQueueIndex","index":10499}"#)
+        try await waitUntil(message: "PlaybackViewModel queueIndex should jump to 10499") {
+            harness.playbackVM.queueIndex == 10_499
+        }
+        let tailMsg = try await wsClient.receiveNextServerMessage { msg in
+            if case .state(let snap) = msg {
+                return snap.queueWindowOffset == 10_440 && snap.currentTrack?.id == tracks[10_499].id
+            }
+            return false
+        }
+        guard case .state(let tailSnapshot) = tailMsg else {
+            return XCTFail("Expected tail WebSocket snapshot after jumping to index 10499")
+        }
+        XCTAssertEqual(tailSnapshot.queue.count, 60)
+        XCTAssertEqual(tailSnapshot.totalQueueCount, 10_500)
+        XCTAssertEqual(tailSnapshot.queueWindowOffset, 10_440)
+        XCTAssertEqual(tailSnapshot.queueIndex, 59)
+        XCTAssertEqual(tailSnapshot.queue.last?.trackId, tracks[10_499].id)
+
+        // Verify GET /api/queue?offset=120&limit=50 returns exact slice and total.
+        let queuePageURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/queue?offset=120&limit=50"))
+        let (queuePageData, queuePageHTTP) = try await performAuthenticatedGET(
+            url: queuePageURL,
+            sessionToken: sessionToken,
+            session: session
+        )
+        XCTAssertEqual(queuePageHTTP.statusCode, 200)
+        try assertNoFilePathLeak(
+            in: queuePageData,
+            forbiddenSubstrings: ["filePath", "missing_queue_audio", harness.tempDir.path, "/Users/", ".flac"],
+            context: "GET /api/queue?offset=120&limit=50"
+        )
+
+        let queuePage = try JSONDecoder().decode(RemoteQueuePageDTO.self, from: queuePageData)
+        XCTAssertEqual(queuePage.total, 10_500)
+        XCTAssertEqual(queuePage.offset, 120)
+        XCTAssertEqual(queuePage.limit, 50)
+        XCTAssertTrue(queuePage.hasMore)
+        XCTAssertEqual(queuePage.queueIndex, 10_499)
+        XCTAssertEqual(queuePage.items.count, 50)
+        XCTAssertEqual(queuePage.items.map(\.trackId), tracks[120..<170].map(\.id))
+    }
+
+    @MainActor
+    func testLibraryPlayExecutionGuardsAndHTTPKeepAlive() async throws {
+        let (harness, fixture) = try await makeRunningServerHarness { db, _ in
+            try Self.seedPlayFixture(in: db)
+        }
+        defer { harness.tearDown() }
+
+        let port = harness.server.activePort
+        let session = Self.makeEphemeralURLSession()
+        defer { session.invalidateAndCancel() }
+
+        let sessionToken = try await pairAndGetSessionToken(
+            port: port,
+            pairingToken: harness.security.pairingToken,
+            session: session
+        )
+
+        let playURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/library/play"))
+        let playAlbum1Body = try JSONEncoder().encode(
+            RemoteLibraryPlayRequest(
+                kind: .album,
+                id: fixture.album1Id,
+                startTrackId: fixture.album1TrackIDs[2],
+                mode: .playNow
+            )
+        )
+
+        // 1. Guards: unauthenticated -> 401, missing X-YMPro-Client -> 403, evil Origin -> 403
+        let (unauthData, unauthHTTP) = try await performJSONRequest(
+            url: playURL,
+            method: "POST",
+            headers: [
+                "Content-Type": "application/json",
+                "X-YMPro-Client": "1"
+            ],
+            body: playAlbum1Body,
+            session: session
+        )
+        XCTAssertEqual(unauthHTTP.statusCode, 401)
+        let unauthErr = try XCTUnwrap(try JSONSerialization.jsonObject(with: unauthData) as? [String: Any])
+        XCTAssertEqual(unauthErr["error"] as? String, "unauthorized")
+
+        let (noHeaderData, noHeaderHTTP) = try await performJSONRequest(
+            url: playURL,
+            method: "POST",
+            headers: [
+                "Content-Type": "application/json",
+                "Authorization": "Bearer \(sessionToken)"
+            ],
+            body: playAlbum1Body,
+            session: session
+        )
+        XCTAssertEqual(noHeaderHTTP.statusCode, 403)
+        let noHeaderErr = try XCTUnwrap(try JSONSerialization.jsonObject(with: noHeaderData) as? [String: Any])
+        XCTAssertEqual(noHeaderErr["error"] as? String, "forbidden")
+
+        let evilOriginRawReq = """
+            POST /api/library/play HTTP/1.1\r
+            Host: 127.0.0.1:\(port)\r
+            Origin: https://evil.com\r
+            Authorization: Bearer \(sessionToken)\r
+            X-YMPro-Client: 1\r
+            Content-Type: application/json\r
+            Content-Length: \(playAlbum1Body.count)\r
+            Connection: close\r
+            \r
+            \(String(decoding: playAlbum1Body, as: UTF8.self))
+            """
+        let evilOriginResp = try await RawLoopbackHTTPClient.send(
+            host: "127.0.0.1",
+            port: port,
+            rawRequest: evilOriginRawReq
+        )
+        XCTAssertEqual(evilOriginResp.statusCode, 403)
+        let evilOriginErr = try XCTUnwrap(try JSONSerialization.jsonObject(with: evilOriginResp.body) as? [String: Any])
+        XCTAssertEqual(evilOriginErr["error"] as? String, "invalid_origin")
+        XCTAssertTrue(harness.playbackVM.queue.isEmpty)
+
+        // 2. Valid POST /api/library/play: album playNow + startTrackId
+        let authHeaders = [
+            "Content-Type": "application/json",
+            "X-YMPro-Client": "1",
+            "Authorization": "Bearer \(sessionToken)"
+        ]
+        let (playNowData, playNowHTTP) = try await performJSONRequest(
+            url: playURL,
+            method: "POST",
+            headers: authHeaders,
+            body: playAlbum1Body,
+            session: session
+        )
+        XCTAssertEqual(playNowHTTP.statusCode, 200)
+        let playNowJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: playNowData) as? [String: Any])
+        XCTAssertEqual(playNowJSON["ok"] as? Bool, true)
+        XCTAssertEqual(playNowJSON["queuedCount"] as? Int, 5)
+        XCTAssertFalse(harness.playbackVM.isShuffled)
+        XCTAssertEqual(harness.playbackVM.queue.count, 5)
+        XCTAssertEqual(harness.playbackVM.queueIndex, 2)
+        XCTAssertEqual(harness.playbackVM.currentTrack?.id, fixture.album1TrackIDs[2])
+        XCTAssertEqual(harness.playbackVM.queue.map(\.track.id), fixture.album1TrackIDs)
+
+        // 3. Valid POST /api/library/play: album playNext
+        let playNextBody = try JSONEncoder().encode(
+            RemoteLibraryPlayRequest(kind: .album, id: fixture.album2Id, mode: .playNext)
+        )
+        let (playNextData, playNextHTTP) = try await performJSONRequest(
+            url: playURL,
+            method: "POST",
+            headers: authHeaders,
+            body: playNextBody,
+            session: session
+        )
+        XCTAssertEqual(playNextHTTP.statusCode, 200)
+        let playNextJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: playNextData) as? [String: Any])
+        XCTAssertEqual(playNextJSON["ok"] as? Bool, true)
+        XCTAssertEqual(playNextJSON["queuedCount"] as? Int, 4)
+        XCTAssertEqual(harness.playbackVM.queue.count, 9)
+        XCTAssertEqual(Array(harness.playbackVM.queue[3..<7].map(\.track.id)), fixture.album2TrackIDs)
+
+        // 4. Valid POST /api/library/play: album addQueue
+        let addQueueBody = try JSONEncoder().encode(
+            RemoteLibraryPlayRequest(kind: .album, id: fixture.album3Id, mode: .addQueue)
+        )
+        let (addQueueData, addQueueHTTP) = try await performJSONRequest(
+            url: playURL,
+            method: "POST",
+            headers: authHeaders,
+            body: addQueueBody,
+            session: session
+        )
+        XCTAssertEqual(addQueueHTTP.statusCode, 200)
+        let addQueueJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: addQueueData) as? [String: Any])
+        XCTAssertEqual(addQueueJSON["ok"] as? Bool, true)
+        XCTAssertEqual(addQueueJSON["queuedCount"] as? Int, 3)
+        XCTAssertEqual(harness.playbackVM.queue.count, 12)
+        XCTAssertEqual(Array(harness.playbackVM.queue.suffix(3).map(\.track.id)), fixture.album3TrackIDs)
+
+        // 5. Valid POST /api/library/play: album playNow + shuffle: true
+        let shufflePlayBody = try JSONEncoder().encode(
+            RemoteLibraryPlayRequest(kind: .album, id: fixture.album1Id, mode: .playNow, shuffle: true)
+        )
+        let (shuffleData, shuffleHTTP) = try await performJSONRequest(
+            url: playURL,
+            method: "POST",
+            headers: authHeaders,
+            body: shufflePlayBody,
+            session: session
+        )
+        XCTAssertEqual(shuffleHTTP.statusCode, 200)
+        let shuffleJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: shuffleData) as? [String: Any])
+        XCTAssertEqual(shuffleJSON["ok"] as? Bool, true)
+        XCTAssertEqual(shuffleJSON["queuedCount"] as? Int, 5)
+        XCTAssertTrue(harness.playbackVM.isShuffled)
+        XCTAssertEqual(harness.playbackVM.queue.count, 5)
+        XCTAssertEqual(Set(harness.playbackVM.queue.map(\.track.id)), Set(fixture.album1TrackIDs))
+
+        // 6. Single raw NWConnection TCP socket HTTP/1.1 keep-alive across 3 sequential requests
+        let keepAliveConn = try RawKeepAliveHTTPConnection(host: "127.0.0.1", port: port)
+        defer { keepAliveConn.close() }
+        try await keepAliveConn.connect()
+
+        let keepAliveTargets = [
+            "/api/library/albums?limit=10&offset=0",
+            "/api/library/artists?limit=10&offset=0",
+            "/api/library/tracks?limit=10&offset=0"
+        ]
+        var responses: [RawHTTPResponse] = []
+        for target in keepAliveTargets {
+            let rawReq = "GET \(target) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(sessionToken)\r\nConnection: keep-alive\r\n\r\n"
+            let resp = try await keepAliveConn.sendRequest(rawReq)
+            XCTAssertEqual(resp.statusCode, 200, "Keep-alive request \(target) must return 200 OK")
+            XCTAssertEqual(resp.headers["connection"]?.lowercased(), "keep-alive")
+            responses.append(resp)
+        }
+
+        XCTAssertEqual(keepAliveConn.completedRequestCount, 3)
+        XCTAssertFalse(keepAliveConn.didDropConnection, "All 3 requests must reuse the same TCP socket")
+
+        let decoder = JSONDecoder()
+        let albumsResp = try decoder.decode(RemotePagedAlbumsDTO.self, from: responses[0].body)
+        XCTAssertEqual(albumsResp.total, 3)
+        XCTAssertEqual(albumsResp.items.count, 3)
+
+        let artistsResp = try decoder.decode(RemotePagedArtistsDTO.self, from: responses[1].body)
+        XCTAssertEqual(artistsResp.total, 2)
+        XCTAssertEqual(artistsResp.items.count, 2)
+
+        let tracksResp = try decoder.decode(RemotePagedTracksDTO.self, from: responses[2].body)
+        XCTAssertEqual(tracksResp.total, 12)
+        XCTAssertEqual(tracksResp.items.count, 10)
+    }
+
     // MARK: - Helpers
 
     nonisolated private static func makeTestDatabasePool(at path: String) throws -> DatabasePool {
@@ -916,8 +1518,22 @@ final class RemoteControlTests: XCTestCase {
 
     @MainActor
     private func makeRunningServerHarness(
-        celebrationCooldownSeconds: TimeInterval = RemoteControlServer.defaultCelebrationCooldownSeconds
+        celebrationCooldownSeconds: TimeInterval = RemoteControlServer.defaultCelebrationCooldownSeconds,
+        includeDatabase: Bool = true
     ) async throws -> ServerTestHarness {
+        let (harness, _) = try await makeRunningServerHarness(
+            celebrationCooldownSeconds: celebrationCooldownSeconds,
+            includeDatabase: includeDatabase
+        ) { _, _ in () }
+        return harness
+    }
+
+    @MainActor
+    private func makeRunningServerHarness<Seed>(
+        celebrationCooldownSeconds: TimeInterval = RemoteControlServer.defaultCelebrationCooldownSeconds,
+        includeDatabase: Bool = true,
+        seedDatabase: (DatabasePool, URL) throws -> Seed
+    ) async throws -> (harness: ServerTestHarness, seed: Seed) {
         let suiteName = "com.yonesh.ympro.tests.remote.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
@@ -927,6 +1543,7 @@ final class RemoteControlTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let db = try Self.makeTestDatabasePool(at: tempDir.appendingPathComponent("remote_test.db").path)
+        let seed = try seedDatabase(db, tempDir)
 
         let halEngine = CoreAudioHALEngine()
         let playlistManager = PlaylistManager(db: db)
@@ -935,6 +1552,7 @@ final class RemoteControlTests: XCTestCase {
         let server = RemoteControlServer(
             playbackVM: playbackVM,
             playlistManager: playlistManager,
+            db: includeDatabase ? db : nil,
             security: security,
             port: 0,
             advertiseBonjour: false,
@@ -947,16 +1565,383 @@ final class RemoteControlTests: XCTestCase {
             server.isRunning && server.activePort > 0
         }
 
-        return ServerTestHarness(
+        let harness = ServerTestHarness(
             server: server,
             playbackVM: playbackVM,
             playlistManager: playlistManager,
+            db: db,
             halEngine: halEngine,
             security: security,
             defaults: defaults,
             suiteName: suiteName,
             tempDir: tempDir
         )
+        return (harness, seed)
+    }
+
+    @MainActor
+    private func pairAndGetSessionToken(
+        port: UInt16,
+        pairingToken: String,
+        session: URLSession
+    ) async throws -> String {
+        let pairURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/pair"))
+        let body = try JSONEncoder().encode(["token": pairingToken])
+        let (data, httpResp) = try await performJSONRequest(
+            url: pairURL,
+            method: "POST",
+            headers: [
+                "Content-Type": "application/json",
+                "X-YMPro-Client": "1"
+            ],
+            body: body,
+            session: session
+        )
+        XCTAssertEqual(httpResp.statusCode, 200)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let token = try XCTUnwrap(json["sessionToken"] as? String)
+        XCTAssertFalse(token.isEmpty)
+        return token
+    }
+
+    @MainActor
+    private func performAuthenticatedGET(
+        url: URL,
+        sessionToken: String,
+        session: URLSession
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await performJSONRequest(
+            url: url,
+            method: "GET",
+            headers: ["Authorization": "Bearer \(sessionToken)"],
+            body: nil,
+            session: session
+        )
+    }
+
+    @MainActor
+    private func performJSONRequest(
+        url: URL,
+        method: String,
+        headers: [String: String],
+        body: Data?,
+        session: URLSession
+    ) async throws -> (Data, HTTPURLResponse) {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        for (name, value) in headers {
+            req.setValue(value, forHTTPHeaderField: name)
+        }
+        req.httpBody = body
+        let (data, resp) = try await session.data(for: req)
+        let httpResp = try XCTUnwrap(resp as? HTTPURLResponse)
+        return (data, httpResp)
+    }
+
+    private func assertNoFilePathLeak(
+        in rawData: Data,
+        forbiddenSubstrings: [String],
+        context: String
+    ) throws {
+        let jsonText = try XCTUnwrap(String(data: rawData, encoding: .utf8), "Expected UTF-8 JSON for \(context)")
+        for forbidden in forbiddenSubstrings where !forbidden.isEmpty {
+            XCTAssertFalse(
+                jsonText.contains(forbidden),
+                "Leaked forbidden path/token '\(forbidden)' in response for \(context)"
+            )
+        }
+    }
+
+    nonisolated private static func seedLargeSyntheticLibrary(
+        in db: DatabasePool,
+        tempBasePath: String
+    ) throws -> SeededLibrarySummary {
+        let nowEpoch = Date().timeIntervalSince1970
+        let smartDefinition = SmartPlaylistDefinition(
+            matchMode: .all,
+            rules: [SmartPlaylistRule(field: .genre, op: .equals, value: "AudiophileMaster")],
+            sortBy: .title,
+            sortAscending: true
+        )
+        let smartJSONData = try JSONEncoder().encode(smartDefinition)
+        let smartJSON = String(data: smartJSONData, encoding: .utf8) ?? "{}"
+
+        return try db.write { dbConn in
+            var artistIDs: [Int64] = []
+            artistIDs.reserveCapacity(60)
+            let artistStmt = try dbConn.makeStatement(sql: "INSERT INTO artists (name) VALUES (?)")
+            for idx in 0..<60 {
+                try artistStmt.execute(arguments: [String(format: "Artist %03d", idx + 1)])
+                artistIDs.append(dbConn.lastInsertedRowID)
+            }
+
+            var albumRowIDs: [Int64] = []
+            albumRowIDs.reserveCapacity(300)
+            var albumArtistIDs: [Int64] = []
+            albumArtistIDs.reserveCapacity(300)
+
+            let albumStmt = try dbConn.makeStatement(
+                sql: "INSERT INTO albums (title, artistId, albumArtist, year, artworkCachePath) VALUES (?, ?, ?, ?, ?)"
+            )
+
+            // Album 0: Composite album represented by two album rows sharing the same title.
+            try albumStmt.execute(arguments: ["Album 000 Composite", artistIDs[1], "Artist 002", 2020, "cover_000.jpg"])
+            let compositePrimaryID = dbConn.lastInsertedRowID
+            try albumStmt.execute(arguments: ["Album 000 Composite", artistIDs[2], "Artist 002", 2022, "cover_000.jpg"])
+            let compositeSecondaryID = dbConn.lastInsertedRowID
+            albumRowIDs.append(compositePrimaryID)
+            albumArtistIDs.append(artistIDs[1])
+
+            // Album 1: SQL LIKE special characters (% and _), Hi-Res 24-bit / 192 kHz.
+            try albumStmt.execute(arguments: ["100% Pure_Vinyl", artistIDs[3], "Artist 004", 2021, "cover_001.jpg"])
+            let likeTargetAlbumID = dbConn.lastInsertedRowID
+            albumRowIDs.append(likeTargetAlbumID)
+            albumArtistIDs.append(artistIDs[3])
+
+            // Album 2: SQL LIKE decoy that would match unescaped "%100% Pure_Vinyl%".
+            try albumStmt.execute(arguments: ["100X PureAVinyl", artistIDs[4], "Artist 005", 2019, "cover_002.jpg"])
+            albumRowIDs.append(dbConn.lastInsertedRowID)
+            albumArtistIDs.append(artistIDs[4])
+
+            // Albums 3..<300: Albums 3...7 belong exclusively to artistIDs[0] (5 albums, 175 tracks).
+            for albumIdx in 3..<300 {
+                let ownerArtistID: Int64
+                let ownerArtistName: String
+                if (3...7).contains(albumIdx) {
+                    ownerArtistID = artistIDs[0]
+                    ownerArtistName = "Artist 001"
+                } else {
+                    let slot = 1 + ((albumIdx - 8) % 59)
+                    ownerArtistID = artistIDs[slot]
+                    ownerArtistName = String(format: "Artist %03d", slot + 1)
+                }
+                try albumStmt.execute(arguments: [
+                    String(format: "Album %03d", albumIdx),
+                    ownerArtistID,
+                    ownerArtistName,
+                    1990 + (albumIdx % 35),
+                    String(format: "cover_%03d.jpg", albumIdx)
+                ])
+                albumRowIDs.append(dbConn.lastInsertedRowID)
+                albumArtistIDs.append(ownerArtistID)
+            }
+
+            let trackStmt = try dbConn.makeStatement(sql: """
+                INSERT INTO tracks (
+                    filePath, title, albumId, artistId, trackNumber, discNumber,
+                    duration, sampleRate, bitDepth, channels, fileSize, bitrate,
+                    playCount, lastPlayedAt, isFavorite, genre, addedAt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """)
+
+            let deepToken = "DeepTokenQZ98765"
+            var deepTrackId: Int64 = 0
+            var hiResTrackCount = 0
+            var customPlaylistTrackIDs: [Int64] = []
+            var smartPlaylistTrackIDs: [Int64] = []
+            var globalTrackIndex = 0
+
+            for albumIdx in 0..<300 {
+                let isHiResAlbum = (albumIdx == 1) || (10...18).contains(albumIdx)
+                let sampleRate: Int
+                let bitDepth: Int
+                if isHiResAlbum {
+                    sampleRate = 192_000
+                    bitDepth = 24
+                } else if (19...152).contains(albumIdx) {
+                    sampleRate = 48_000
+                    bitDepth = 16
+                } else {
+                    sampleRate = 44_100
+                    bitDepth = 16
+                }
+
+                for trackPos in 0..<35 {
+                    let targetAlbumID: Int64
+                    let targetArtistID: Int64
+                    let discNumber: Int
+                    let trackNumber: Int
+
+                    if albumIdx == 0 {
+                        if trackPos < 20 {
+                            targetAlbumID = compositePrimaryID
+                            targetArtistID = artistIDs[1]
+                            discNumber = 1
+                            trackNumber = trackPos + 1
+                        } else {
+                            targetAlbumID = compositeSecondaryID
+                            targetArtistID = artistIDs[2]
+                            discNumber = 2
+                            trackNumber = (trackPos - 20) + 1
+                        }
+                    } else {
+                        targetAlbumID = albumRowIDs[albumIdx]
+                        targetArtistID = albumArtistIDs[albumIdx]
+                        discNumber = 1
+                        trackNumber = trackPos + 1
+                    }
+
+                    let title: String
+                    if globalTrackIndex == 10_450 {
+                        title = "Midnight Resonance \(deepToken)"
+                    } else {
+                        title = String(format: "Track %05d", globalTrackIndex)
+                    }
+
+                    let playCount: Int
+                    let lastPlayedAt: Double?
+                    let isFavorite: Bool
+                    if albumIdx == 3 && trackPos < 5 {
+                        playCount = 10
+                        lastPlayedAt = nowEpoch
+                        isFavorite = true
+                    } else if albumIdx == 4 && trackPos == 0 {
+                        playCount = 4
+                        lastPlayedAt = nowEpoch - 60.0
+                        isFavorite = false
+                    } else {
+                        playCount = 0
+                        lastPlayedAt = nil
+                        isFavorite = false
+                    }
+
+                    let genre = (albumIdx == 10 && trackPos < 12) ? "AudiophileMaster" : "Jazz"
+                    let filePath = "\(tempBasePath)/SecretVault/album_\(albumIdx)/track_\(globalTrackIndex).flac"
+
+                    try trackStmt.execute(arguments: [
+                        filePath,
+                        title,
+                        targetAlbumID,
+                        targetArtistID,
+                        trackNumber,
+                        discNumber,
+                        215.0,
+                        sampleRate,
+                        bitDepth,
+                        2,
+                        28_000_000,
+                        2_400_000,
+                        playCount,
+                        lastPlayedAt,
+                        isFavorite,
+                        genre,
+                        nowEpoch
+                    ])
+
+                    let insertedID = dbConn.lastInsertedRowID
+                    if bitDepth >= 24 {
+                        hiResTrackCount += 1
+                    }
+                    if globalTrackIndex == 10_450 {
+                        deepTrackId = insertedID
+                    }
+                    if albumIdx == 3 && trackPos < 5 {
+                        customPlaylistTrackIDs.append(insertedID)
+                    }
+                    if albumIdx == 10 && trackPos < 12 {
+                        smartPlaylistTrackIDs.append(insertedID)
+                    }
+
+                    globalTrackIndex += 1
+                }
+            }
+
+            try dbConn.execute(
+                sql: "INSERT INTO playlists (name, createdAt, isSmart, smartRulesJSON) VALUES (?, ?, 0, NULL)",
+                arguments: ["Late Night Listening", Date()]
+            )
+            let customPlaylistId = dbConn.lastInsertedRowID
+
+            let ptStmt = try dbConn.makeStatement(
+                sql: "INSERT INTO playlist_tracks (playlistId, trackId, orderIndex, addedAt) VALUES (?, ?, ?, ?)"
+            )
+            for (orderIndex, trackID) in customPlaylistTrackIDs.enumerated() {
+                try ptStmt.execute(arguments: [customPlaylistId, trackID, orderIndex, Date()])
+            }
+
+            try dbConn.execute(
+                sql: "INSERT INTO playlists (name, createdAt, isSmart, smartRulesJSON) VALUES (?, ?, 1, ?)",
+                arguments: ["Audiophile Masters", Date(), smartJSON]
+            )
+            let smartPlaylistId = dbConn.lastInsertedRowID
+
+            return SeededLibrarySummary(
+                compositeAlbumId: compositePrimaryID,
+                likeTargetAlbumId: likeTargetAlbumID,
+                targetArtistId: artistIDs[0],
+                customPlaylistId: customPlaylistId,
+                smartPlaylistId: smartPlaylistId,
+                deepTrackId: deepTrackId,
+                deepTrackToken: deepToken,
+                hiResTrackCount: hiResTrackCount,
+                customPlaylistTrackIDs: customPlaylistTrackIDs,
+                smartPlaylistTrackIDs: smartPlaylistTrackIDs
+            )
+        }
+    }
+
+    nonisolated private static func seedPlayFixture(in db: DatabasePool) throws -> SeededPlayFixture {
+        let nowEpoch = Date().timeIntervalSince1970
+        return try db.write { dbConn in
+            try dbConn.execute(sql: "INSERT INTO artists (name) VALUES (?)", arguments: ["Play Artist 1"])
+            let artist1Id = dbConn.lastInsertedRowID
+            try dbConn.execute(sql: "INSERT INTO artists (name) VALUES (?)", arguments: ["Play Artist 2"])
+            let artist2Id = dbConn.lastInsertedRowID
+
+            try dbConn.execute(
+                sql: "INSERT INTO albums (title, artistId, albumArtist, year, artworkCachePath) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["Play Album 1", artist1Id, "Play Artist 1", 2022, "play_cover_1.jpg"]
+            )
+            let album1Id = dbConn.lastInsertedRowID
+
+            try dbConn.execute(
+                sql: "INSERT INTO albums (title, artistId, albumArtist, year, artworkCachePath) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["Play Album 2", artist1Id, "Play Artist 1", 2023, "play_cover_2.jpg"]
+            )
+            let album2Id = dbConn.lastInsertedRowID
+
+            try dbConn.execute(
+                sql: "INSERT INTO albums (title, artistId, albumArtist, year, artworkCachePath) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["Play Album 3", artist2Id, "Play Artist 2", 2024, "play_cover_3.jpg"]
+            )
+            let album3Id = dbConn.lastInsertedRowID
+
+            let trackStmt = try dbConn.makeStatement(sql: """
+                INSERT INTO tracks (
+                    filePath, title, albumId, artistId, trackNumber, discNumber,
+                    duration, sampleRate, bitDepth, channels, addedAt
+                ) VALUES (?, ?, ?, ?, ?, 1, 180.0, 96000, 24, 2, ?)
+                """)
+
+            func insertTracks(albumId: Int64, artistId: Int64, count: Int, prefix: String) throws -> [Int64] {
+                var ids: [Int64] = []
+                for idx in 1...count {
+                    try trackStmt.execute(arguments: [
+                        "/nonexistent/play_fixture/\(prefix)_\(idx).flac",
+                        "\(prefix) Track \(idx)",
+                        albumId,
+                        artistId,
+                        idx,
+                        nowEpoch
+                    ])
+                    ids.append(dbConn.lastInsertedRowID)
+                }
+                return ids
+            }
+
+            let album1TrackIDs = try insertTracks(albumId: album1Id, artistId: artist1Id, count: 5, prefix: "A1")
+            let album2TrackIDs = try insertTracks(albumId: album2Id, artistId: artist1Id, count: 4, prefix: "A2")
+            let album3TrackIDs = try insertTracks(albumId: album3Id, artistId: artist2Id, count: 3, prefix: "A3")
+
+            return SeededPlayFixture(
+                album1Id: album1Id,
+                album2Id: album2Id,
+                album3Id: album3Id,
+                album1TrackIDs: album1TrackIDs,
+                album2TrackIDs: album2TrackIDs,
+                album3TrackIDs: album3TrackIDs
+            )
+        }
     }
 
     @MainActor
@@ -1041,6 +2026,7 @@ private final class ServerTestHarness {
     let server: RemoteControlServer
     let playbackVM: PlaybackViewModel
     let playlistManager: PlaylistManager
+    let db: DatabasePool
     let halEngine: CoreAudioHALEngine
     let security: RemoteSecurityManager
     let defaults: UserDefaults
@@ -1051,6 +2037,7 @@ private final class ServerTestHarness {
         server: RemoteControlServer,
         playbackVM: PlaybackViewModel,
         playlistManager: PlaylistManager,
+        db: DatabasePool,
         halEngine: CoreAudioHALEngine,
         security: RemoteSecurityManager,
         defaults: UserDefaults,
@@ -1060,6 +2047,7 @@ private final class ServerTestHarness {
         self.server = server
         self.playbackVM = playbackVM
         self.playlistManager = playlistManager
+        self.db = db
         self.halEngine = halEngine
         self.security = security
         self.defaults = defaults
@@ -1099,10 +2087,306 @@ private final class TestClock: @unchecked Sendable {
     }
 }
 
+private struct SeededLibrarySummary: Sendable {
+    let compositeAlbumId: Int64
+    let likeTargetAlbumId: Int64
+    let targetArtistId: Int64
+    let customPlaylistId: Int64
+    let smartPlaylistId: Int64
+    let deepTrackId: Int64
+    let deepTrackToken: String
+    let hiResTrackCount: Int
+    let customPlaylistTrackIDs: [Int64]
+    let smartPlaylistTrackIDs: [Int64]
+}
+
+private struct SeededPlayFixture: Sendable {
+    let album1Id: Int64
+    let album2Id: Int64
+    let album3Id: Int64
+    let album1TrackIDs: [Int64]
+    let album2TrackIDs: [Int64]
+    let album3TrackIDs: [Int64]
+}
+
 private struct RawHTTPResponse: Sendable {
     let statusCode: Int
     let headers: [String: String]
     let body: Data
+
+    static func popNextResponse(from buffer: inout Data, isEOF: Bool) -> RawHTTPResponse? {
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let sepRange = buffer.range(of: separator) else {
+            return nil
+        }
+        let headerData = buffer.subdata(in: 0..<sepRange.lowerBound)
+        guard let headerString = String(data: headerData, encoding: .utf8) else {
+            return nil
+        }
+        let lines = headerString.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else { return nil }
+        let parts = statusLine.split(separator: " ")
+        guard parts.count >= 2, let statusCode = Int(parts[1]) else { return nil }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[name] = val
+            }
+        }
+
+        let bodyStart = sepRange.upperBound
+        let availableBodyBytes = buffer.count - bodyStart
+        if let contentLengthStr = headers["content-length"], let contentLength = Int(contentLengthStr) {
+            guard availableBodyBytes >= contentLength else {
+                if isEOF {
+                    let bodyData = buffer.subdata(in: bodyStart..<buffer.count)
+                    buffer.removeAll()
+                    return RawHTTPResponse(statusCode: statusCode, headers: headers, body: bodyData)
+                }
+                return nil
+            }
+            let bodyEnd = bodyStart + contentLength
+            let bodyData = buffer.subdata(in: bodyStart..<bodyEnd)
+            buffer.removeSubrange(0..<bodyEnd)
+            return RawHTTPResponse(statusCode: statusCode, headers: headers, body: bodyData)
+        }
+
+        guard isEOF else { return nil }
+        let bodyData = buffer.subdata(in: bodyStart..<buffer.count)
+        buffer.removeAll()
+        return RawHTTPResponse(statusCode: statusCode, headers: headers, body: bodyData)
+    }
+}
+
+private final class RawKeepAliveHTTPConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private var buffer = Data()
+    private var isConnected = false
+    private var isClosed = false
+    private var droppedAfterReady = false
+    private var completedRequests = 0
+    private var readyContinuation: CheckedContinuation<Void, Error>?
+    private var pendingResponseContinuation: CheckedContinuation<RawHTTPResponse, Error>?
+    private var timer: DispatchSourceTimer?
+
+    init(host: String, port: UInt16) throws {
+        let nwPort = try XCTUnwrap(NWEndpoint.Port(rawValue: port))
+        self.connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        self.queue = DispatchQueue(label: "com.yonesh.ympro.tests.keepalive.\(UUID().uuidString)")
+    }
+
+    var completedRequestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return completedRequests
+    }
+
+    var didDropConnection: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return droppedAfterReady
+    }
+
+    func connect() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            beginConnect(continuation: continuation)
+        }
+    }
+
+    func sendRequest(_ rawRequest: String) async throws -> RawHTTPResponse {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<RawHTTPResponse, Error>) in
+            beginSendRequest(rawRequest, continuation: continuation)
+        }
+    }
+
+    private func beginConnect(continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            continuation.resume(throwing: URLError(.cancelled))
+            return
+        }
+        readyContinuation = continuation
+        let connectTimer = makeTimeoutTimer(seconds: 5.0) { [weak self] in
+            self?.failAndClose(URLError(.timedOut))
+        }
+        timer = connectTimer
+        lock.unlock()
+        connectTimer.resume()
+
+        connection.stateUpdateHandler = { [weak self] state in
+            self?.handleConnectionState(state)
+        }
+        connection.start(queue: queue)
+    }
+
+    private func handleConnectionState(_ state: NWConnection.State) {
+        switch state {
+        case .ready:
+            lock.lock()
+            let cont = readyContinuation
+            readyContinuation = nil
+            timer?.cancel()
+            timer = nil
+            isConnected = true
+            let closed = isClosed
+            lock.unlock()
+
+            if !closed {
+                receiveLoop()
+                cont?.resume(returning: ())
+            } else {
+                cont?.resume(throwing: URLError(.cancelled))
+            }
+        case .failed(let err):
+            failAndClose(err)
+        case .cancelled:
+            failAndClose(URLError(.cancelled))
+        default:
+            break
+        }
+    }
+
+    private func beginSendRequest(
+        _ rawRequest: String,
+        continuation: CheckedContinuation<RawHTTPResponse, Error>
+    ) {
+        lock.lock()
+        guard !isClosed, isConnected, pendingResponseContinuation == nil else {
+            lock.unlock()
+            continuation.resume(throwing: URLError(.badServerResponse))
+            return
+        }
+        pendingResponseContinuation = continuation
+        let responseTimer = makeTimeoutTimer(seconds: 5.0) { [weak self] in
+            self?.failAndClose(URLError(.timedOut))
+        }
+        timer = responseTimer
+        lock.unlock()
+        responseTimer.resume()
+
+        connection.send(content: Data(rawRequest.utf8), isComplete: false, completion: .contentProcessed { [weak self] sendErr in
+            if let sendErr {
+                self?.failAndClose(sendErr)
+            }
+        })
+    }
+
+    func close() {
+        lock.lock()
+        let wasClosed = isClosed
+        isClosed = true
+        let rCont = readyContinuation
+        let pCont = pendingResponseContinuation
+        readyContinuation = nil
+        pendingResponseContinuation = nil
+        timer?.cancel()
+        timer = nil
+        lock.unlock()
+
+        if !wasClosed {
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+        }
+        rCont?.resume(throwing: URLError(.cancelled))
+        pCont?.resume(throwing: URLError(.cancelled))
+    }
+
+    private func makeTimeoutTimer(seconds: TimeInterval, handler: @escaping @Sendable () -> Void) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + seconds)
+        timer.setEventHandler {
+            handler()
+        }
+        return timer
+    }
+
+    private func receiveLoop() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            self.handleChunk(data: data, isComplete: isComplete, error: error)
+        }
+    }
+
+    private func handleChunk(data: Data?, isComplete: Bool, error: NWError?) {
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        if let data, !data.isEmpty {
+            buffer.append(data)
+        }
+
+        if let parsed = RawHTTPResponse.popNextResponse(from: &buffer, isEOF: isComplete || error != nil) {
+            let cont = pendingResponseContinuation
+            pendingResponseContinuation = nil
+            timer?.cancel()
+            timer = nil
+            completedRequests += 1
+            let shouldContinue = !isComplete && error == nil
+            if !shouldContinue {
+                if isConnected { droppedAfterReady = true }
+                isClosed = true
+            }
+            lock.unlock()
+
+            cont?.resume(returning: parsed)
+            if shouldContinue {
+                receiveLoop()
+            } else {
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
+            return
+        }
+
+        if let error {
+            if isConnected { droppedAfterReady = true }
+            lock.unlock()
+            failAndClose(error)
+            return
+        }
+
+        if isComplete {
+            if isConnected { droppedAfterReady = true }
+            lock.unlock()
+            failAndClose(URLError(.cannotParseResponse))
+            return
+        }
+
+        lock.unlock()
+        receiveLoop()
+    }
+
+    private func failAndClose(_ error: Error) {
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        if isConnected {
+            droppedAfterReady = true
+        }
+        isClosed = true
+        let rCont = readyContinuation
+        let pCont = pendingResponseContinuation
+        readyContinuation = nil
+        pendingResponseContinuation = nil
+        timer?.cancel()
+        timer = nil
+        lock.unlock()
+
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        rCont?.resume(throwing: error)
+        pCont?.resume(throwing: error)
+    }
 }
 
 private enum RawLoopbackHTTPClient {
@@ -1173,12 +2457,14 @@ private enum RawLoopbackHTTPClient {
         private func receiveLoop() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
                 guard let self else { return }
+                self.lock.lock()
                 if let data, !data.isEmpty {
-                    self.lock.lock()
                     self.buffer.append(data)
-                    self.lock.unlock()
                 }
-                if let parsed = self.tryParseCompleteResponse(isEOF: isComplete || error != nil) {
+                let parsed = RawHTTPResponse.popNextResponse(from: &self.buffer, isEOF: isComplete || error != nil)
+                self.lock.unlock()
+
+                if let parsed {
                     self.finish(.success(parsed))
                     return
                 }
@@ -1192,49 +2478,6 @@ private enum RawLoopbackHTTPClient {
                 }
                 self.receiveLoop()
             }
-        }
-
-        private func tryParseCompleteResponse(isEOF: Bool) -> RawHTTPResponse? {
-            lock.lock()
-            let data = buffer
-            lock.unlock()
-
-            let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
-            guard let sepRange = data.range(of: separator) else {
-                return nil
-            }
-            let headerData = data.subdata(in: 0..<sepRange.lowerBound)
-            guard let headerString = String(data: headerData, encoding: .utf8) else {
-                return nil
-            }
-            let lines = headerString.components(separatedBy: "\r\n")
-            guard let statusLine = lines.first else { return nil }
-            let parts = statusLine.split(separator: " ")
-            guard parts.count >= 2, let statusCode = Int(parts[1]) else { return nil }
-
-            var headers: [String: String] = [:]
-            for line in lines.dropFirst() {
-                if let colon = line.firstIndex(of: ":") {
-                    let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    headers[name] = val
-                }
-            }
-
-            let bodyStart = sepRange.upperBound
-            let bodyData = data.subdata(in: bodyStart..<data.count)
-            if let contentLengthStr = headers["content-length"], let contentLength = Int(contentLengthStr) {
-                guard bodyData.count >= contentLength else {
-                    return isEOF ? RawHTTPResponse(statusCode: statusCode, headers: headers, body: bodyData) : nil
-                }
-                return RawHTTPResponse(
-                    statusCode: statusCode,
-                    headers: headers,
-                    body: Data(bodyData.prefix(contentLength))
-                )
-            }
-
-            return isEOF ? RawHTTPResponse(statusCode: statusCode, headers: headers, body: bodyData) : nil
         }
     }
 
