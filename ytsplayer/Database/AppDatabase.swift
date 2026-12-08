@@ -661,34 +661,109 @@ extension DatabasePool {
         }
     }
 
+    private static func groupedAlbumQuerySQL(
+        joinType: String = "INNER JOIN",
+        whereClause: String? = nil,
+        requireTracks: Bool = true,
+        orderBy: String = "albums.title COLLATE NOCASE, year",
+        limitClause: String? = nil
+    ) -> String {
+        var sql = """
+            SELECT MIN(albums.id) AS id, albums.title,
+                   COALESCE(NULLIF(MAX(albums.albumArtist), ''), MAX(artists.name)) AS artistName,
+                   MAX(albums.year) AS year, MAX(albums.artworkCachePath) AS artworkCachePath,
+                   COUNT(tracks.id) AS trackCount,
+                   MAX(tracks.bitDepth) AS maxBitDepth
+            FROM albums
+            \(joinType) tracks ON tracks.albumId = albums.id
+            LEFT JOIN artists ON artists.id = albums.artistId
+            """
+        if let whereClause {
+            sql += "\nWHERE \(whereClause)"
+        }
+        sql += "\nGROUP BY albums.title COLLATE NOCASE"
+        if requireTracks {
+            sql += "\nHAVING COUNT(tracks.id) > 0"
+        }
+        sql += "\nORDER BY \(orderBy)"
+        if let limitClause {
+            sql += "\n\(limitClause)"
+        }
+        return sql
+    }
+
+    private func mapAlbumRow(_ r: Row) -> AlbumViewModel {
+        let maxBitDepth: Int = r["maxBitDepth"] ?? 0
+        return AlbumViewModel(
+            id:               r["id"],
+            title:            r["title"],
+            artistName:       r["artistName"],
+            year:             r["year"],
+            artworkCachePath: r["artworkCachePath"],
+            trackCount:       r["trackCount"] ?? 0,
+            isHiRes:          maxBitDepth >= 24
+        )
+    }
+
+    func fetchTotalAlbumsCount() throws -> Int {
+        try read { db in
+            try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM (
+                    SELECT 1
+                    FROM albums
+                    INNER JOIN tracks ON tracks.albumId = albums.id
+                    GROUP BY albums.title COLLATE NOCASE
+                    HAVING COUNT(tracks.id) > 0
+                )
+            """) ?? 0
+        }
+    }
+
     // Fetch all albums with their artist names and track counts
     func fetchAlbumViewModels() throws -> [AlbumViewModel] {
         try read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT MIN(albums.id) AS id, albums.title,
-                       COALESCE(NULLIF(MAX(albums.albumArtist), ''), MAX(artists.name)) AS artistName,
-                       MAX(albums.year) AS year, MAX(albums.artworkCachePath) AS artworkCachePath,
-                       COUNT(tracks.id) AS trackCount,
-                       MAX(tracks.bitDepth) AS maxBitDepth
-                FROM albums
-                INNER JOIN tracks ON tracks.albumId = albums.id
-                LEFT JOIN artists ON artists.id = albums.artistId
-                GROUP BY albums.title COLLATE NOCASE
-                HAVING COUNT(tracks.id) > 0
-                ORDER BY albums.title COLLATE NOCASE, year
-            """)
-            return rows.map {
-                let maxBitDepth: Int = $0["maxBitDepth"] ?? 0
-                return AlbumViewModel(
-                    id:              $0["id"],
-                    title:           $0["title"],
-                    artistName:      $0["artistName"],
-                    year:            $0["year"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    trackCount:      $0["trackCount"],
-                    isHiRes:         maxBitDepth >= 24
-                )
-            }
+            let rows = try Row.fetchAll(db, sql: Self.groupedAlbumQuerySQL())
+            return rows.map(mapAlbumRow)
+        }
+    }
+
+    func fetchAlbumViewModelsPage(limit: Int, offset: Int) throws -> [AlbumViewModel] {
+        guard limit > 0 else { return [] }
+        let safeOffset = max(0, offset)
+        return try read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: Self.groupedAlbumQuerySQL(limitClause: "LIMIT ? OFFSET ?"),
+                arguments: [limit, safeOffset]
+            )
+            return rows.map(mapAlbumRow)
+        }
+    }
+
+    func fetchAlbum(byId albumId: Int64) throws -> AlbumViewModel? {
+        try read { db in
+            let sql = Self.groupedAlbumQuerySQL(
+                whereClause: "albums.title COLLATE NOCASE = (SELECT title FROM albums WHERE id = ?)",
+                limitClause: "LIMIT 1"
+            )
+            let row = try Row.fetchOne(db, sql: sql, arguments: [albumId])
+            return row.map(mapAlbumRow)
+        }
+    }
+
+    func fetchAlbums(forArtistId artistId: Int64) throws -> [AlbumViewModel] {
+        try read { db in
+            let sql = Self.groupedAlbumQuerySQL(
+                whereClause: """
+                    albums.artistId = ? OR EXISTS (
+                        SELECT 1 FROM tracks t
+                        WHERE t.albumId = albums.id AND t.artistId = ?
+                    )
+                    """,
+                orderBy: "year DESC, albums.title COLLATE NOCASE ASC"
+            )
+            let rows = try Row.fetchAll(db, sql: sql, arguments: [artistId, artistId])
+            return rows.map(mapAlbumRow)
         }
     }
     
@@ -763,27 +838,25 @@ extension DatabasePool {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return [] }
         return try read { db in
-            let pattern = "%\(trimmed)%"
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT albums.*, artists.name AS artistName
-                FROM albums
-                LEFT JOIN artists ON artists.id = albums.artistId
-                WHERE albums.title LIKE ? OR artists.name LIKE ?
-                ORDER BY albums.title ASC
-                LIMIT 50
-            """, arguments: [pattern, pattern])
-            
-            return rows.map {
-                AlbumViewModel(
-                    id:               $0["id"],
-                    title:            $0["title"],
-                    artistName:       $0["artistName"],
-                    year:             $0["year"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    trackCount:       $0["trackCount"] ?? 0,
-                    isHiRes:          $0["isHiRes"] ?? false
-                )
-            }
+            let pattern = "%\(escapeSQLLike(trimmed))%"
+            let sql = Self.groupedAlbumQuerySQL(
+                joinType: "LEFT JOIN",
+                whereClause: """
+                    albums.title COLLATE NOCASE IN (
+                        SELECT a.title
+                        FROM albums a
+                        LEFT JOIN artists ar ON ar.id = a.artistId
+                        WHERE a.title LIKE ? ESCAPE '\\'
+                           OR ar.name LIKE ? ESCAPE '\\'
+                           OR a.albumArtist LIKE ? ESCAPE '\\'
+                    )
+                    """,
+                requireTracks: false,
+                orderBy: "albums.title COLLATE NOCASE ASC",
+                limitClause: "LIMIT 50"
+            )
+            let rows = try Row.fetchAll(db, sql: sql, arguments: [pattern, pattern, pattern])
+            return rows.map(mapAlbumRow)
         }
     }
     
@@ -954,6 +1027,26 @@ extension DatabasePool {
         }
     }
     
+    func fetchTotalArtistsCount() throws -> Int {
+        try read { db in
+            try ArtistRecord.fetchCount(db)
+        }
+    }
+
+    func fetchArtistsPage(limit: Int, offset: Int) throws -> [ArtistViewModel] {
+        guard limit > 0 else { return [] }
+        let safeOffset = max(0, offset)
+        return try read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT \(Self.artistSelectSQL)
+                FROM artists
+                ORDER BY artists.name COLLATE NOCASE ASC
+                LIMIT ? OFFSET ?
+            """, arguments: [limit, safeOffset])
+            return rows.map(mapArtistRow)
+        }
+    }
+
     func fetchArtistsWithArtwork() throws -> [ArtistViewModel] {
         try read { db in
             let rows = try Row.fetchAll(db, sql: """

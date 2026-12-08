@@ -745,17 +745,24 @@ final class PlaybackViewModel: ObservableObject {
     }
     
     func playNext(_ track: TrackViewModel) {
+        playNext(tracks: [track])
+    }
+
+    @MainActor
+    func playNext(tracks: [TrackViewModel]) {
+        guard !tracks.isEmpty else { return }
         if queue.isEmpty {
-            play(track: track, queue: [track], startIndex: 0)
+            play(track: tracks[0], queue: tracks, startIndex: 0)
         } else {
-            let newItem = QueueItem(track: track)
-            queue.insert(newItem, at: queueIndex + 1)
+            let newItems = tracks.map { QueueItem(track: $0) }
+            let insertIndex = min(max(0, queueIndex + 1), queue.count)
+            queue.insert(contentsOf: newItems, at: insertIndex)
             if isShuffled {
                 if queue.indices.contains(queueIndex),
                    let unshuffledActiveIdx = unshuffledQueue.firstIndex(where: { $0.id == queue[queueIndex].id }) {
-                    unshuffledQueue.insert(newItem, at: unshuffledActiveIdx + 1)
+                    unshuffledQueue.insert(contentsOf: newItems, at: unshuffledActiveIdx + 1)
                 } else {
-                    unshuffledQueue.append(newItem)
+                    unshuffledQueue.append(contentsOf: newItems)
                 }
             }
             refreshGaplessScheduling()
@@ -763,13 +770,19 @@ final class PlaybackViewModel: ObservableObject {
     }
     
     func enqueue(_ track: TrackViewModel) {
+        enqueue(tracks: [track])
+    }
+
+    @MainActor
+    func enqueue(tracks: [TrackViewModel]) {
+        guard !tracks.isEmpty else { return }
         if queue.isEmpty {
-            play(track: track, queue: [track], startIndex: 0)
+            play(track: tracks[0], queue: tracks, startIndex: 0)
         } else {
-            let newItem = QueueItem(track: track)
-            queue.append(newItem)
+            let newItems = tracks.map { QueueItem(track: $0) }
+            queue.append(contentsOf: newItems)
             if isShuffled {
-                unshuffledQueue.append(newItem)
+                unshuffledQueue.append(contentsOf: newItems)
             }
             refreshGaplessScheduling()
         }
