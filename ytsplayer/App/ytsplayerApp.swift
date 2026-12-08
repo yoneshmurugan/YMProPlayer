@@ -42,7 +42,7 @@ class AppEnvironment: ObservableObject {
             fatalError("Failed to initialize database: \(error)")
         }
 
-        remoteServer = RemoteControlServer(playbackVM: playbackVM, playlistManager: playlistManager)
+        remoteServer = RemoteControlServer(playbackVM: playbackVM, playlistManager: playlistManager, db: db)
         
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             // KeyCode 49 is Spacebar

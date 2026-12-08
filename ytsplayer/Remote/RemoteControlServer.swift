@@ -10,6 +10,7 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import GRDB
 import Network
 
 extension Notification.Name {
@@ -70,6 +71,7 @@ final class RemoteControlServer: ObservableObject {
 
     private let playbackVM: PlaybackViewModel
     private let playlistManager: PlaylistManager
+    private let db: DatabasePool?
     private let security: RemoteSecurityManager
     private let requestedPort: UInt16
     private let advertiseBonjour: Bool
@@ -94,6 +96,7 @@ final class RemoteControlServer: ObservableObject {
     init(
         playbackVM: PlaybackViewModel,
         playlistManager: PlaylistManager,
+        db: DatabasePool? = nil,
         security: RemoteSecurityManager = .shared,
         port: UInt16 = RemoteControlServer.defaultPort,
         advertiseBonjour: Bool = true,
@@ -102,6 +105,7 @@ final class RemoteControlServer: ObservableObject {
     ) {
         self.playbackVM = playbackVM
         self.playlistManager = playlistManager
+        self.db = db
         self.security = security
         self.advertiseBonjour = advertiseBonjour
         self.celebrationCooldownSeconds = max(0, celebrationCooldownSeconds)
@@ -362,6 +366,10 @@ final class RemoteControlServer: ObservableObject {
         transport.logoDataProvider = { [weak self] in
             guard let server = self else { return nil }
             return await server.resolveLogoPNGData()
+        }
+
+        transport.apiRequestHandler = { [weak self, db] request in
+            await RemoteLibraryAPI.handleRequest(request, server: self, db: db)
         }
     }
 
@@ -781,16 +789,693 @@ final class RemoteControlServer: ObservableObject {
     }
 }
 
+// MARK: - Milestone 2 Library & Queue REST API
+
+private struct HTTPAPIResult: Sendable {
+    let status: Int
+    let body: Data
+    let allowKeepAlive: Bool
+
+    static func json<T: Encodable>(status: Int = 200, _ value: T, allowKeepAlive: Bool = true) -> HTTPAPIResult {
+        guard let encoded = try? JSONEncoder().encode(value) else {
+            return jsonError(
+                status: 500,
+                code: "encoding_error",
+                message: "Failed to encode response payload.",
+                allowKeepAlive: false
+            )
+        }
+        return HTTPAPIResult(status: status, body: encoded, allowKeepAlive: allowKeepAlive)
+    }
+
+    static func jsonError(
+        status: Int,
+        code: String,
+        message: String,
+        allowKeepAlive: Bool = false
+    ) -> HTTPAPIResult {
+        struct ErrorBody: Encodable {
+            let error: String
+            let message: String
+        }
+        let body = (try? JSONEncoder().encode(ErrorBody(error: code, message: message)))
+            ?? Data("{\"error\":\"error\"}".utf8)
+        return HTTPAPIResult(status: status, body: body, allowKeepAlive: allowKeepAlive)
+    }
+}
+
+private enum RemoteLibraryAPI {
+    private struct PlaySuccessPayload: Encodable {
+        let ok: Bool
+        let queuedCount: Int
+    }
+
+    static func isSupportedRoute(_ path: String) -> Bool {
+        switch path {
+        case "/api/library/home",
+             "/api/library/albums",
+             "/api/library/artists",
+             "/api/library/playlists",
+             "/api/library/tracks",
+             "/api/library/search",
+             "/api/library/play",
+             "/api/queue":
+            return true
+        default:
+            return path.hasPrefix("/api/library/albums/")
+                || path.hasPrefix("/api/library/artists/")
+                || path.hasPrefix("/api/library/playlists/")
+        }
+    }
+
+    static func handleRequest(
+        _ request: RemoteHTTPRequest,
+        server: RemoteControlServer?,
+        db: DatabasePool?
+    ) async -> HTTPAPIResult {
+        let path = request.path
+
+        if path == "/api/queue" {
+            return await handleQueuePage(request, server: server)
+        }
+
+        guard let db else {
+            return .jsonError(
+                status: 503,
+                code: "database_unavailable",
+                message: "Music library database is unavailable.",
+                allowKeepAlive: false
+            )
+        }
+
+        if path == "/api/library/play" {
+            return await handleLibraryPlay(request, server: server, db: db)
+        }
+
+        switch path {
+        case "/api/library/home":
+            return await handleHome(server: server, db: db)
+        case "/api/library/albums":
+            return await handleAlbumsPage(request, db: db)
+        case "/api/library/artists":
+            return await handleArtistsPage(request, db: db)
+        case "/api/library/playlists":
+            return await handlePlaylists(db: db)
+        case "/api/library/tracks":
+            return await handleTracksPage(request, db: db)
+        case "/api/library/search":
+            return await handleSearch(request, db: db)
+        default:
+            if let albumId = parseIDSuffix(from: path, prefix: "/api/library/albums/") {
+                return await handleAlbumDetail(albumId: albumId, db: db)
+            }
+            if let artistId = parseIDSuffix(from: path, prefix: "/api/library/artists/") {
+                return await handleArtistDetail(artistId: artistId, db: db)
+            }
+            if let playlistId = parseIDSuffix(from: path, prefix: "/api/library/playlists/") {
+                return await handlePlaylistDetail(playlistId: playlistId, db: db)
+            }
+            return .jsonError(
+                status: 404,
+                code: "not_found",
+                message: "Endpoint not found.",
+                allowKeepAlive: true
+            )
+        }
+    }
+
+    private static func handleHome(
+        server: RemoteControlServer?,
+        db: DatabasePool
+    ) async -> HTTPAPIResult {
+        let currentTrackId: Int64? = await MainActor.run {
+            guard let id = server?.currentPlayingTrackID, id > 0 else { return nil }
+            return id
+        }
+
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let recentAlbums = try db.fetchRecentAlbums(limit: 15)
+                let mostPlayedAlbums = try db.fetchMostPlayedAlbums(limit: 15)
+                let quickPicks = try db.fetchQuickPicks(limit: 15)
+
+                var continueAlbum: AlbumViewModel?
+                if let currentTrackId {
+                    let currentAlbumId = try db.read { dbConn in
+                        try Int64.fetchOne(dbConn, sql: "SELECT albumId FROM tracks WHERE id = ?", arguments: [currentTrackId])
+                    }
+                    if let currentAlbumId {
+                        continueAlbum = try db.fetchAlbum(byId: currentAlbumId)
+                    }
+                }
+                if continueAlbum == nil {
+                    continueAlbum = mostPlayedAlbums.first ?? recentAlbums.first
+                }
+
+                let totalTracks = try db.countAllTracks()
+                let totalAlbums = try db.fetchTotalAlbumsCount()
+                let totalArtists = try db.fetchTotalArtistsCount()
+                let totalPlaylists = try db.read { dbConn in
+                    try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM playlists") ?? 0
+                }
+
+                var allAlbumIDs: [Int64] = recentAlbums.map(\.id) + mostPlayedAlbums.map(\.id)
+                if let continueAlbum {
+                    allAlbumIDs.append(continueAlbum.id)
+                }
+                let albumArtistMap = try fetchAlbumArtistIDs(db: db, albumIDs: allAlbumIDs)
+                let trackForeignMap = try fetchTrackForeignIDs(db: db, trackIDs: quickPicks.map(\.id))
+
+                let dto = RemoteHomeResponseDTO(
+                    continueAlbum: continueAlbum.map { RemoteLibraryAlbumDTO.from(album: $0, artistId: albumArtistMap[$0.id]) },
+                    recentAlbums: recentAlbums.map { RemoteLibraryAlbumDTO.from(album: $0, artistId: albumArtistMap[$0.id]) },
+                    mostPlayedAlbums: mostPlayedAlbums.map { RemoteLibraryAlbumDTO.from(album: $0, artistId: albumArtistMap[$0.id]) },
+                    quickPicks: mapTrackDTOs(quickPicks, foreignIDs: trackForeignMap),
+                    totals: RemoteLibraryTotalsDTO(
+                        tracks: totalTracks,
+                        albums: totalAlbums,
+                        artists: totalArtists,
+                        playlists: totalPlaylists
+                    )
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load library home.")
+            }
+        }.value
+    }
+
+    private static func handleAlbumsPage(_ request: RemoteHTTPRequest, db: DatabasePool) async -> HTTPAPIResult {
+        let offset = nonNegativeIntQuery(request.query("offset"), default: 0)
+        let limit = clampedIntQuery(request.query("limit"), default: 40, min: 1, max: 60)
+
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let total = try db.fetchTotalAlbumsCount()
+                let albums = try db.fetchAlbumViewModelsPage(limit: limit, offset: offset)
+                let albumArtistMap = try fetchAlbumArtistIDs(db: db, albumIDs: albums.map(\.id))
+                let items = albums.map { RemoteLibraryAlbumDTO.from(album: $0, artistId: albumArtistMap[$0.id]) }
+                let dto = RemotePagedAlbumsDTO(
+                    items: items,
+                    total: total,
+                    offset: offset,
+                    limit: limit,
+                    hasMore: offset + items.count < total
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load albums.")
+            }
+        }.value
+    }
+
+    private static func handleAlbumDetail(albumId: Int64, db: DatabasePool) async -> HTTPAPIResult {
+        await Task.detached(priority: .userInitiated) {
+            do {
+                guard let album = try db.fetchAlbum(byId: albumId) else {
+                    return .jsonError(status: 404, code: "album_not_found", message: "Album not found.", allowKeepAlive: true)
+                }
+                let tracks = try db.fetchTracks(forAlbumId: albumId)
+                let albumArtistMap = try fetchAlbumArtistIDs(db: db, albumIDs: [album.id])
+                let trackForeignMap = try fetchTrackForeignIDs(db: db, trackIDs: tracks.map(\.id))
+
+                let dto = RemoteAlbumDetailDTO(
+                    album: RemoteLibraryAlbumDTO.from(album: album, artistId: albumArtistMap[album.id]),
+                    tracks: mapTrackDTOs(tracks, foreignIDs: trackForeignMap)
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load album detail.")
+            }
+        }.value
+    }
+
+    private static func handleArtistsPage(_ request: RemoteHTTPRequest, db: DatabasePool) async -> HTTPAPIResult {
+        let offset = nonNegativeIntQuery(request.query("offset"), default: 0)
+        let limit = clampedIntQuery(request.query("limit"), default: 40, min: 1, max: 60)
+
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let total = try db.fetchTotalArtistsCount()
+                let artists = try db.fetchArtistsPage(limit: limit, offset: offset)
+                let items = artists.map { RemoteLibraryArtistDTO.from(artist: $0) }
+                let dto = RemotePagedArtistsDTO(
+                    items: items,
+                    total: total,
+                    offset: offset,
+                    limit: limit,
+                    hasMore: offset + items.count < total
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load artists.")
+            }
+        }.value
+    }
+
+    private static func handleArtistDetail(artistId: Int64, db: DatabasePool) async -> HTTPAPIResult {
+        await Task.detached(priority: .userInitiated) {
+            do {
+                guard let artist = try db.fetchArtist(byId: artistId) else {
+                    return .jsonError(status: 404, code: "artist_not_found", message: "Artist not found.", allowKeepAlive: true)
+                }
+                let albums = try db.fetchAlbums(forArtistId: artistId)
+                let tracks = try db.fetchTracks(forArtistId: artistId)
+                let albumArtistMap = try fetchAlbumArtistIDs(db: db, albumIDs: albums.map(\.id))
+                let trackForeignMap = try fetchTrackForeignIDs(db: db, trackIDs: tracks.map(\.id))
+
+                let dto = RemoteArtistDetailDTO(
+                    artist: RemoteLibraryArtistDTO.from(artist: artist),
+                    albums: albums.map { RemoteLibraryAlbumDTO.from(album: $0, artistId: albumArtistMap[$0.id] ?? artistId) },
+                    tracks: mapTrackDTOs(tracks, foreignIDs: trackForeignMap)
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load artist detail.")
+            }
+        }.value
+    }
+
+    private static func handlePlaylists(db: DatabasePool) async -> HTTPAPIResult {
+        await Task.detached(priority: .userInitiated) {
+            do {
+                let playlists = try db.fetchPlaylists()
+                let items = playlists.map { RemoteLibraryPlaylistDTO.from(playlist: $0) }
+                return .json(RemotePlaylistsResponseDTO(items: items))
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load playlists.")
+            }
+        }.value
+    }
+
+    private static func handlePlaylistDetail(playlistId: Int64, db: DatabasePool) async -> HTTPAPIResult {
+        await Task.detached(priority: .userInitiated) {
+            do {
+                let builtInName: String?
+                switch playlistId {
+                case -1: builtInName = "Favorites"
+                case -2: builtInName = "Top 50 Heavy Rotation"
+                case -3: builtInName = "Hi-Res Audio"
+                default: builtInName = nil
+                }
+
+                let playlistDTO: RemoteLibraryPlaylistDTO
+                let tracks: [TrackViewModel]
+                if let builtInName {
+                    tracks = try db.fetchTracks(forPlaylistId: playlistId)
+                    let totalDuration = tracks.reduce(0.0) { $0 + $1.duration }
+                    let firstArtwork = tracks.first(where: { $0.albumArtworkPath != nil })?.albumArtworkPath
+                    playlistDTO = RemoteLibraryPlaylistDTO(
+                        id: playlistId,
+                        name: builtInName,
+                        trackCount: tracks.count,
+                        totalDurationSeconds: totalDuration,
+                        isSmart: true,
+                        artworkURL: RemoteTrackDTO.safeArtworkURL(forArtworkPath: firstArtwork)
+                    )
+                } else {
+                    let playlists = try db.fetchPlaylists()
+                    guard let matched = playlists.first(where: { $0.id == playlistId }) else {
+                        return .jsonError(status: 404, code: "playlist_not_found", message: "Playlist not found.", allowKeepAlive: true)
+                    }
+                    playlistDTO = RemoteLibraryPlaylistDTO.from(playlist: matched)
+                    tracks = try db.fetchTracks(forPlaylistId: playlistId)
+                }
+
+                let trackForeignMap = try fetchTrackForeignIDs(db: db, trackIDs: tracks.map(\.id))
+                let dto = RemotePlaylistDetailDTO(
+                    playlist: playlistDTO,
+                    tracks: mapTrackDTOs(tracks, foreignIDs: trackForeignMap)
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load playlist detail.")
+            }
+        }.value
+    }
+
+    private static func handleTracksPage(_ request: RemoteHTTPRequest, db: DatabasePool) async -> HTTPAPIResult {
+        let offset = nonNegativeIntQuery(request.query("offset"), default: 0)
+        let limit = clampedIntQuery(request.query("limit"), default: 50, min: 1, max: 100)
+        let rawSort = request.query("sort")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "title"
+
+        let resolvedSort: (key: String, sortBy: String, ascending: Bool)
+        switch rawSort.lowercased() {
+        case "artist":
+            resolvedSort = ("artist", "sortArtist", true)
+        case "samplerate":
+            resolvedSort = ("sampleRate", "sampleRate", false)
+        default:
+            resolvedSort = ("title", "title", true)
+        }
+
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let total = try db.countAllTracks()
+                let tracks = try db.fetchTrackViewModelsPage(
+                    limit: limit,
+                    offset: offset,
+                    sortBy: resolvedSort.sortBy,
+                    ascending: resolvedSort.ascending
+                )
+                let trackForeignMap = try fetchTrackForeignIDs(db: db, trackIDs: tracks.map(\.id))
+                let items = mapTrackDTOs(tracks, foreignIDs: trackForeignMap)
+                let dto = RemotePagedTracksDTO(
+                    items: items,
+                    total: total,
+                    offset: offset,
+                    limit: limit,
+                    hasMore: offset + items.count < total,
+                    sort: resolvedSort.key
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Failed to load tracks.")
+            }
+        }.value
+    }
+
+    private static func handleSearch(_ request: RemoteHTTPRequest, db: DatabasePool) async -> HTTPAPIResult {
+        let rawQuery = request.query("q") ?? ""
+        let trimmedQuery = rawQuery
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let rawFilter = request.query("filter")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "all"
+        let filter: String
+        switch rawFilter {
+        case "tracks", "albums", "artists", "playlists":
+            filter = rawFilter
+        default:
+            filter = "all"
+        }
+
+        guard !trimmedQuery.isEmpty else {
+            return .json(RemoteSearchResponseDTO(
+                query: "",
+                tracks: [],
+                albums: [],
+                artists: [],
+                playlists: []
+            ))
+        }
+
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let includeAll = filter == "all"
+                let matchedTracks = (includeAll || filter == "tracks") ? try db.searchTracks(query: trimmedQuery) : []
+                let matchedAlbums = (includeAll || filter == "albums") ? try db.searchAlbums(query: trimmedQuery) : []
+                let matchedArtists = (includeAll || filter == "artists") ? try db.searchArtists(query: trimmedQuery) : []
+                let matchedPlaylists: [PlaylistViewModel]
+                if includeAll || filter == "playlists" {
+                    matchedPlaylists = try db.fetchPlaylists().filter {
+                        $0.name.localizedCaseInsensitiveContains(trimmedQuery)
+                    }
+                } else {
+                    matchedPlaylists = []
+                }
+
+                let albumArtistMap = try fetchAlbumArtistIDs(db: db, albumIDs: matchedAlbums.map(\.id))
+                let trackForeignMap = try fetchTrackForeignIDs(db: db, trackIDs: matchedTracks.map(\.id))
+
+                let dto = RemoteSearchResponseDTO(
+                    query: trimmedQuery,
+                    tracks: mapTrackDTOs(matchedTracks, foreignIDs: trackForeignMap),
+                    albums: matchedAlbums.map { RemoteLibraryAlbumDTO.from(album: $0, artistId: albumArtistMap[$0.id]) },
+                    artists: matchedArtists.map { RemoteLibraryArtistDTO.from(artist: $0) },
+                    playlists: matchedPlaylists.map { RemoteLibraryPlaylistDTO.from(playlist: $0) }
+                )
+                return .json(dto)
+            } catch {
+                return .jsonError(status: 500, code: "database_error", message: "Search query failed.")
+            }
+        }.value
+    }
+
+    private static func handleQueuePage(
+        _ request: RemoteHTTPRequest,
+        server: RemoteControlServer?
+    ) async -> HTTPAPIResult {
+        let offset = nonNegativeIntQuery(request.query("offset"), default: 0)
+        let limit = clampedIntQuery(request.query("limit"), default: 50, min: 1, max: 100)
+
+        let dto: RemoteQueuePageDTO? = await MainActor.run {
+            server?.makeQueuePage(offset: offset, limit: limit)
+        }
+        guard let dto else {
+            return .jsonError(
+                status: 503,
+                code: "server_unavailable",
+                message: "Remote control server is unavailable.",
+                allowKeepAlive: false
+            )
+        }
+        return .json(dto)
+    }
+
+    private static func handleLibraryPlay(
+        _ request: RemoteHTTPRequest,
+        server: RemoteControlServer?,
+        db: DatabasePool
+    ) async -> HTTPAPIResult {
+        guard let payload = try? JSONDecoder().decode(RemoteLibraryPlayRequest.self, from: request.body) else {
+            return .jsonError(
+                status: 400,
+                code: "bad_request",
+                message: "Invalid JSON library play payload.",
+                allowKeepAlive: false
+            )
+        }
+
+        let resolved: Result<[TrackViewModel], Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let tracks: [TrackViewModel]
+                switch payload.kind {
+                case .track:
+                    if let track = try db.fetchTrack(byId: payload.id) {
+                        tracks = [track]
+                    } else {
+                        tracks = []
+                    }
+                case .album:
+                    tracks = try db.fetchTracks(forAlbumId: payload.id)
+                case .artist:
+                    tracks = try db.fetchTracks(forArtistId: payload.id)
+                case .playlist:
+                    tracks = try db.fetchTracks(forPlaylistId: payload.id)
+                }
+                return .success(tracks)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        let tracks: [TrackViewModel]
+        switch resolved {
+        case .success(let items):
+            tracks = items
+        case .failure:
+            return .jsonError(
+                status: 500,
+                code: "database_error",
+                message: "Failed to resolve requested tracks.",
+                allowKeepAlive: false
+            )
+        }
+
+        guard !tracks.isEmpty else {
+            return .jsonError(
+                status: 404,
+                code: "not_found",
+                message: "No tracks found for the requested library item.",
+                allowKeepAlive: false
+            )
+        }
+
+        let applied: Int? = await MainActor.run {
+            server?.dispatchLibraryPlay(tracks: tracks, request: payload)
+        }
+        guard let queuedCount = applied else {
+            return .jsonError(
+                status: 503,
+                code: "server_unavailable",
+                message: "Remote control server is unavailable.",
+                allowKeepAlive: false
+            )
+        }
+        return .json(PlaySuccessPayload(ok: true, queuedCount: queuedCount), allowKeepAlive: true)
+    }
+
+    private static func mapTrackDTOs(
+        _ tracks: [TrackViewModel],
+        foreignIDs: [Int64: (albumId: Int64?, artistId: Int64?)]
+    ) -> [RemoteLibraryTrackDTO] {
+        tracks.map { track in
+            let ids = foreignIDs[track.id]
+            return RemoteLibraryTrackDTO.from(track: track, albumId: ids?.albumId, artistId: ids?.artistId)
+        }
+    }
+
+    private static func fetchAlbumArtistIDs(
+        db: DatabasePool,
+        albumIDs: [Int64]
+    ) throws -> [Int64: Int64] {
+        let uniqueIDs = Array(Set(albumIDs))
+        guard !uniqueIDs.isEmpty else { return [:] }
+        var map: [Int64: Int64] = [:]
+        map.reserveCapacity(uniqueIDs.count)
+
+        try db.read { dbConn in
+            let chunkSize = 500
+            for start in stride(from: 0, to: uniqueIDs.count, by: chunkSize) {
+                let end = min(uniqueIDs.count, start + chunkSize)
+                let slice = Array(uniqueIDs[start..<end])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                let rows = try Row.fetchAll(
+                    dbConn,
+                    sql: "SELECT id, artistId FROM albums WHERE id IN (\(placeholders)) AND artistId IS NOT NULL",
+                    arguments: StatementArguments(slice)
+                )
+                for row in rows {
+                    if let id: Int64 = row["id"], let artistId: Int64 = row["artistId"] {
+                        map[id] = artistId
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private static func fetchTrackForeignIDs(
+        db: DatabasePool,
+        trackIDs: [Int64]
+    ) throws -> [Int64: (albumId: Int64?, artistId: Int64?)] {
+        let uniqueIDs = Array(Set(trackIDs))
+        guard !uniqueIDs.isEmpty else { return [:] }
+        var map: [Int64: (albumId: Int64?, artistId: Int64?)] = [:]
+        map.reserveCapacity(uniqueIDs.count)
+
+        try db.read { dbConn in
+            let chunkSize = 500
+            for start in stride(from: 0, to: uniqueIDs.count, by: chunkSize) {
+                let end = min(uniqueIDs.count, start + chunkSize)
+                let slice = Array(uniqueIDs[start..<end])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                let rows = try Row.fetchAll(
+                    dbConn,
+                    sql: "SELECT id, albumId, artistId FROM tracks WHERE id IN (\(placeholders))",
+                    arguments: StatementArguments(slice)
+                )
+                for row in rows {
+                    if let id: Int64 = row["id"] {
+                        let albumId: Int64? = row["albumId"]
+                        let artistId: Int64? = row["artistId"]
+                        map[id] = (albumId: albumId, artistId: artistId)
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private static func nonNegativeIntQuery(_ value: String?, default defaultValue: Int) -> Int {
+        guard let value,
+              let parsed = Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return defaultValue
+        }
+        return max(0, parsed)
+    }
+
+    private static func clampedIntQuery(
+        _ value: String?,
+        default defaultValue: Int,
+        min minValue: Int,
+        max maxValue: Int
+    ) -> Int {
+        guard let value,
+              let parsed = Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return defaultValue
+        }
+        return Swift.min(maxValue, Swift.max(minValue, parsed))
+    }
+
+    private static func parseIDSuffix(from path: String, prefix: String) -> Int64? {
+        guard path.hasPrefix(prefix) else { return nil }
+        let suffix = String(path.dropFirst(prefix.count))
+        guard !suffix.isEmpty, !suffix.contains("/") else { return nil }
+        return Int64(suffix)
+    }
+}
+
+private extension RemoteControlServer {
+    var currentPlayingTrackID: Int64? {
+        playbackVM.currentTrack?.id
+    }
+
+    func makeQueuePage(offset: Int, limit: Int) -> RemoteQueuePageDTO {
+        RemoteQueuePageDTO.from(
+            queue: playbackVM.queue,
+            activeIndex: playbackVM.queueIndex,
+            offset: offset,
+            limit: limit
+        )
+    }
+
+    func dispatchLibraryPlay(tracks: [TrackViewModel], request: RemoteLibraryPlayRequest) -> Int {
+        guard !tracks.isEmpty else { return 0 }
+        switch request.mode {
+        case .playNow:
+            if request.shuffle == true {
+                playbackVM.playShuffled(tracks: tracks)
+            } else {
+                let startIndex: Int
+                if let startTrackId = request.startTrackId,
+                   let matchedIndex = tracks.firstIndex(where: { $0.id == startTrackId }) {
+                    startIndex = matchedIndex
+                } else {
+                    startIndex = 0
+                }
+                playbackVM.play(track: tracks[startIndex], queue: tracks, startIndex: startIndex)
+            }
+        case .playNext:
+            playbackVM.playNext(tracks: tracks)
+        case .addQueue:
+            playbackVM.enqueue(tracks: tracks)
+        }
+        return tracks.count
+    }
+}
+
 // MARK: - HTTP Parsing & Response Construction
 
 private struct RemoteHTTPRequest: Sendable {
     let method: String
+    let rawTarget: String
     let path: String
+    let queryItems: [String: String]
+    let httpVersion: String
     let headers: [String: String]
     let body: Data
 
     func header(_ name: String) -> String? {
         headers[name.lowercased()]
+    }
+
+    func query(_ name: String) -> String? {
+        queryItems[name]
+    }
+
+    var wantsKeepAlive: Bool {
+        let connTokens = (header("connection") ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        if connTokens.contains("close") {
+            return false
+        }
+        if httpVersion == "HTTP/1.1" {
+            return true
+        }
+        return connTokens.contains("keep-alive")
     }
 }
 
@@ -857,7 +1542,10 @@ private enum HTTPRequestParser {
 
         return .parsed(RemoteHTTPRequest(
             method: headerState.method,
+            rawTarget: headerState.rawTarget,
             path: headerState.path,
+            queryItems: headerState.queryItems,
+            httpVersion: headerState.httpVersion,
             headers: headerState.headers,
             body: body
         ))
@@ -865,7 +1553,10 @@ private enum HTTPRequestParser {
 
     struct ParsedHeaderState {
         let method: String
+        let rawTarget: String
         let path: String
+        let queryItems: [String: String]
+        let httpVersion: String
         let headers: [String: String]
         let contentLength: Int
     }
@@ -902,7 +1593,20 @@ private enum HTTPRequestParser {
             return .failure(HeaderParseFailure(status: 400, reason: "Bad Request", message: "Invalid HTTP method, target, or version."))
         }
 
-        let cleanPath = stripQueryAndFragment(from: rawTarget)
+        guard !rawTarget.hasPrefix("//"),
+              let components = URLComponents(string: rawTarget),
+              components.scheme == nil,
+              components.host == nil else {
+            return .failure(HeaderParseFailure(status: 400, reason: "Bad Request", message: "Invalid HTTP request target."))
+        }
+
+        let cleanPath = components.path.isEmpty ? stripQueryAndFragment(from: rawTarget) : components.path
+        var queryItems: [String: String] = [:]
+        if let items = components.queryItems {
+            for item in items {
+                queryItems[item.name] = item.value ?? ""
+            }
+        }
         var headers: [String: String] = [:]
         var contentLength: Int?
         var hostSeen = false
@@ -957,7 +1661,10 @@ private enum HTTPRequestParser {
 
         return .success(ParsedHeaderState(
             method: method,
+            rawTarget: rawTarget,
             path: cleanPath,
+            queryItems: queryItems,
+            httpVersion: version,
             headers: headers,
             contentLength: contentLength ?? 0
         ))
@@ -981,7 +1688,8 @@ private enum HTTPResponseBuilder {
         reason: String,
         headers: [(String, String)] = [],
         body: Data = Data(),
-        includeBody: Bool = true
+        includeBody: Bool = true,
+        keepAlive: Bool = false
     ) -> Data {
         var raw = "HTTP/1.1 \(status) \(reason)\r\n"
         var hasContentLength = false
@@ -996,7 +1704,12 @@ private enum HTTPResponseBuilder {
             raw += "Content-Length: \(body.count)\r\n"
         }
         if !hasConnection {
-            raw += "Connection: close\r\n"
+            if keepAlive {
+                raw += "Connection: keep-alive\r\n"
+                raw += "Keep-Alive: timeout=\(Int(RemoteTransport.keepAliveIdleTimeoutSeconds))\r\n"
+            } else {
+                raw += "Connection: close\r\n"
+            }
         }
         raw += "\r\n"
 
@@ -1012,7 +1725,9 @@ private enum HTTPResponseBuilder {
         reason: String,
         code: String,
         message: String,
-        extraHeaders: [(String, String)] = []
+        extraHeaders: [(String, String)] = [],
+        includeBody: Bool = true,
+        keepAlive: Bool = false
     ) -> Data {
         struct ErrorBody: Encodable {
             let error: String
@@ -1025,7 +1740,14 @@ private enum HTTPResponseBuilder {
             ("X-Content-Type-Options", "nosniff")
         ]
         headers.append(contentsOf: extraHeaders)
-        return build(status: status, reason: reason, headers: headers, body: body)
+        return build(
+            status: status,
+            reason: reason,
+            headers: headers,
+            body: body,
+            includeBody: includeBody,
+            keepAlive: keepAlive
+        )
     }
 
     static func reasonPhrase(for status: Int) -> String {
@@ -1267,9 +1989,10 @@ private extension Data {
 // MARK: - Network.framework Transport Core
 
 private final class RemoteTransport: @unchecked Sendable {
-    private static let maxConcurrentConnections = 16
+    private static let maxConcurrentConnections = 32
     private static let maxConnectedRemotes = RemoteControlServer.maxConnectedRemotes
     private static let idleHeaderTimeoutSeconds: TimeInterval = 5.0
+    fileprivate static let keepAliveIdleTimeoutSeconds: TimeInterval = 10.0
     private static let portRetrySpan = 10
     private static let contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'"
 
@@ -1285,6 +2008,8 @@ private final class RemoteTransport: @unchecked Sendable {
         var mode: Mode = .http
         var receiveBuffer = Data()
         var parsedHeader: HTTPRequestParser.ParsedHeaderState?
+        var isProcessingHTTPRequest = false
+        var clientDidEOF = false
         var wsAssembler = WebSocketFrameCodec.FragmentAssembler()
         var idleTimer: DispatchSourceTimer?
 
@@ -1342,6 +2067,7 @@ private final class RemoteTransport: @unchecked Sendable {
     var onWebSocketTextMessage: (@Sendable (UUID, String) -> Void)?
     var onPairAttemptProcessed: (@Sendable () -> Void)?
     var logoDataProvider: (@Sendable () async -> Data?)?
+    var apiRequestHandler: (@Sendable (RemoteHTTPRequest) async -> HTTPAPIResult)?
 
     init(security: RemoteSecurityManager, advertiseBonjour: Bool) {
         self.security = security
@@ -1632,20 +2358,24 @@ private final class RemoteTransport: @unchecked Sendable {
             }
         }
 
-        armIdleHeaderDeadlineLocked(for: context)
+        armIdleHeaderDeadlineLocked(for: context, timeout: Self.idleHeaderTimeoutSeconds)
         connection.start(queue: networkQueue)
         receiveNextChunkLocked(for: context)
     }
 
-    private func armIdleHeaderDeadlineLocked(for context: ConnectionContext) {
+    private func armIdleHeaderDeadlineLocked(
+        for context: ConnectionContext,
+        timeout: TimeInterval = RemoteTransport.idleHeaderTimeoutSeconds
+    ) {
         let clientID = context.id
         context.idleTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: networkQueue)
-        timer.schedule(deadline: .now() + Self.idleHeaderTimeoutSeconds)
+        timer.schedule(deadline: .now() + timeout)
         timer.setEventHandler { [weak self] in
             guard let self,
                   let current = self.connections[clientID],
-                  current.mode == .http else {
+                  current.mode == .http,
+                  !current.isProcessingHTTPRequest else {
                 return
             }
             self.cleanupClosedConnectionLocked(id: clientID)
@@ -1683,41 +2413,60 @@ private final class RemoteTransport: @unchecked Sendable {
         context.connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self, let current = self.connections[clientID], current.mode != .closing else { return }
 
+            if isComplete {
+                current.clientDidEOF = true
+            }
+
             if let data, !data.isEmpty {
                 current.receiveBuffer.append(data)
                 self.processBufferedInputLocked(for: current)
             }
 
-            if error != nil || isComplete {
+            guard self.connections[clientID] != nil, current.mode != .closing else { return }
+
+            if error != nil {
                 self.cleanupClosedConnectionLocked(id: clientID)
                 current.connection.cancel()
                 return
             }
 
-            if self.connections[clientID] != nil && current.mode != .closing {
-                self.receiveNextChunkLocked(for: current)
+            if isComplete {
+                if current.mode == .http && current.isProcessingHTTPRequest {
+                    return
+                }
+                self.cleanupClosedConnectionLocked(id: clientID)
+                current.connection.cancel()
+                return
             }
+
+            self.receiveNextChunkLocked(for: current)
         }
     }
 
     private func processBufferedInputLocked(for context: ConnectionContext) {
         switch context.mode {
         case .http:
-            switch HTTPRequestParser.parse(buffer: &context.receiveBuffer, parsedHeader: &context.parsedHeader) {
-            case .incomplete:
-                return
-            case .error(let status, let reason, let message):
-                sendHTTPAndClose(
-                    context: context,
-                    data: HTTPResponseBuilder.jsonError(
-                        status: status,
-                        reason: reason,
-                        code: "http_error",
-                        message: message
+            while context.mode == .http && !context.isProcessingHTTPRequest {
+                switch HTTPRequestParser.parse(buffer: &context.receiveBuffer, parsedHeader: &context.parsedHeader) {
+                case .incomplete:
+                    return
+                case .error(let status, let reason, let message):
+                    sendHTTPAndClose(
+                        context: context,
+                        data: HTTPResponseBuilder.jsonError(
+                            status: status,
+                            reason: reason,
+                            code: "http_error",
+                            message: message
+                        )
                     )
-                )
-            case .parsed(let request):
-                handleHTTPRequestLocked(request, on: context)
+                    return
+                case .parsed(let request):
+                    context.isProcessingHTTPRequest = true
+                    context.idleTimer?.cancel()
+                    context.idleTimer = nil
+                    handleHTTPRequestLocked(request, on: context)
+                }
             }
 
         case .webSocket:
@@ -1800,21 +2549,21 @@ private final class RemoteTransport: @unchecked Sendable {
                 sendMethodNotAllowed(on: context, allowed: "GET, HEAD")
                 return
             }
-            serveWebUI(on: context, includeBody: request.method != "HEAD")
+            serveWebUI(request, on: context, includeBody: request.method != "HEAD")
 
         case "/manifest.webmanifest":
             guard request.method == "GET" || request.method == "HEAD" else {
                 sendMethodNotAllowed(on: context, allowed: "GET, HEAD")
                 return
             }
-            serveManifest(on: context, includeBody: request.method != "HEAD")
+            serveManifest(request, on: context, includeBody: request.method != "HEAD")
 
         case "/api/logo.png":
             guard request.method == "GET" || request.method == "HEAD" else {
                 sendMethodNotAllowed(on: context, allowed: "GET, HEAD")
                 return
             }
-            serveLogo(on: context, includeBody: request.method != "HEAD")
+            serveLogo(request, on: context, includeBody: request.method != "HEAD")
 
         case "/api/pair":
             guard request.method == "POST" else {
@@ -1840,19 +2589,25 @@ private final class RemoteTransport: @unchecked Sendable {
                 return
             }
 
-            sendHTTPAndClose(
-                context: context,
-                data: HTTPResponseBuilder.jsonError(
-                    status: 404,
-                    reason: "Not Found",
-                    code: "not_found",
-                    message: "Endpoint not found."
-                )
+            if RemoteLibraryAPI.isSupportedRoute(request.path) {
+                handleAPIRequestLocked(request, on: context)
+                return
+            }
+
+            let keepAlive = request.wantsKeepAlive && !context.clientDidEOF
+            let response = HTTPResponseBuilder.jsonError(
+                status: 404,
+                reason: "Not Found",
+                code: "not_found",
+                message: "Endpoint not found.",
+                includeBody: request.method != "HEAD",
+                keepAlive: keepAlive
             )
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
         }
     }
 
-    private func serveWebUI(on context: ConnectionContext, includeBody: Bool) {
+    private func serveWebUI(_ request: RemoteHTTPRequest, on context: ConnectionContext, includeBody: Bool) {
         let htmlHeaders = [
             ("Content-Type", "text/html; charset=utf-8"),
             ("Content-Security-Policy", Self.contentSecurityPolicy),
@@ -1863,14 +2618,16 @@ private final class RemoteTransport: @unchecked Sendable {
         ]
 
         if let htmlData = loadCachedBundleResource(name: "RemoteWebUI", ext: "html", cache: &cachedHTMLData) {
+            let keepAlive = request.wantsKeepAlive && !context.clientDidEOF
             let response = HTTPResponseBuilder.build(
                 status: 200,
                 reason: "OK",
                 headers: htmlHeaders,
                 body: htmlData,
-                includeBody: includeBody
+                includeBody: includeBody,
+                keepAlive: keepAlive
             )
-            sendHTTPAndClose(context: context, data: response)
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
         } else {
             let fallbackHTML = Data("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>YM Pro Remote</title></head><body><h1>YM Pro Remote UI Missing</h1></body></html>".utf8)
             let response = HTTPResponseBuilder.build(
@@ -1878,27 +2635,29 @@ private final class RemoteTransport: @unchecked Sendable {
                 reason: "Internal Server Error",
                 headers: htmlHeaders,
                 body: fallbackHTML,
-                includeBody: includeBody
+                includeBody: includeBody,
+                keepAlive: false
             )
             sendHTTPAndClose(context: context, data: response)
         }
     }
 
-    private func serveManifest(on context: ConnectionContext, includeBody: Bool) {
+    private func serveManifest(_ request: RemoteHTTPRequest, on context: ConnectionContext, includeBody: Bool) {
+        let keepAlive = request.wantsKeepAlive && !context.clientDidEOF
         guard let manifestData = loadCachedBundleResource(
             name: "RemoteManifest",
             ext: "webmanifest",
             cache: &cachedManifestData
         ) else {
-            sendHTTPAndClose(
-                context: context,
-                data: HTTPResponseBuilder.jsonError(
-                    status: 404,
-                    reason: "Not Found",
-                    code: "manifest_not_found",
-                    message: "Manifest resource not found."
-                )
+            let response = HTTPResponseBuilder.jsonError(
+                status: 404,
+                reason: "Not Found",
+                code: "manifest_not_found",
+                message: "Manifest resource not found.",
+                includeBody: includeBody,
+                keepAlive: keepAlive
             )
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
             return
         }
 
@@ -1911,25 +2670,24 @@ private final class RemoteTransport: @unchecked Sendable {
                 ("Cache-Control", "no-store")
             ],
             body: manifestData,
-            includeBody: includeBody
+            includeBody: includeBody,
+            keepAlive: keepAlive
         )
-        sendHTTPAndClose(context: context, data: response)
+        sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
     }
 
-    private func serveLogo(on context: ConnectionContext, includeBody: Bool) {
-        context.idleTimer?.cancel()
-        context.idleTimer = nil
-
+    private func serveLogo(_ request: RemoteHTTPRequest, on context: ConnectionContext, includeBody: Bool) {
         guard let logoDataProvider else {
-            sendHTTPAndClose(
-                context: context,
-                data: HTTPResponseBuilder.jsonError(
-                    status: 404,
-                    reason: "Not Found",
-                    code: "logo_not_found",
-                    message: "Logo image unavailable."
-                )
+            let keepAlive = request.wantsKeepAlive && !context.clientDidEOF
+            let response = HTTPResponseBuilder.jsonError(
+                status: 404,
+                reason: "Not Found",
+                code: "logo_not_found",
+                message: "Logo image unavailable.",
+                includeBody: includeBody,
+                keepAlive: keepAlive
             )
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
             return
         }
 
@@ -1937,17 +2695,18 @@ private final class RemoteTransport: @unchecked Sendable {
         Task { [weak self] in
             let pngData = await logoDataProvider()
             self?.networkQueue.async { [weak self] in
-                guard let self, let current = self.connections[clientID], current.mode != .closing else { return }
+                guard let self, let current = self.connections[clientID], current.mode == .http else { return }
+                let keepAlive = request.wantsKeepAlive && !current.clientDidEOF
                 guard let pngData else {
-                    self.sendHTTPAndClose(
-                        context: current,
-                        data: HTTPResponseBuilder.jsonError(
-                            status: 404,
-                            reason: "Not Found",
-                            code: "logo_not_found",
-                            message: "Logo image unavailable."
-                        )
+                    let response = HTTPResponseBuilder.jsonError(
+                        status: 404,
+                        reason: "Not Found",
+                        code: "logo_not_found",
+                        message: "Logo image unavailable.",
+                        includeBody: includeBody,
+                        keepAlive: keepAlive
                     )
+                    self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
                     return
                 }
 
@@ -1960,24 +2719,26 @@ private final class RemoteTransport: @unchecked Sendable {
                         ("Cache-Control", "public, max-age=86400")
                     ],
                     body: pngData,
-                    includeBody: includeBody
+                    includeBody: includeBody,
+                    keepAlive: keepAlive
                 )
-                self.sendHTTPAndClose(context: current, data: response)
+                self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
             }
         }
     }
 
     private func serveArtworkLocked(_ request: RemoteHTTPRequest, on context: ConnectionContext, includeBody: Bool) {
+        let initialKeepAlive = request.wantsKeepAlive && !context.clientDidEOF
         guard security.validateRequest(headers: request.headers) != nil else {
-            sendHTTPAndClose(
-                context: context,
-                data: HTTPResponseBuilder.jsonError(
-                    status: 401,
-                    reason: "Unauthorized",
-                    code: "unauthorized",
-                    message: "Authentication required."
-                )
+            let response = HTTPResponseBuilder.jsonError(
+                status: 401,
+                reason: "Unauthorized",
+                code: "unauthorized",
+                message: "Authentication required.",
+                includeBody: includeBody,
+                keepAlive: initialKeepAlive
             )
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: initialKeepAlive)
             return
         }
 
@@ -1988,20 +2749,17 @@ private final class RemoteTransport: @unchecked Sendable {
                   for: filename,
                   cacheDirectory: ImageDownsampler.artworkCacheDirectory()
               ) else {
-            sendHTTPAndClose(
-                context: context,
-                data: HTTPResponseBuilder.jsonError(
-                    status: 404,
-                    reason: "Not Found",
-                    code: "artwork_not_found",
-                    message: "Artwork not found."
-                )
+            let response = HTTPResponseBuilder.jsonError(
+                status: 404,
+                reason: "Not Found",
+                code: "artwork_not_found",
+                message: "Artwork not found.",
+                includeBody: includeBody,
+                keepAlive: initialKeepAlive
             )
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: initialKeepAlive)
             return
         }
-
-        context.idleTimer?.cancel()
-        context.idleTimer = nil
 
         let clientID = context.id
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2009,17 +2767,18 @@ private final class RemoteTransport: @unchecked Sendable {
             let contentType = fileURL.pathExtension.lowercased() == "png" ? "image/png" : "image/jpeg"
 
             self?.networkQueue.async { [weak self] in
-                guard let self, let current = self.connections[clientID], current.mode != .closing else { return }
+                guard let self, let current = self.connections[clientID], current.mode == .http else { return }
+                let keepAlive = request.wantsKeepAlive && !current.clientDidEOF
                 guard let fileData else {
-                    self.sendHTTPAndClose(
-                        context: current,
-                        data: HTTPResponseBuilder.jsonError(
-                            status: 404,
-                            reason: "Not Found",
-                            code: "artwork_not_found",
-                            message: "Artwork not found."
-                        )
+                    let response = HTTPResponseBuilder.jsonError(
+                        status: 404,
+                        reason: "Not Found",
+                        code: "artwork_not_found",
+                        message: "Artwork not found.",
+                        includeBody: includeBody,
+                        keepAlive: keepAlive
                     )
+                    self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
                     return
                 }
 
@@ -2032,9 +2791,98 @@ private final class RemoteTransport: @unchecked Sendable {
                         ("Cache-Control", "public, max-age=86400")
                     ],
                     body: fileData,
-                    includeBody: includeBody
+                    includeBody: includeBody,
+                    keepAlive: keepAlive
                 )
-                self.sendHTTPAndClose(context: current, data: response)
+                self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
+            }
+        }
+    }
+
+    private func handleAPIRequestLocked(_ request: RemoteHTTPRequest, on context: ConnectionContext) {
+        let includeBody = request.method != "HEAD"
+
+        if request.path == "/api/library/play" {
+            guard request.method == "POST" else {
+                sendMethodNotAllowed(on: context, allowed: "POST")
+                return
+            }
+            guard request.header("x-ympro-client")?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" else {
+                sendHTTPAndClose(
+                    context: context,
+                    data: HTTPResponseBuilder.jsonError(
+                        status: 403,
+                        reason: "Forbidden",
+                        code: "forbidden",
+                        message: "Missing or invalid X-YMPro-Client header."
+                    )
+                )
+                return
+            }
+            guard security.validateRequest(headers: request.headers) != nil else {
+                sendHTTPAndClose(
+                    context: context,
+                    data: HTTPResponseBuilder.jsonError(
+                        status: 401,
+                        reason: "Unauthorized",
+                        code: "unauthorized",
+                        message: "Authentication required."
+                    )
+                )
+                return
+            }
+        } else {
+            guard request.method == "GET" || request.method == "HEAD" else {
+                sendMethodNotAllowed(on: context, allowed: "GET, HEAD")
+                return
+            }
+            guard security.validateRequest(headers: request.headers) != nil else {
+                let keepAlive = request.wantsKeepAlive && !context.clientDidEOF
+                let response = HTTPResponseBuilder.jsonError(
+                    status: 401,
+                    reason: "Unauthorized",
+                    code: "unauthorized",
+                    message: "Authentication required.",
+                    includeBody: includeBody,
+                    keepAlive: keepAlive
+                )
+                sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
+                return
+            }
+        }
+
+        guard let apiRequestHandler else {
+            sendHTTPAndClose(
+                context: context,
+                data: HTTPResponseBuilder.jsonError(
+                    status: 503,
+                    reason: "Service Unavailable",
+                    code: "server_unavailable",
+                    message: "Library API handler unavailable."
+                )
+            )
+            return
+        }
+
+        let clientID = context.id
+        Task { [weak self] in
+            let result = await apiRequestHandler(request)
+            self?.networkQueue.async { [weak self] in
+                guard let self, let current = self.connections[clientID], current.mode == .http else { return }
+                let keepAlive = result.allowKeepAlive && request.wantsKeepAlive && !current.clientDidEOF
+                let response = HTTPResponseBuilder.build(
+                    status: result.status,
+                    reason: HTTPResponseBuilder.reasonPhrase(for: result.status),
+                    headers: [
+                        ("Content-Type", "application/json; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff")
+                    ],
+                    body: result.body,
+                    includeBody: includeBody,
+                    keepAlive: keepAlive
+                )
+                self.finishAsyncHTTPResponseLocked(context: current, data: response, keepAlive: keepAlive)
             }
         }
     }
@@ -2080,6 +2928,7 @@ private final class RemoteTransport: @unchecked Sendable {
             let rawHostName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let deviceName = rawHostName.isEmpty ? ProcessInfo.processInfo.hostName : rawHostName
             let body = (try? JSONEncoder().encode(PairSuccessPayload(sessionToken: sessionToken, deviceName: deviceName))) ?? Data()
+            let keepAlive = request.wantsKeepAlive && !context.clientDidEOF
             let response = HTTPResponseBuilder.build(
                 status: 200,
                 reason: "OK",
@@ -2089,9 +2938,10 @@ private final class RemoteTransport: @unchecked Sendable {
                     ("X-Content-Type-Options", "nosniff"),
                     ("Set-Cookie", security.sessionCookieHeaderValue(for: sessionToken))
                 ],
-                body: body
+                body: body,
+                keepAlive: keepAlive
             )
-            sendHTTPAndClose(context: context, data: response)
+            sendHTTPResponseLocked(context: context, data: response, keepAlive: keepAlive)
 
         case .invalidCredentials(let remainingAttempts):
             let body = (try? JSONEncoder().encode(PairInvalidPayload(
@@ -2247,9 +3097,34 @@ private final class RemoteTransport: @unchecked Sendable {
         )
     }
 
+    private func finishAsyncHTTPResponseLocked(context: ConnectionContext, data: Data, keepAlive: Bool) {
+        sendHTTPResponseLocked(context: context, data: data, keepAlive: keepAlive)
+        if context.mode == .http && !context.isProcessingHTTPRequest && !context.receiveBuffer.isEmpty {
+            processBufferedInputLocked(for: context)
+        }
+    }
+
+    private func sendHTTPResponseLocked(context: ConnectionContext, data: Data, keepAlive: Bool) {
+        let shouldKeepAlive = keepAlive && !context.clientDidEOF && context.mode == .http
+        guard shouldKeepAlive else {
+            sendHTTPAndClose(context: context, data: data)
+            return
+        }
+
+        let clientID = context.id
+        context.isProcessingHTTPRequest = false
+        armIdleHeaderDeadlineLocked(for: context, timeout: Self.keepAliveIdleTimeoutSeconds)
+        context.connection.send(content: data, isComplete: false, completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                self?.closeConnection(id: clientID)
+            }
+        })
+    }
+
     private func sendHTTPAndClose(context: ConnectionContext, data: Data) {
         context.idleTimer?.cancel()
         context.idleTimer = nil
+        context.isProcessingHTTPRequest = false
         context.mode = .closing
         connections.removeValue(forKey: context.id)
         let conn = context.connection
