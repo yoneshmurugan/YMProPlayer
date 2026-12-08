@@ -93,12 +93,13 @@ targets:
         ENABLE_APP_SANDBOX: YES
         CODE_SIGN_STYLE: Automatic
         PRODUCT_NAME: "YM Pro"
-      debug:
-        SWIFT_OPTIMIZATION_LEVEL: -Onone
-        GCC_OPTIMIZATION_LEVEL: "0"
-        DEBUG_INFORMATION_FORMAT: dwarf
-      Direct:
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIRECT_DISTRIBUTION"
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: -Onone
+          GCC_OPTIMIZATION_LEVEL: "0"
+          DEBUG_INFORMATION_FORMAT: dwarf
+        Direct:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIRECT_DISTRIBUTION"
     entitlements:
       path: ytsplayer/ytsplayer.entitlements
       properties:
@@ -126,9 +127,6 @@ targets:
             mkdir -p "${DWARF_DSYM_FOLDER_PATH}"
             cp -R "${SRCROOT}/ytsplayer/Dependencies/libtag.dylib.dSYM" "${DWARF_DSYM_FOLDER_PATH}/"
           fi
-    scheme:
-      testTargets:
-        - YM ProTests
         
   YM Pro Widget:
     type: app-extension
@@ -184,8 +182,43 @@ targets:
           - /opt/homebrew/include
           - ytsplayer/Engine
         SWIFT_VERSION: "6.0"
-      Direct:
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIRECT_DISTRIBUTION"
+      configs:
+        Direct:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIRECT_DISTRIBUTION"
     dependencies:
       - target: YM Pro
       - package: GRDB
+
+schemes:
+  YM Pro:
+    build:
+      targets:
+        YM Pro: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - YM ProTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+  YM Pro Direct:
+    build:
+      targets:
+        YM Pro: all
+    run:
+      config: Direct
+    test:
+      config: Debug
+      targets:
+        - YM ProTests
+    profile:
+      config: Direct
+    analyze:
+      config: Direct
+    archive:
+      config: Direct

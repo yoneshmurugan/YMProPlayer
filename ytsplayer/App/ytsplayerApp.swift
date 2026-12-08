@@ -11,6 +11,7 @@ import AppKit
 extension Notification.Name {
     static let openAddMusicFolder = Notification.Name("ytsplayer.openAddMusicFolder")
     static let openEqualizerStudio = Notification.Name("ytsplayer.openEqualizerStudio")
+    static let openRemoteSettings = Notification.Name("ytsplayer.openRemoteSettings")
     static let openSearch = Notification.Name("openSearch")
 }
 
@@ -275,6 +276,10 @@ struct ytsplayerApp: App {
                     NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
                 }
                 .keyboardShortcut("e", modifiers: [.command])
+
+                Button("Wi-Fi Remote…") {
+                    NotificationCenter.default.post(name: .openRemoteSettings, object: nil)
+                }
             }
         }
         

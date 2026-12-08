@@ -79,6 +79,13 @@ struct ContentView: View {
                             Label("Settings", systemImage: "gearshape")
                         }
                         .buttonStyle(.plain)
+                        Button(action: {
+                            settingsSelectedTab = "remote"
+                            showSettings = true
+                        }) {
+                            Label("Remote", systemImage: "iphone.radiowaves.left.and.right")
+                        }
+                        .buttonStyle(.plain)
                     }
                     
                     Section("Playlists") {
@@ -283,6 +290,10 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSearch)) { _ in
             selectedTab = .search
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openRemoteSettings)) { _ in
+            settingsSelectedTab = "remote"
+            showSettings = true
         }
         .sheet(
             isPresented: $showWhatsNew,
