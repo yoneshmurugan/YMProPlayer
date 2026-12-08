@@ -435,16 +435,33 @@ struct EQModalView: View {
         return result
     }
 
+    private enum SliderColumnMetrics {
+        // Shared across preampStrip and all 10 band columns so every VerticalEQSlider
+        // receives the exact same GeometryReader height and aligns on 0.0 dB.
+        static let verticalSpacing: CGFloat = 8
+        static let bandGap: CGFloat = 6
+        static let headerHeight: CGFloat = 14
+        static let readoutHeight: CGFloat = 16
+        static let footerHeight: CGFloat = 20
+    }
+
     private var preampStrip: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: SliderColumnMetrics.verticalSpacing) {
             Text("PREAMP")
                 .font(.system(size: 9.5, weight: .bold, design: .rounded))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .allowsTightening(true)
+                .minimumScaleFactor(0.75)
+                .frame(height: SliderColumnMetrics.headerHeight)
 
             Text(String(format: "%+.1f dB", playbackVM.eqPreampDB))
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(abs(playbackVM.eqPreampDB) >= 0.05 ? Color.accentColor : .secondary)
-                .frame(height: 16)
+                .lineLimit(1)
+                .allowsTightening(true)
+                .minimumScaleFactor(0.75)
+                .frame(height: SliderColumnMetrics.readoutHeight)
 
             VerticalEQSlider(
                 value: Binding(
@@ -463,6 +480,8 @@ struct EQModalView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .lineLimit(1)
+            .frame(height: SliderColumnMetrics.footerHeight)
             .disabled(!playbackVM.eqEnabled)
             .help("Set preamp to prevent clipping on boosted bands")
         }
@@ -470,18 +489,25 @@ struct EQModalView: View {
     }
 
     private var bandSlidersRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: SliderColumnMetrics.bandGap) {
             ForEach(0..<10, id: \.self) { index in
                 let gain = index < playbackVM.eqGains.count ? playbackVM.eqGains[index] : 0.0
-                VStack(spacing: 8) {
+                VStack(spacing: SliderColumnMetrics.verticalSpacing) {
                     Text(index < 10 ? "\(EQPresetStore.bandLabels[index])Hz" : "")
-                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .allowsTightening(true)
+                        .minimumScaleFactor(0.75)
+                        .frame(height: SliderColumnMetrics.headerHeight)
 
                     Text(String(format: "%+.1f", gain))
                         .font(.system(size: 10.5, weight: abs(gain) >= 0.05 ? .bold : .regular, design: .monospaced))
                         .foregroundStyle(abs(gain) >= 0.05 && playbackVM.eqEnabled ? Color.accentColor : .secondary)
-                        .frame(height: 16)
+                        .lineLimit(1)
+                        .allowsTightening(true)
+                        .minimumScaleFactor(0.75)
+                        .frame(height: SliderColumnMetrics.readoutHeight)
 
                     VerticalEQSlider(
                         value: Binding(
@@ -513,6 +539,10 @@ struct EQModalView: View {
                     Text(EQPresetStore.bandLabels[index])
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .allowsTightening(true)
+                        .minimumScaleFactor(0.75)
+                        .frame(height: SliderColumnMetrics.footerHeight)
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -557,8 +587,9 @@ private struct VerticalEQSlider: View {
         GeometryReader { proxy in
             let height = max(1, proxy.size.height)
             let span = range.upperBound - range.lowerBound
-            let normalized = CGFloat((value - range.lowerBound) / span)
-            let zeroNorm = CGFloat((0.0 - range.lowerBound) / span)
+            let clampedValue = min(max(value, range.lowerBound), range.upperBound)
+            let normalized = span > 0 ? CGFloat((clampedValue - range.lowerBound) / span) : 0.5
+            let zeroNorm = span > 0 ? CGFloat((0.0 - range.lowerBound) / span) : 0.5
             let zeroY = height * (1.0 - zeroNorm)
             let thumbY = height * (1.0 - normalized)
 
@@ -567,6 +598,7 @@ private struct VerticalEQSlider: View {
                 RoundedRectangle(cornerRadius: 2.5)
                     .fill(Color.primary.opacity(0.14))
                     .frame(width: 5, height: height)
+                    .position(x: proxy.size.width / 2, y: height / 2)
 
                 // Zero reference tick
                 Rectangle()
