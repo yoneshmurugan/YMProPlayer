@@ -43,6 +43,7 @@ final class LibraryScanner: ObservableObject {
     private var retainedPlaylistScopedURLs: [URL] = []
 
     private nonisolated static let externalSecurityBookmarksKey = "externalSecurityBookmarks"
+    private nonisolated static let maxConcurrentExtractions = 5
 
     init(db: DatabasePool) {
         self.db = db
@@ -123,13 +124,19 @@ final class LibraryScanner: ObservableObject {
         let accessedFolders = Self.startSecurityScope(for: folders)
         defer { Self.stopSecurityScope(for: accessedFolders) }
 
-        let files = await discoverAudioFiles(in: folders)
-        totalCount = files.count
+        let entries = await discoverAudioFiles(in: folders)
+        totalCount = entries.count
 
         guard !Task.isCancelled else { return }
 
-        if totalCount > 0 {
-            await processAudioFiles(files, overwriteAlbumArtwork: false)
+        let (pendingFiles, skippedCount) = await filterUnchangedFiles(entries)
+        scannedCount = skippedCount
+        progress = totalCount > 0 ? Double(scannedCount) / Double(totalCount) : 1.0
+
+        guard !Task.isCancelled else { return }
+
+        if !pendingFiles.isEmpty {
+            await processAudioFiles(pendingFiles, overwriteAlbumArtwork: false)
         }
 
         guard !Task.isCancelled else { return }
@@ -308,14 +315,7 @@ final class LibraryScanner: ObservableObject {
             let audioURLs = Self.expandAudioURLsInternal(from: urls, manageSecurityScope: false)
             guard !audioURLs.isEmpty else { return 0 }
 
-            var records: [(ArtistRecord, AlbumRecord, TrackRecord)] = []
-            records.reserveCapacity(audioURLs.count)
-            for url in audioURLs {
-                if Task.isCancelled { break }
-                if let record = await Self.extractRecord(for: url, cacheDir: cacheDir) {
-                    records.append(record)
-                }
-            }
+            let records = await Self.extractRecordsConcurrently(from: audioURLs, cacheDir: cacheDir)
             guard !records.isEmpty else { return 0 }
 
             var importedTrackIds: [Int64] = []
@@ -407,6 +407,116 @@ final class LibraryScanner: ObservableObject {
         return unstableURLs
     }
 
+    private nonisolated static func extractRecordsConcurrently(
+        from urls: [URL],
+        cacheDir: URL?,
+        maxConcurrency: Int = maxConcurrentExtractions
+    ) async -> [(ArtistRecord, AlbumRecord, TrackRecord)] {
+        guard !urls.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, urls.count))
+
+        return await withTaskGroup(
+            of: (Int, (ArtistRecord, AlbumRecord, TrackRecord)?).self,
+            returning: [(ArtistRecord, AlbumRecord, TrackRecord)].self
+        ) { group in
+            var nextIndex = 0
+            for _ in 0..<limit {
+                if Task.isCancelled { break }
+                let idx = nextIndex
+                nextIndex += 1
+                let url = urls[idx]
+                group.addTask(priority: .utility) {
+                    guard !Task.isCancelled else { return (idx, nil) }
+                    return (idx, await Self.extractRecord(for: url, cacheDir: cacheDir))
+                }
+            }
+
+            var ordered: [(Int, (ArtistRecord, AlbumRecord, TrackRecord))] = []
+            ordered.reserveCapacity(urls.count)
+
+            for await (idx, record) in group {
+                if let record {
+                    ordered.append((idx, record))
+                }
+                if !Task.isCancelled, nextIndex < urls.count {
+                    let next = nextIndex
+                    nextIndex += 1
+                    let url = urls[next]
+                    group.addTask(priority: .utility) {
+                        guard !Task.isCancelled else { return (next, nil) }
+                        return (next, await Self.extractRecord(for: url, cacheDir: cacheDir))
+                    }
+                }
+            }
+
+            ordered.sort { $0.0 < $1.0 }
+            return ordered.map(\.1)
+        }
+    }
+
+    private func filterUnchangedFiles(
+        _ entries: [(url: URL, fileSize: Int64?)]
+    ) async -> (pending: [URL], skippedCount: Int) {
+        guard !entries.isEmpty else { return ([], 0) }
+        return await Task.detached(priority: .utility) { [db = self.db] in
+            let indexedFileSizes: [String: Int64]
+            do {
+                indexedFileSizes = try await db.read { dbConn in
+                    var map: [String: Int64] = [:]
+                    let rows = try Row.fetchAll(
+                        dbConn,
+                        sql: "SELECT filePath, fileSize FROM tracks WHERE fileSize IS NOT NULL AND fileSize > 0"
+                    )
+                    for row in rows {
+                        if let path = row["filePath"] as String?,
+                           let size = row["fileSize"] as Int64? {
+                            map[path] = size
+                        }
+                    }
+                    return map
+                }
+            } catch {
+                NSLog("[LibraryScanner] Failed to read indexed track sizes: %@", String(describing: error))
+                return (entries.map(\.url), 0)
+            }
+
+            guard !indexedFileSizes.isEmpty else {
+                return (entries.map(\.url), 0)
+            }
+
+            let fm = FileManager.default
+            var pending: [URL] = []
+            pending.reserveCapacity(entries.count)
+            var skippedCount = 0
+
+            for entry in entries {
+                if Task.isCancelled { break }
+                guard let knownSize = indexedFileSizes[entry.url.path] else {
+                    pending.append(entry.url)
+                    continue
+                }
+
+                let diskSize: Int64?
+                if let prefetched = entry.fileSize {
+                    diskSize = prefetched
+                } else if let attrs = try? fm.attributesOfItem(atPath: entry.url.path),
+                          let raw = attrs[.size] as? NSNumber {
+                    diskSize = raw.int64Value
+                } else {
+                    diskSize = nil
+                }
+
+                if let diskSize, diskSize > 0, diskSize == knownSize {
+                    skippedCount += 1
+                } else {
+                    pending.append(entry.url)
+                }
+            }
+
+            return (pending, skippedCount)
+        }.value
+    }
+
     private func processAudioFiles(_ files: [URL], overwriteAlbumArtwork: Bool) async {
         let batchSize = 50
         let cacheDir = self.cacheDir
@@ -416,15 +526,7 @@ final class LibraryScanner: ObservableObject {
             let chunk = Array(files[chunkStart..<min(chunkStart + batchSize, files.count)])
 
             let records = await Task.detached(priority: .utility) { () -> [(ArtistRecord, AlbumRecord, TrackRecord)] in
-                var extracted: [(ArtistRecord, AlbumRecord, TrackRecord)] = []
-                extracted.reserveCapacity(chunk.count)
-                for url in chunk {
-                    if Task.isCancelled { break }
-                    if let record = await Self.extractRecord(for: url, cacheDir: cacheDir) {
-                        extracted.append(record)
-                    }
-                }
-                return extracted
+                await Self.extractRecordsConcurrently(from: chunk, cacheDir: cacheDir)
             }.value
 
             if Task.isCancelled { break }
@@ -533,16 +635,16 @@ final class LibraryScanner: ObservableObject {
         }
     }
 
-    private func discoverAudioFiles(in folders: [URL]) async -> [URL] {
+    private func discoverAudioFiles(in folders: [URL]) async -> [(url: URL, fileSize: Int64?)] {
         await Task.detached(priority: .utility) {
-            var results: [URL] = []
+            var results: [(url: URL, fileSize: Int64?)] = []
             var seenPaths = Set<String>()
             let fm = FileManager.default
 
             for folder in folders {
                 if let enumerator = fm.enumerator(
                     at: folder,
-                    includingPropertiesForKeys: [.isRegularFileKey],
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) {
                     while let next = enumerator.nextObject() as? URL {
@@ -551,15 +653,16 @@ final class LibraryScanner: ObservableObject {
                               supportedAudioExtensions.contains(ext) else {
                             continue
                         }
+                        let fileSize = (try? next.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
                         let standardized = next.standardizedFileURL
                         if seenPaths.insert(standardized.path).inserted {
-                            results.append(standardized)
+                            results.append((url: standardized, fileSize: fileSize))
                         }
                     }
                 }
             }
 
-            results.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            results.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
             return results
         }.value
     }

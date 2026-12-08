@@ -46,14 +46,30 @@ enum ImageDownsampler {
 
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
 
-        // Encode as JPEG
-        guard let dest = CGImageDestinationCreateWithURL(outputURL as CFURL, "public.jpeg" as CFString, 1, nil) else {
+        // Write via unique temp file then move atomically so concurrent scans
+        // extracting identical album artwork cannot race on the same destination file.
+        let tempURL = cacheDirectory.appendingPathComponent(".\(filename).tmp.\(UUID().uuidString)")
+        guard let dest = CGImageDestinationCreateWithURL(tempURL as CFURL, "public.jpeg" as CFString, 1, nil) else {
             return nil
         }
         CGImageDestinationAddImage(dest, thumbnail, [kCGImageDestinationLossyCompressionQuality: jpegQuality] as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
+        guard CGImageDestinationFinalize(dest) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return nil
+        }
 
-        return filename
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: tempURL)
+            return filename
+        }
+
+        do {
+            try FileManager.default.moveItem(at: tempURL, to: outputURL)
+            return filename
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            return FileManager.default.fileExists(atPath: outputURL.path) ? filename : nil
+        }
     }
 
     private static let cachedArtworkDirectory: URL? = {

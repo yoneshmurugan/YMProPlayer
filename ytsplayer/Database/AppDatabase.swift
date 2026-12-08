@@ -1012,19 +1012,43 @@ extension DatabasePool {
                 ORDER BY albums.id DESC
                 LIMIT ?
             """, arguments: [limit])
-            return rows.map {
-                let maxBitDepth: Int = $0["maxBitDepth"] ?? 0
-                return AlbumViewModel(
-                    id:              $0["id"],
-                    title:           $0["title"],
-                    artistName:      $0["artistName"],
-                    year:            $0["year"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    trackCount:      $0["trackCount"],
-                    isHiRes:         maxBitDepth >= 24
-                )
-            }
+            return rows.map(mapRecentAlbumRow)
         }
+    }
+
+    /// Returns albums ordered by most recent track playback timestamp (`lastPlayedAt DESC`).
+    func fetchRecentlyPlayedAlbums(limit: Int = 15) throws -> [AlbumViewModel] {
+        guard limit > 0 else { return [] }
+        return try read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT albums.id, albums.title, artists.name AS artistName,
+                       albums.year, albums.artworkCachePath,
+                       COUNT(tracks.id) AS trackCount,
+                       MAX(tracks.bitDepth) AS maxBitDepth,
+                       MAX(tracks.lastPlayedAt) AS latestPlayedAt
+                FROM albums
+                LEFT JOIN artists ON artists.id = albums.artistId
+                INNER JOIN tracks ON tracks.albumId = albums.id
+                GROUP BY albums.id
+                HAVING COUNT(tracks.id) > 0 AND latestPlayedAt IS NOT NULL
+                ORDER BY latestPlayedAt DESC, MAX(tracks.playCount) DESC, albums.id DESC
+                LIMIT ?
+            """, arguments: [limit])
+            return rows.map(mapRecentAlbumRow)
+        }
+    }
+
+    private func mapRecentAlbumRow(_ row: Row) -> AlbumViewModel {
+        let maxBitDepth: Int = row["maxBitDepth"] ?? 0
+        return AlbumViewModel(
+            id:              row["id"],
+            title:           row["title"],
+            artistName:      row["artistName"],
+            year:            row["year"],
+            artworkCachePath: row["artworkCachePath"],
+            trackCount:      row["trackCount"],
+            isHiRes:         maxBitDepth >= 24
+        )
     }
     
     func fetchTotalArtistsCount() throws -> Int {

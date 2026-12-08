@@ -509,6 +509,94 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(counts.artists, 0)
     }
 
+    @MainActor
+    func testRescanSkipsUnchangedFilesByPathAndSizeWhileReindexingChangedAndNewFiles() async throws {
+        let folder = tempDir.appendingPathComponent("SkipUnchanged", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let trackA = folder.appendingPathComponent("TrackA.wav")
+        let trackB = folder.appendingPathComponent("TrackB.wav")
+        let trackC = folder.appendingPathComponent("TrackC.wav")
+
+        try Self.writeWAVWithID3Tag(
+            at: trackA, sampleRate: 44100, bitsPerSample: 16, durationSeconds: 0.1,
+            title: "Original A", artist: "Artist A", album: "Album A", year: 2024
+        )
+        try Self.writeWAVWithID3Tag(
+            at: trackB, sampleRate: 44100, bitsPerSample: 16, durationSeconds: 0.1,
+            title: "Original B", artist: "Artist B", album: "Album B", year: 2024
+        )
+
+        let scanner = LibraryScanner(db: db)
+        await scanner.scan(folders: [folder])
+        XCTAssertNil(scanner.lastError)
+        XCTAssertEqual(try db.countAllTracks(), 2)
+
+        // Sentinel mutation in SQLite: proves TrackA is genuinely skipped (not re-extracted) when path+size match.
+        try await db.write { dbConn in
+            try dbConn.execute(
+                sql: "UPDATE tracks SET title = ? WHERE filePath = ?",
+                arguments: ["DB Sentinel A", trackA.path]
+            )
+        }
+
+        // Rewrite TrackB with a different duration/size and add TrackC.
+        try Self.writeWAVWithID3Tag(
+            at: trackB, sampleRate: 48000, bitsPerSample: 24, durationSeconds: 0.25,
+            title: "Updated B", artist: "Artist B", album: "Album B", year: 2024
+        )
+        try Self.writeWAVWithID3Tag(
+            at: trackC, sampleRate: 44100, bitsPerSample: 16, durationSeconds: 0.1,
+            title: "Added C", artist: "Artist C", album: "Album C", year: 2024
+        )
+
+        await scanner.scan(folders: [folder])
+        XCTAssertNil(scanner.lastError)
+        XCTAssertEqual(scanner.totalCount, 3)
+        XCTAssertEqual(scanner.scannedCount, 3)
+        XCTAssertEqual(scanner.progress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(try db.countAllTracks(), 3)
+
+        let fetchedA = try XCTUnwrap(try db.fetchTrack(byPath: trackA.path))
+        let fetchedB = try XCTUnwrap(try db.fetchTrack(byPath: trackB.path))
+        let fetchedC = try XCTUnwrap(try db.fetchTrack(byPath: trackC.path))
+        XCTAssertEqual(fetchedA.title, "DB Sentinel A", "Unchanged path + fileSize must skip re-extraction")
+        XCTAssertEqual(fetchedB.title, "Updated B", "Changed fileSize must trigger re-extraction")
+        XCTAssertEqual(fetchedB.sampleRate, 48000)
+        XCTAssertEqual(fetchedC.title, "Added C")
+    }
+
+    @MainActor
+    func testConcurrentBatchExtractionPreservesAllTracksAcrossMultipleBatches() async throws {
+        let folder = tempDir.appendingPathComponent("ConcurrentBatches", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let totalTracks = 65
+        for idx in 1...totalTracks {
+            let name = String(format: "%02d Concurrent Song.wav", idx)
+            let url = folder.appendingPathComponent(name)
+            try Self.writeWAVWithID3Tag(
+                at: url,
+                sampleRate: 44100,
+                bitsPerSample: 16,
+                durationSeconds: 0.08,
+                title: "Song \(idx)",
+                artist: "Batch Artist",
+                album: "Batch Album",
+                year: 2025
+            )
+        }
+
+        let scanner = LibraryScanner(db: db)
+        await scanner.scan(folders: [folder])
+
+        XCTAssertNil(scanner.lastError)
+        XCTAssertEqual(scanner.totalCount, totalTracks)
+        XCTAssertEqual(scanner.scannedCount, totalTracks)
+        XCTAssertEqual(scanner.progress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(try db.countAllTracks(), totalTracks)
+    }
+
     // MARK: - Test Schema & Fixture Helpers
 
     private static func createAppSchema(in pool: DatabasePool) throws {

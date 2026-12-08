@@ -915,7 +915,7 @@ private enum RemoteLibraryAPI {
 
         return await Task.detached(priority: .userInitiated) {
             do {
-                let recentAlbums = try db.fetchRecentAlbums(limit: 15)
+                let recentAlbums = try db.fetchRecentlyPlayedAlbums(limit: 15)
                 let mostPlayedAlbums = try db.fetchMostPlayedAlbums(limit: 15)
                 let quickPicks = try db.fetchQuickPicks(limit: 15)
 
@@ -929,7 +929,7 @@ private enum RemoteLibraryAPI {
                     }
                 }
                 if continueAlbum == nil {
-                    continueAlbum = mostPlayedAlbums.first ?? recentAlbums.first
+                    continueAlbum = recentAlbums.first ?? mostPlayedAlbums.first ?? (try? db.fetchRecentAlbums(limit: 1).first)
                 }
 
                 let totalTracks = try db.countAllTracks()

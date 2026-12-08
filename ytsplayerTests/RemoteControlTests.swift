@@ -479,6 +479,8 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertTrue(rootHTMLText.contains(#"id="headerDacName" class="dnm tc""#))
         XCTAssertTrue(rootHTMLText.contains(".av.dlg{"))
         XCTAssertTrue(rootHTMLText.contains(".dpb{"))
+        XCTAssertTrue(rootHTMLText.contains(".qdh{"))
+        XCTAssertTrue(rootHTMLText.contains(#"send("moveQueueItem""#))
 
         // 2. Unauthenticated GET /api/artwork/test.jpg -> 401
         let artworkURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/api/artwork/test.jpg"))
@@ -684,6 +686,24 @@ final class RemoteControlTests: XCTestCase {
         }
         XCTAssertEqual(idxErrCode, "invalid_index")
         XCTAssertEqual(harness.playbackVM.queueIndex, queueIndexBefore)
+
+        // 5b. moveQueueItem reorders queue and preserves active queueIndex tracking
+        try await wsClient.sendText(#"{"type":"command","action":"moveQueueItem","from":0,"to":2}"#)
+        try await waitUntil(message: "PlaybackViewModel should reorder queue after moveQueueItem") {
+            harness.playbackVM.queue.map(\.track.title) == ["Freddie Freeloader", "So What"] &&
+            harness.playbackVM.queueIndex == 1
+        }
+        let reorderedMsg = try await wsClient.receiveNextServerMessage { msg in
+            if case .state(let snap) = msg {
+                return snap.queue.map(\.title) == ["Freddie Freeloader", "So What"] && snap.queueIndex == 1
+            }
+            return false
+        }
+        guard case .state(let reorderedSnapshot) = reorderedMsg else {
+            return XCTFail("Expected updated state snapshot with reordered queue")
+        }
+        XCTAssertEqual(reorderedSnapshot.queue.map(\.title), ["Freddie Freeloader", "So What"])
+        XCTAssertEqual(reorderedSnapshot.queueIndex, 1)
 
         // 6. allowHardwareControl = false -> setBitPerfect returns error(code: "hardware_disabled")
         harness.server.setAllowHardwareControl(false)
@@ -1005,7 +1025,7 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(homeDTO.totals.albums, 300)
         XCTAssertEqual(homeDTO.totals.artists, 60)
         XCTAssertEqual(homeDTO.totals.playlists, 2)
-        XCTAssertEqual(homeDTO.recentAlbums.count, 15)
+        XCTAssertEqual(homeDTO.recentAlbums.map(\.title), ["Album 003", "Album 004"])
         XCTAssertEqual(homeDTO.quickPicks.count, 15)
         XCTAssertFalse(homeDTO.mostPlayedAlbums.isEmpty)
 
