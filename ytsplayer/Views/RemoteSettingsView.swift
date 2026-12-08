@@ -72,7 +72,7 @@ struct RemoteSettingsView: View {
 
     private var connectedDevicesSummary: String {
         let count = remoteServer.connectedClientsCount
-        return "\(count) \(count == 1 ? "device" : "devices") connected"
+        return "\(count) / \(RemoteControlServer.maxConnectedRemotes) \(count == 1 ? "device" : "devices") connected"
     }
 
     private var headerStatusText: String {

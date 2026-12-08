@@ -731,6 +731,176 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(revokedHTTP.statusCode, 401)
     }
 
+    @MainActor
+    func testServerEnforcesMaxFourConcurrentRemotes() async throws {
+        XCTAssertEqual(RemoteControlServer.maxConnectedRemotes, 4)
+
+        let harness = try await makeRunningServerHarness()
+        defer { harness.tearDown() }
+
+        let port = harness.server.activePort
+        let session = Self.makeEphemeralURLSession()
+        defer { session.invalidateAndCancel() }
+
+        var pairReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/pair")!)
+        pairReq.httpMethod = "POST"
+        pairReq.setValue("1", forHTTPHeaderField: "X-YMPro-Client")
+        pairReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        pairReq.httpBody = try JSONEncoder().encode(["token": harness.security.pairingToken])
+
+        let (pairData, pairResp) = try await session.data(for: pairReq)
+        let pairHTTP = try XCTUnwrap(pairResp as? HTTPURLResponse)
+        XCTAssertEqual(pairHTTP.statusCode, 200)
+        let pairJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: pairData) as? [String: Any])
+        let sessionToken = try XCTUnwrap(pairJSON["sessionToken"] as? String)
+
+        let wsURL = URL(string: "ws://127.0.0.1:\(port)/ws")!
+        let proto = RemoteSecurityManager.webSocketAuthProtocolPrefix + sessionToken
+
+        var clients: [WebSocketTestClient] = []
+        defer { clients.forEach { $0.close() } }
+
+        for expectedCount in 1...RemoteControlServer.maxConnectedRemotes {
+            let client = WebSocketTestClient()
+            client.connect(url: wsURL, protocols: [proto])
+            clients.append(client)
+
+            let firstMsg = try await client.receiveNextServerMessage()
+            guard case .state = firstMsg else {
+                return XCTFail("Expected initial state snapshot on client #\(expectedCount)")
+            }
+
+            try await waitUntil(message: "connectedClientsCount should reach \(expectedCount)") {
+                harness.server.connectedClientsCount == expectedCount
+            }
+        }
+
+        // 5th concurrent WebSocket client must be rejected cleanly with 503 remote_limit_reached
+        let overflowClient = WebSocketTestClient()
+        defer { overflowClient.close() }
+        overflowClient.connect(url: wsURL, protocols: [proto])
+        let overflowStatus = try await overflowClient.waitForHTTPFailureStatus()
+        XCTAssertEqual(overflowStatus, 503)
+
+        let rawOverflow = try await RawLoopbackHTTPClient.send(
+            host: "127.0.0.1",
+            port: port,
+            rawRequest: "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer \(sessionToken)\r\n\r\n"
+        )
+        XCTAssertEqual(rawOverflow.statusCode, 503)
+        let rawBodyString = String(data: rawOverflow.body, encoding: .utf8) ?? ""
+        XCTAssertTrue(rawBodyString.contains("remote_limit_reached"))
+        XCTAssertEqual(harness.server.connectedClientsCount, RemoteControlServer.maxConnectedRemotes)
+
+        // Closing one client frees a slot immediately
+        clients[0].close()
+        clients.removeFirst()
+        try await waitUntil(message: "Closing one client should lower connectedClientsCount to 3") {
+            harness.server.connectedClientsCount == 3
+        }
+
+        let replacement = WebSocketTestClient()
+        defer { replacement.close() }
+        replacement.connect(url: wsURL, protocols: [proto])
+        let replMsg = try await replacement.receiveNextServerMessage()
+        guard case .state = replMsg else {
+            return XCTFail("Expected state snapshot once a slot opened")
+        }
+        try await waitUntil(message: "Replacement client should raise connectedClientsCount back to 4") {
+            harness.server.connectedClientsCount == 4
+        }
+    }
+
+    @MainActor
+    func testConnectionCelebrationOnFirstConnectFreshPairAndCooldown() async throws {
+        let harness = try await makeRunningServerHarness(celebrationCooldownSeconds: 25.0)
+        defer { harness.tearDown() }
+
+        let port = harness.server.activePort
+        let session = Self.makeEphemeralURLSession()
+        defer { session.invalidateAndCancel() }
+
+        let collector = CelebrationCollector()
+        let token = NotificationCenter.default.addObserver(
+            forName: .remoteClientConnectedCelebration,
+            object: nil,
+            queue: .main
+        ) { note in
+            let count = (note.userInfo?["connectedCount"] as? Int) ?? -1
+            let maxRemotes = (note.userInfo?["maxRemotes"] as? Int) ?? -1
+            let fresh = (note.userInfo?["isFreshPairing"] as? Bool) ?? false
+            collector.append((count, maxRemotes, fresh))
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // 1. Fresh pair + first connect (0 -> 1) emits celebration notification
+        var pairReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/pair")!)
+        pairReq.httpMethod = "POST"
+        pairReq.setValue("1", forHTTPHeaderField: "X-YMPro-Client")
+        pairReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        pairReq.httpBody = try JSONEncoder().encode(["token": harness.security.pairingToken])
+
+        let (pairData, pairResp) = try await session.data(for: pairReq)
+        XCTAssertEqual((pairResp as? HTTPURLResponse)?.statusCode, 200)
+        let pairJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: pairData) as? [String: Any])
+        let sessionToken1 = try XCTUnwrap(pairJSON["sessionToken"] as? String)
+
+        let wsURL = URL(string: "ws://127.0.0.1:\(port)/ws")!
+        let ws1 = WebSocketTestClient()
+        ws1.connect(url: wsURL, protocols: [RemoteSecurityManager.webSocketAuthProtocolPrefix + sessionToken1])
+        defer { ws1.close() }
+        _ = try await ws1.receiveNextServerMessage()
+
+        try await waitUntil(message: "First connect celebration should fire") {
+            collector.count == 1 && harness.server.lastConnectionCelebration != nil
+        }
+        let first = try XCTUnwrap(collector.snapshot.first)
+        XCTAssertEqual(first.connectedCount, 1)
+        XCTAssertEqual(first.maxRemotes, RemoteControlServer.maxConnectedRemotes)
+        XCTAssertTrue(first.isFreshPairing)
+
+        // 2. Quick disconnect & reconnect inside cooldown suppresses duplicate intro celebration
+        ws1.close()
+        try await waitUntil(message: "Disconnect should drop connectedClientsCount to 0") {
+            harness.server.connectedClientsCount == 0
+        }
+
+        let ws2 = WebSocketTestClient()
+        ws2.connect(url: wsURL, protocols: [RemoteSecurityManager.webSocketAuthProtocolPrefix + sessionToken1])
+        defer { ws2.close() }
+        _ = try await ws2.receiveNextServerMessage()
+
+        try await waitUntil(message: "Quick reconnect should succeed") {
+            harness.server.connectedClientsCount == 1
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(collector.count, 1, "Cooldown should suppress repeat celebration within 25s")
+
+        // 3. Resetting pairing clears cooldown so fresh pairing celebrates again immediately
+        harness.server.regeneratePairingAndDisconnectAll()
+        _ = try await ws2.waitForClose()
+
+        var pairReq2 = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/pair")!)
+        pairReq2.httpMethod = "POST"
+        pairReq2.setValue("1", forHTTPHeaderField: "X-YMPro-Client")
+        pairReq2.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        pairReq2.httpBody = try JSONEncoder().encode(["token": harness.security.pairingToken])
+        let (pairData2, pairResp2) = try await session.data(for: pairReq2)
+        XCTAssertEqual((pairResp2 as? HTTPURLResponse)?.statusCode, 200)
+        let pairJSON2 = try XCTUnwrap(try JSONSerialization.jsonObject(with: pairData2) as? [String: Any])
+        let sessionToken2 = try XCTUnwrap(pairJSON2["sessionToken"] as? String)
+
+        let ws3 = WebSocketTestClient()
+        ws3.connect(url: wsURL, protocols: [RemoteSecurityManager.webSocketAuthProtocolPrefix + sessionToken2])
+        defer { ws3.close() }
+        _ = try await ws3.receiveNextServerMessage()
+
+        try await waitUntil(message: "Celebration should trigger after pairing reset") {
+            collector.count == 2
+        }
+        XCTAssertTrue(collector.snapshot[1].isFreshPairing)
+    }
+
     // MARK: - Helpers
 
     nonisolated private static func makeTestDatabasePool(at path: String) throws -> DatabasePool {
@@ -745,7 +915,9 @@ final class RemoteControlTests: XCTestCase {
     }
 
     @MainActor
-    private func makeRunningServerHarness() async throws -> ServerTestHarness {
+    private func makeRunningServerHarness(
+        celebrationCooldownSeconds: TimeInterval = RemoteControlServer.defaultCelebrationCooldownSeconds
+    ) async throws -> ServerTestHarness {
         let suiteName = "com.yonesh.ympro.tests.remote.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
@@ -766,6 +938,7 @@ final class RemoteControlTests: XCTestCase {
             security: security,
             port: 0,
             advertiseBonjour: false,
+            celebrationCooldownSeconds: celebrationCooldownSeconds,
             userDefaults: defaults
         )
 
@@ -839,6 +1012,29 @@ final class RemoteControlTests: XCTestCase {
 }
 
 // MARK: - Test Support Types
+
+private final class CelebrationCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [(connectedCount: Int, maxRemotes: Int, isFreshPairing: Bool)] = []
+
+    func append(_ entry: (connectedCount: Int, maxRemotes: Int, isFreshPairing: Bool)) {
+        lock.lock()
+        defer { lock.unlock() }
+        items.append(entry)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return items.count
+    }
+
+    var snapshot: [(connectedCount: Int, maxRemotes: Int, isFreshPairing: Bool)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+}
 
 @MainActor
 private final class ServerTestHarness {

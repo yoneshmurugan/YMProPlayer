@@ -12,6 +12,17 @@ import CryptoKit
 import Foundation
 import Network
 
+extension Notification.Name {
+    static let remoteClientConnectedCelebration = Notification.Name("ytsplayer.remoteClientConnectedCelebration")
+}
+
+struct RemoteConnectionCelebration: Equatable, Sendable {
+    let id: UUID
+    let connectedCount: Int
+    let maxRemotes: Int
+    let isFreshPairing: Bool
+}
+
 /// Local Wi-Fi HTTP + WebSocket remote control server bridging `PlaybackViewModel`
 /// and `PlaylistManager` to paired mobile/tablet PWA clients over LAN.
 @MainActor
@@ -24,6 +35,8 @@ final class RemoteControlServer: ObservableObject {
     }
 
     nonisolated static let defaultPort: UInt16 = 8848
+    nonisolated static let maxConnectedRemotes = 4
+    nonisolated static let defaultCelebrationCooldownSeconds: TimeInterval = 25.0
 
     @Published var isEnabled: Bool {
         didSet {
@@ -53,6 +66,7 @@ final class RemoteControlServer: ObservableObject {
     @Published private(set) var pairingURLString: String?
     @Published private(set) var currentPINStatus: ManualPINStatus
     @Published private(set) var lastErrorMessage: String?
+    @Published private(set) var lastConnectionCelebration: RemoteConnectionCelebration?
 
     private let playbackVM: PlaybackViewModel
     private let playlistManager: PlaylistManager
@@ -60,10 +74,14 @@ final class RemoteControlServer: ObservableObject {
     private let requestedPort: UInt16
     private let advertiseBonjour: Bool
     private let userDefaults: UserDefaults
+    private let celebrationCooldownSeconds: TimeInterval
     private let transport: RemoteTransport
 
     private var isSyncingPublished = false
     private var pairingEpoch: UInt64 = 0
+    private var pendingFreshPairGeneration: UInt64?
+    private var pendingFreshPairExpiresAt: Date?
+    private var lastCelebrationAt: Date?
     private var activeWebSocketIDs: Set<UUID> = []
     private var cancellables: Set<AnyCancellable> = []
     private var progressTimer: DispatchSourceTimer?
@@ -79,12 +97,14 @@ final class RemoteControlServer: ObservableObject {
         security: RemoteSecurityManager = .shared,
         port: UInt16 = RemoteControlServer.defaultPort,
         advertiseBonjour: Bool = true,
+        celebrationCooldownSeconds: TimeInterval = RemoteControlServer.defaultCelebrationCooldownSeconds,
         userDefaults: UserDefaults = .standard
     ) {
         self.playbackVM = playbackVM
         self.playlistManager = playlistManager
         self.security = security
         self.advertiseBonjour = advertiseBonjour
+        self.celebrationCooldownSeconds = max(0, celebrationCooldownSeconds)
         self.userDefaults = userDefaults
 
         let resolvedPort: UInt16 = {
@@ -156,6 +176,8 @@ final class RemoteControlServer: ObservableObject {
 
     func stop() {
         cancelRuntimeTasksAndTimers()
+        pendingFreshPairGeneration = nil
+        pendingFreshPairExpiresAt = nil
         activeWebSocketIDs.removeAll()
         connectedClientsCount = 0
         isRunning = false
@@ -167,6 +189,9 @@ final class RemoteControlServer: ObservableObject {
 
     func regeneratePairingAndDisconnectAll() {
         pairingEpoch &+= 1
+        pendingFreshPairGeneration = nil
+        pendingFreshPairExpiresAt = nil
+        lastCelebrationAt = nil
         _ = security.regeneratePairingToken()
         currentPINStatus = security.currentManualPIN()
         activeWebSocketIDs.removeAll()
@@ -274,14 +299,30 @@ final class RemoteControlServer: ObservableObject {
             }
         }
 
+        transport.onPairSucceeded = { [weak self] generation in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning, generation == self.transport.currentPairingGeneration else { return }
+                    self.pendingFreshPairGeneration = generation
+                    self.pendingFreshPairExpiresAt = Date().addingTimeInterval(20.0)
+                }
+            }
+        }
+
         transport.onWebSocketConnected = { [weak self] clientID, generation in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning, generation == self.transport.currentPairingGeneration else { return }
+                    let previousCount = self.activeWebSocketIDs.count
                     self.activeWebSocketIDs.insert(clientID)
                     self.connectedClientsCount = self.activeWebSocketIDs.count
                     self.updateProgressTimerState()
                     self.sendServerMessage(.state(self.makeSnapshot()), to: clientID)
+                    self.triggerConnectionCelebrationIfEligible(
+                        previousCount: previousCount,
+                        connectedCount: self.connectedClientsCount,
+                        generation: generation
+                    )
                 }
             }
         }
@@ -322,6 +363,48 @@ final class RemoteControlServer: ObservableObject {
             guard let server = self else { return nil }
             return await server.resolveLogoPNGData()
         }
+    }
+
+    private func triggerConnectionCelebrationIfEligible(
+        previousCount: Int,
+        connectedCount: Int,
+        generation: UInt64
+    ) {
+        let now = Date()
+        let isFirstConnect = (previousCount == 0)
+        let hasFreshPair: Bool
+        if pendingFreshPairGeneration == generation,
+           let expiresAt = pendingFreshPairExpiresAt,
+           now <= expiresAt {
+            hasFreshPair = true
+            pendingFreshPairGeneration = nil
+            pendingFreshPairExpiresAt = nil
+        } else {
+            hasFreshPair = false
+        }
+
+        guard isFirstConnect || hasFreshPair else { return }
+        if let lastCelebrationAt, now.timeIntervalSince(lastCelebrationAt) < celebrationCooldownSeconds {
+            return
+        }
+
+        lastCelebrationAt = now
+        let celebration = RemoteConnectionCelebration(
+            id: UUID(),
+            connectedCount: connectedCount,
+            maxRemotes: Self.maxConnectedRemotes,
+            isFreshPairing: hasFreshPair
+        )
+        lastConnectionCelebration = celebration
+        NotificationCenter.default.post(
+            name: .remoteClientConnectedCelebration,
+            object: nil,
+            userInfo: [
+                "connectedCount": connectedCount,
+                "maxRemotes": Self.maxConnectedRemotes,
+                "isFreshPairing": hasFreshPair
+            ]
+        )
     }
 
     private func resolveLogoPNGData() -> Data? {
@@ -1185,6 +1268,7 @@ private extension Data {
 
 private final class RemoteTransport: @unchecked Sendable {
     private static let maxConcurrentConnections = 16
+    private static let maxConnectedRemotes = RemoteControlServer.maxConnectedRemotes
     private static let idleHeaderTimeoutSeconds: TimeInterval = 5.0
     private static let portRetrySpan = 10
     private static let contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'"
@@ -1252,6 +1336,7 @@ private final class RemoteTransport: @unchecked Sendable {
 
     var onListenerReady: (@Sendable (UInt16) -> Void)?
     var onListenerFailed: (@Sendable (String) -> Void)?
+    var onPairSucceeded: (@Sendable (UInt64) -> Void)?
     var onWebSocketConnected: (@Sendable (UUID, UInt64) -> Void)?
     var onWebSocketDisconnected: (@Sendable (UUID) -> Void)?
     var onWebSocketTextMessage: (@Sendable (UUID, String) -> Void)?
@@ -1991,6 +2076,7 @@ private final class RemoteTransport: @unchecked Sendable {
 
         switch authResult {
         case .authenticated(let sessionToken):
+            onPairSucceeded?(currentPairingGeneration)
             let rawHostName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let deviceName = rawHostName.isEmpty ? ProcessInfo.processInfo.hostName : rawHostName
             let body = (try? JSONEncoder().encode(PairSuccessPayload(sessionToken: sessionToken, deviceName: deviceName))) ?? Data()
@@ -2090,6 +2176,22 @@ private final class RemoteTransport: @unchecked Sendable {
                     reason: "Unauthorized",
                     code: "unauthorized",
                     message: "Valid remote session required."
+                )
+            )
+            return
+        }
+
+        let activeWebSockets = connections.values.reduce(into: 0) { count, item in
+            if item.mode == .webSocket { count += 1 }
+        }
+        guard activeWebSockets < Self.maxConnectedRemotes else {
+            sendHTTPAndClose(
+                context: context,
+                data: HTTPResponseBuilder.jsonError(
+                    status: 503,
+                    reason: "Service Unavailable",
+                    code: "remote_limit_reached",
+                    message: "Maximum of \(Self.maxConnectedRemotes) concurrent remotes already connected."
                 )
             )
             return

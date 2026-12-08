@@ -41,6 +41,8 @@ struct ContentView: View {
     @EnvironmentObject var themeManager: ThemeManager
 
     @AppStorage("introFinished") private var introFinished = false
+    @State private var remoteConnectedIntroFinished = true
+    @State private var remoteConnectedSubtitle = ""
     @AppStorage("lastSeenWhatsNewVersion") private var lastSeenWhatsNewVersion = ""
 
     private var currentAppVersion: String {
@@ -79,13 +81,10 @@ struct ContentView: View {
                             Label("Settings", systemImage: "gearshape")
                         }
                         .buttonStyle(.plain)
-                        Button(action: {
+                        SidebarRemoteButton(remoteServer: AppEnvironment.shared.remoteServer) {
                             settingsSelectedTab = "remote"
                             showSettings = true
-                        }) {
-                            Label("Remote", systemImage: "iphone.radiowaves.left.and.right")
                         }
-                        .buttonStyle(.plain)
                     }
                     
                     Section("Playlists") {
@@ -215,6 +214,17 @@ struct ContentView: View {
                         .transition(.opacity)
                         .zIndex(200)
                 }
+
+                // ── Remote Connected Celebration Intro ──
+                if !remoteConnectedIntroFinished && introFinished {
+                    IntroVideoView(
+                        isFinished: $remoteConnectedIntroFinished,
+                        statusBadgeTitle: "Remote Connected",
+                        statusBadgeSubtitle: remoteConnectedSubtitle
+                    )
+                    .transition(.opacity)
+                    .zIndex(210)
+                }
                 
                 // ── Full-Screen Player Overlay (Liquid Glass) ──
                 if showFullScreenPlayer {
@@ -294,6 +304,19 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .openRemoteSettings)) { _ in
             settingsSelectedTab = "remote"
             showSettings = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .remoteClientConnectedCelebration)) { note in
+            guard introFinished else { return }
+            let count = (note.userInfo?["connectedCount"] as? Int) ?? 1
+            let maxRemotes = (note.userInfo?["maxRemotes"] as? Int) ?? RemoteControlServer.maxConnectedRemotes
+            let isFreshPairing = (note.userInfo?["isFreshPairing"] as? Bool) ?? false
+            remoteConnectedSubtitle = "\(count) of \(maxRemotes) \(count == 1 ? "remote" : "remotes") active · Couch control ready"
+            if isFreshPairing && showSettings {
+                showSettings = false
+            }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                remoteConnectedIntroFinished = false
+            }
         }
         .sheet(
             isPresented: $showWhatsNew,
@@ -714,5 +737,40 @@ private struct SidebarSupportButton: View {
         .focusable(false)
         .onHover { isHovered = $0 }
         .help("Support independent development of YM Pro")
+    }
+}
+
+private struct SidebarRemoteButton: View {
+    @ObservedObject var remoteServer: RemoteControlServer
+    let onTap: () -> Void
+
+    private static let statusGreen = Color(red: 0x4A / 255.0, green: 0xDE / 255.0, blue: 0x80 / 255.0)
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Label("Remote", systemImage: "iphone.radiowaves.left.and.right")
+                Spacer(minLength: 4)
+                if remoteServer.connectedClientsCount > 0 {
+                    Text("\(remoteServer.connectedClientsCount)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color.black.opacity(0.9))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Self.statusGreen, in: Capsule())
+                        .transition(.scale.combined(with: .opacity))
+                } else if remoteServer.isRunning {
+                    Text("ON")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Self.statusGreen)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Self.statusGreen.opacity(0.14), in: Capsule())
+                }
+            }
+            .contentShape(Rectangle())
+            .animation(.spring(response: 0.35, dampingFraction: 0.78), value: remoteServer.connectedClientsCount)
+        }
+        .buttonStyle(.plain)
     }
 }
