@@ -35,7 +35,7 @@ enum ArtistMetadataError: Error, LocalizedError {
 actor ArtistMetadataService {
     static let shared = ArtistMetadataService()
 
-    nonisolated static let userAgent = "YMPro/2.3.1 (macOS Audio Player; https://github.com)"
+    nonisolated static let userAgent = "YMPro/2.3.2 (macOS Audio Player; https://github.com)"
     nonisolated static let autoFetchDefaultsKey = "autoFetchArtistMetadata"
     nonisolated static let defaultCooldownSeconds: TimeInterval = 7 * 24 * 60 * 60
 

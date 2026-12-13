@@ -138,7 +138,7 @@ final class TipJarManager: ObservableObject {
     }
     #endif
 
-    static func normalizedVersionString(_ raw: String) -> String {
+    nonisolated static func normalizedVersionString(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
             return String(trimmed.dropFirst())
@@ -146,7 +146,7 @@ final class TipJarManager: ObservableObject {
         return trimmed
     }
 
-    static func isVersion(_ remoteVersion: String, newerThan currentVersion: String) -> Bool {
+    nonisolated static func isVersion(_ remoteVersion: String, newerThan currentVersion: String) -> Bool {
         let remoteParts = normalizedVersionString(remoteVersion)
             .split(separator: ".")
             .map { Int($0.prefix(while: \.isNumber)) ?? 0 }

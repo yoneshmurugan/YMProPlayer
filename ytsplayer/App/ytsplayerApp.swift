@@ -204,12 +204,20 @@ struct ytsplayerApp: App {
             // Ensure "About YM Pro" is in the app menu
             CommandGroup(replacing: .appInfo) {
                 Button("About YM Pro") {
-                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
                     NSApplication.shared.orderFrontStandardAboutPanel(options: [
                         .applicationName: "YM Pro",
                         .applicationVersion: version
                     ])
                 }
+                #if !DIRECT_DISTRIBUTION
+                Divider()
+                Button("Check for Updates…") {
+                    Task { @MainActor in
+                        await AppStoreUpdateChecker.shared.checkForUpdates(manual: true)
+                    }
+                }
+                #endif
             }
             
             // Ensure "Quit YM Pro" is in the app menu

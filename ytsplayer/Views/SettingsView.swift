@@ -35,10 +35,13 @@ struct SettingsView: View {
     #if DIRECT_DISTRIBUTION
     @State private var isCheckingUpdates = false
     @State private var updateCheckResult: GitHubUpdateCheckResult? = nil
+    #else
+    @ObservedObject private var updateChecker = AppStoreUpdateChecker.shared
+    @AppStorage(AppStoreUpdateChecker.autoCheckDefaultsKey) private var autoCheckAppStoreUpdates = true
     #endif
 
     private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
     }
 
     init(
@@ -423,7 +426,7 @@ struct SettingsView: View {
                                     )
                                 )
                             
-                            let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
+                            let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "16"
                             Text("Version \(currentAppVersion)  ·  Build \(buildNumber)")
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -545,13 +548,13 @@ struct SettingsView: View {
                     .buttonStyle(.bordered)
                     #else
                     Button(action: {
-                        if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
-                            NSWorkspace.shared.open(url)
+                        Task {
+                            await updateChecker.checkForUpdates(manual: true, currentVersion: currentAppVersion)
                         }
                     }) {
                         HStack(spacing: 8) {
-                            Image(systemName: "star.bubble.fill")
-                            Text("Rate on the App Store")
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text(updateChecker.isChecking ? "Checking…" : "Check for Updates")
                         }
                         .font(.system(size: 13, weight: .bold, design: .rounded))
                         .padding(.horizontal, 16)
@@ -559,6 +562,22 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(themeManager.accentColor.color)
+                    .disabled(updateChecker.isChecking)
+
+                    Button(action: {
+                        if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "star.bubble.fill")
+                            Text("Rate on App Store")
+                        }
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
                     #endif
                     
                     Button(action: {
@@ -577,6 +596,44 @@ struct SettingsView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.secondary)
                 }
+
+                #if !DIRECT_DISTRIBUTION
+                VStack(spacing: 10) {
+                    Toggle("Check automatically on launch", isOn: $autoCheckAppStoreUpdates)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12.5, weight: .medium, design: .rounded))
+
+                    if let result = updateChecker.lastResult {
+                        HStack(spacing: 10) {
+                            switch result {
+                            case .upToDate(let version):
+                                Label("You're up to date (v\(version))", systemImage: "checkmark.circle.fill")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            case .updateAvailable(let info):
+                                Label("YM Pro v\(info.version) is available", systemImage: "arrow.down.circle.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(themeManager.accentColor.color)
+                                Button("View Update") {
+                                    updateChecker.showUpdateSheet = true
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 12, weight: .semibold))
+                            case .failed(let message):
+                                Label(message, systemImage: "exclamationmark.triangle")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.orange)
+                                Button("Open App Store") {
+                                    NSWorkspace.shared.open(AppStoreUpdateChecker.macAppStoreURL)
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 12, weight: .semibold))
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 12)
+                #endif
 
                 #if DIRECT_DISTRIBUTION
                 if let updateCheckResult {

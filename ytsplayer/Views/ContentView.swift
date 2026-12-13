@@ -33,12 +33,16 @@ struct ContentView: View {
     @State private var showWhatsNew = false
     @State private var pendingSupportFromWhatsNew = false
     @State private var whatsNewCheckTask: Task<Void, Never>? = nil
+    @State private var appStoreUpdateCheckTask: Task<Void, Never>? = nil
     @State private var settingsSelectedTab = "appearance"
     @State private var showFolderPicker = false
     @State private var isAllPlaylistsDropTargeted = false
     @AppStorage("showNowPlayingInspector") private var showInspector = false
     @State private var isFullScreen: Bool = false
     @EnvironmentObject var themeManager: ThemeManager
+    #if !DIRECT_DISTRIBUTION
+    @ObservedObject private var appStoreUpdateChecker = AppStoreUpdateChecker.shared
+    #endif
 
     @AppStorage("introFinished") private var introFinished = false
     @State private var remoteConnectedIntroFinished = true
@@ -46,7 +50,11 @@ struct ContentView: View {
     @AppStorage("lastSeenWhatsNewVersion") private var lastSeenWhatsNewVersion = ""
 
     private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
+    }
+
+    private var currentBuildNumber: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "16"
     }
     init(halEngine: CoreAudioHALEngine, db: DatabasePool, playbackVM: PlaybackViewModel) {
         self.halEngine = halEngine
@@ -258,6 +266,27 @@ struct ContentView: View {
             }
                 .keyboardShortcut(",", modifiers: .command)
                 .hidden()
+            #if !DIRECT_DISTRIBUTION
+            .sheet(isPresented: $appStoreUpdateChecker.showUpdateSheet) {
+                if let update = appStoreUpdateChecker.availableUpdate {
+                    UpdateAvailableSheetView(
+                        update: update,
+                        currentVersion: currentAppVersion,
+                        currentBuild: currentBuildNumber,
+                        onUpdate: {
+                            appStoreUpdateChecker.openAppStoreForUpdate()
+                            appStoreUpdateChecker.showUpdateSheet = false
+                        },
+                        onLater: {
+                            appStoreUpdateChecker.showUpdateSheet = false
+                        },
+                        onSkip: {
+                            appStoreUpdateChecker.skipVersion(update.version)
+                        }
+                    )
+                }
+            }
+            #endif
         )
         .navigationTitle("YM Pro")
         .frame(minWidth: 1000, minHeight: 650)
@@ -271,15 +300,19 @@ struct ContentView: View {
                 handleQueueEnded()
             }
             scheduleWhatsNewCheckIfNeeded()
+            scheduleAppStoreUpdateCheckIfNeeded()
         }
         .onChange(of: introFinished) { _, isFinished in
             if isFinished {
                 scheduleWhatsNewCheckIfNeeded()
+                scheduleAppStoreUpdateCheckIfNeeded()
             }
         }
         .onDisappear {
             whatsNewCheckTask?.cancel()
             whatsNewCheckTask = nil
+            appStoreUpdateCheckTask?.cancel()
+            appStoreUpdateCheckTask = nil
         }
 
         .fileImporter(
@@ -369,6 +402,31 @@ struct ContentView: View {
             lastSeenWhatsNewVersion = currentAppVersion
             showWhatsNew = true
         }
+    }
+
+    private func scheduleAppStoreUpdateCheckIfNeeded() {
+        #if !DIRECT_DISTRIBUTION
+        guard introFinished,
+              appStoreUpdateChecker.isAutoCheckEnabled,
+              appStoreUpdateChecker.shouldRunAutomaticCheckOnLaunch(),
+              !showWhatsNew else {
+            return
+        }
+
+        appStoreUpdateCheckTask?.cancel()
+        appStoreUpdateCheckTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled,
+                  introFinished,
+                  !showWhatsNew,
+                  !showSettings,
+                  !showFullScreenPlayer,
+                  !showFolderPicker else {
+                return
+            }
+            await appStoreUpdateChecker.checkForUpdates(manual: false, currentVersion: currentAppVersion)
+        }
+        #endif
     }
 
     private func handlePlaylistSectionDrop(providers: [NSItemProvider]) -> Bool {
