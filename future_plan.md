@@ -4,8 +4,13 @@ Active backlog of unshipped features and improvements. Completed work lives in [
 
 ---
 
-## High Priority (Next Release Candidates)
+## High Priority (Next Release Candidates — v2.3.3+)
 
+- **Light Mode Contrast Fix:** Fix adaptive text, card, and button contrast in Light Mode so labels don't render dark-on-dark over the ambient background *(reported on r/MacStack)*.
+- **Open Main Window from Menu Bar:** Add an "Open YM Pro" / bring-to-front button inside the `MenuBarExtra` popover so users can focus the main window directly from the menu bar without going to the Dock *(reported on r/MacStack)*.
+- **Clarify Remote Sleep Behavior in Setup UI:** Add a short helper note under the `Keep Mac Awake` toggle in `Settings -> Remote` explaining that it prevents idle sleep while active, whereas manually sleeping or closing a MacBook lid pauses the remote until wake *(suggested on r/macapps)*.
+- **Configurable DAC Sample-Rate Pre-Roll Delay:** Optional brief post-lock silence pre-roll after switching `kAudioDevicePropertyNominalSampleRate` so USB DACs with slow analog un-mute relays don't clip the first beat *(requested on r/macapps)*.
+- **Direct GitHub Release (`YM Pro Direct`) & Homebrew Cask:** Publish notarized `.dmg` builds on GitHub Releases alongside the Mac App Store release and distribute via `brew install --cask ym-pro`.
 - **Per-Output Auto-EQ Lock:** Automatically apply saved EQ profiles when switching between speakers, Bluetooth headphones, and wired DACs.
 - **Sleep Timer & Transport Shortcuts:** Fade-out sleep timer (`15m`, `30m`, `60m`, end of track) and responsive keyboard shortcuts (`Space`, `←`/`→` seek).
 - **Gapless Scrubbing State Machine:** Harden playback/HAL state transitions so seeking right across track boundaries never stalls.
@@ -25,10 +30,10 @@ Active backlog of unshipped features and improvements. Completed work lives in [
 
 ## Ecosystem, Casting & Portability
 
-- **Local Wi-Fi Remote Control:** Lightweight web UI or iOS/iPadOS companion to browse the queue and control headless Mac mini playback from the couch.
+- **Plex / Jellyfin / Subsonic Integration:** Stream raw lossless audio directly from self-hosted music servers into the CoreAudio HAL pipeline *(requested on r/MacStack)*.
 - **AirPlay 2 & DLNA Casting:** Stream playback to networked AV receivers, smart TVs, and HomePods.
 - **Built-in Format Converter:** Batch-export FLAC libraries to ALAC, MP3, or AAC.
-- **Homebrew Cask & Update Distribution:** Ship notarized GitHub releases via `brew install --cask ym-pro`.
+- **Standalone iOS / Android Companion:** Native mobile remote/player companion building on the shipped v2.3.2 Wi-Fi Browser Remote.
 
 ---
 
