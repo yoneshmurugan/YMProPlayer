@@ -119,10 +119,10 @@ OSStatus AudioDevice_RenderCallback(
     // ── Apply gain scalar (used for 50ms ramp suppression during SR switch) ─
     float gain = atomic_load_explicit(&ctx->outputGain, memory_order_relaxed);
 
-    // ── Apply software volume if NOT in bit-perfect mode ────────────────────
+    // ── Apply software volume and ReplayGain only when NOT in bit-perfect mode ──
     bool isBitPerfect = atomic_load_explicit(&ctx->isBitPerfect, memory_order_relaxed);
     float softwareVolume = isBitPerfect ? 1.0f : atomic_load_explicit(&ctx->softwareVolume, memory_order_relaxed);
-    float replayGain = atomic_load_explicit(&ctx->trackReplayGain, memory_order_relaxed);
+    float replayGain = isBitPerfect ? 1.0f : atomic_load_explicit(&ctx->trackReplayGain, memory_order_relaxed);
     float finalGain = gain * softwareVolume * replayGain;
 
     // ── DSP Setup: EQ & Crossfeed (once per callback) ───────────────────────

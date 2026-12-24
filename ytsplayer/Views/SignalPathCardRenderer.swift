@@ -74,9 +74,10 @@ struct SignalPathDetails: Equatable, Sendable {
         isGaplessEnabled: Bool = (UserDefaults.standard.object(forKey: "isGaplessEnabled") as? Bool) ?? true
     ) -> SignalPathDetails {
         let track = playbackVM.currentTrack
+        let activeReplayGain = playbackVM.isBitPerfect ? nil : playbackVM.activeReplayGainDB
         let dspEngineActive = playbackVM.eqEnabled || playbackVM.crossfeedEnabled
         let anyDSPActive = dspEngineActive
-            || playbackVM.activeReplayGainDB != nil
+            || activeReplayGain != nil
             || (!playbackVM.isBitPerfect && playbackVM.usesSoftwareVolume && playbackVM.volume < 0.999)
 
         let qualityTitle: String
@@ -87,7 +88,7 @@ struct SignalPathDetails: Equatable, Sendable {
         } else if playbackVM.currentDownsampleRatio > 1 {
             qualityTitle = "Downsampled Output"
             qualitySubtitle = "Integer \(playbackVM.currentDownsampleRatio):1 decimation to match DAC clock"
-        } else if dspEngineActive || playbackVM.activeReplayGainDB != nil {
+        } else if dspEngineActive || activeReplayGain != nil {
             qualityTitle = "Enhanced (32-Bit DSP)"
             qualitySubtitle = "Float32 processing pipeline before DAC output"
         } else if playbackVM.isBitPerfect {
@@ -147,7 +148,7 @@ struct SignalPathDetails: Equatable, Sendable {
         if playbackVM.crossfeedEnabled {
             dspParts.append("Crossfeed")
         }
-        if let rgDB = playbackVM.activeReplayGainDB {
+        if let rgDB = activeReplayGain {
             let rgPrefix = replayGainMode == "album" ? "Album" : "Track"
             dspParts.append("\(rgPrefix) \(String(format: "%+.1f dB", rgDB))")
         }
@@ -169,7 +170,9 @@ struct SignalPathDetails: Equatable, Sendable {
         let crossfeedDetail = playbackVM.crossfeedEnabled ? "Bauer Crossfeed On" : "Off"
 
         let replayGainDetail: String
-        if let rgDB = playbackVM.activeReplayGainDB {
+        if playbackVM.isBitPerfect && (playbackVM.activeReplayGainDB != nil || replayGainMode != "off") {
+            replayGainDetail = "Bypassed (Bit-Perfect)"
+        } else if let rgDB = activeReplayGain {
             let modeLabel = replayGainMode == "album" ? "Album Gain" : "Track Gain"
             replayGainDetail = "\(modeLabel) (\(String(format: "%+.2f dB", rgDB)))"
         } else if replayGainMode == "off" {

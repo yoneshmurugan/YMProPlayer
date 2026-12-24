@@ -73,12 +73,48 @@ enum ImageDownsampler {
     }
 
     private static let cachedArtworkDirectory: URL? = {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let dir = caches.appendingPathComponent("ytsplayer/artwork", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        let persistentDir = appSupport.appendingPathComponent("ytsplayer/artwork", isDirectory: true)
+        do {
+            try fm.createDirectory(at: persistentDir, withIntermediateDirectories: true)
+        } catch {
+            NSLog("[ImageDownsampler] Failed to create persistent artwork directory: %@", String(describing: error))
+            return nil
+        }
+
+        // One-time migration from legacy purgeable ~/Library/Caches/ytsplayer/artwork/
+        if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let legacyDir = caches.appendingPathComponent("ytsplayer/artwork", isDirectory: true)
+            if fm.fileExists(atPath: legacyDir.path),
+               let items = try? fm.contentsOfDirectory(
+                   at: legacyDir,
+                   includingPropertiesForKeys: [.isRegularFileKey],
+                   options: [.skipsHiddenFiles]
+               ) {
+                var migratedCount = 0
+                for item in items {
+                    let dest = persistentDir.appendingPathComponent(item.lastPathComponent)
+                    if !fm.fileExists(atPath: dest.path) {
+                        do {
+                            try fm.moveItem(at: item, to: dest)
+                            migratedCount += 1
+                        } catch {
+                            if (try? fm.copyItem(at: item, to: dest)) != nil {
+                                migratedCount += 1
+                            }
+                        }
+                    }
+                }
+                if migratedCount > 0 {
+                    NSLog("[ImageDownsampler] Migrated %d artwork files from Caches to Application Support.", migratedCount)
+                }
+            }
+        }
+
+        return persistentDir
     }()
 
     static func artworkCacheDirectory() -> URL? {

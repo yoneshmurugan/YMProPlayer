@@ -1257,8 +1257,8 @@ final class PlaybackViewModel: ObservableObject {
             }
         }
         
-        // Apply ReplayGain based on settings
-        let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "album"
+        // Apply ReplayGain based on settings (consistent "off" default across app & Signal Path)
+        let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
         var gainScalar: Float = 1.0
         var appliedReplayGainDB: Double? = nil
         if rgMode != "off" {
@@ -1794,10 +1794,9 @@ final class PlaybackViewModel: ObservableObject {
                 info[MPMediaItemPropertyAlbumTitle] = album
             }
             info[MPMediaItemPropertyPlaybackDuration] = t.duration
-            if let artworkPath = t.albumArtworkPath {
-                let fullPath = URL(fileURLWithPath: NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true)[0])
-                    .appendingPathComponent("ytsplayer/artwork")
-                    .appendingPathComponent(artworkPath).path
+            if let artworkPath = t.albumArtworkPath,
+               let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                let fullPath = cacheDir.appendingPathComponent(artworkPath).path
                 if let nsImage = NSImage(contentsOfFile: fullPath) {
                     info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: nsImage.size) { _ in nsImage }
                 }
@@ -1827,8 +1826,8 @@ final class PlaybackViewModel: ObservableObject {
         
         let widgetImageURL = groupURL.appendingPathComponent("widget_artwork.jpg")
         
-        if let cachePath = currentTrack?.albumArtworkPath {
-            let cacheDir = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ytsplayer/artwork")
+        if let cachePath = currentTrack?.albumArtworkPath,
+           let cacheDir = ImageDownsampler.artworkCacheDirectory() {
             let sourceURL = cacheDir.appendingPathComponent(cachePath)
             if fileManager.fileExists(atPath: sourceURL.path) {
                 if fileManager.fileExists(atPath: widgetImageURL.path) {

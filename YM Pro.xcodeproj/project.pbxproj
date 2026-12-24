@@ -14,6 +14,7 @@
 		0AA2C0642A19E85B55A98A0C /* WhatsNewSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41D77B9592111ABD2C88A87F /* WhatsNewSheetView.swift */; };
 		0ABBD1F1D4871550AB97AEB5 /* PlaylistPortabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D41E31BEF9A9A45DB610B707 /* PlaylistPortabilityTests.swift */; };
 		0AE622E0B88025B3417B4069 /* PlaybackDefaultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B20E16CB3F05323B168DD0B /* PlaybackDefaultsTests.swift */; };
+		B17F00010000000000000001 /* BitPerfectTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B17F00020000000000000001 /* BitPerfectTests.swift */; };
 		0D3B635FF8B75F1369C24D7B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D4B7F9E2B05E3FCD91FF1771 /* Assets.xcassets */; };
 		1156B887E59A2281D24DF2A8 /* TipJarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B8852DAF930802CF49EC0E4 /* TipJarTests.swift */; };
 		11D17020C88605D846D76B83 /* ArtistDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A619ED194344FCEA5D5D2C36 /* ArtistDetailView.swift */; };
@@ -194,6 +195,7 @@
 		B4E1081EF5659B48CBA2302F /* UpdateAvailableSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateAvailableSheetView.swift; sourceTree = "<group>"; };
 		B87C07CAA6F9CAF4AF6E2895 /* ArtistMetadataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtistMetadataTests.swift; sourceTree = "<group>"; };
 		BAF8F63A866CFBC4977D5141 /* AppStoreUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreUpdateTests.swift; sourceTree = "<group>"; };
+		B17F00020000000000000001 /* BitPerfectTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BitPerfectTests.swift; sourceTree = "<group>"; };
 		BB7CD6C9C6F7521ED774C8E3 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BB849F302936D9FA7D282ECF /* RemoteManifest.webmanifest */ = {isa = PBXFileReference; path = RemoteManifest.webmanifest; sourceTree = "<group>"; };
 		C1C1F3B1F88EBB707D645916 /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchView.swift; sourceTree = "<group>"; };
@@ -253,6 +255,7 @@
 			children = (
 				BAF8F63A866CFBC4977D5141 /* AppStoreUpdateTests.swift */,
 				B87C07CAA6F9CAF4AF6E2895 /* ArtistMetadataTests.swift */,
+				B17F00020000000000000001 /* BitPerfectTests.swift */,
 				D3E7A32E2BC5D8771F134D60 /* EQDSPTests.swift */,
 				63E3331ACED203588D748846 /* FolderRecursionTests.swift */,
 				EA8F3C9FE39FD4B9CDA88BBA /* LibraryScannerTests.swift */,
@@ -714,6 +717,7 @@
 			files = (
 				9BE8487398E097CABCD74DBB /* AppStoreUpdateTests.swift in Sources */,
 				93EDA4F6326E5D4AA5BC534D /* ArtistMetadataTests.swift in Sources */,
+				B17F00010000000000000001 /* BitPerfectTests.swift in Sources */,
 				AD623BBC83AA7B2546D28F08 /* EQDSPTests.swift in Sources */,
 				33E46E3158545ED78BE64C46 /* FolderRecursionTests.swift in Sources */,
 				E7EE0317914534F684D8C819 /* LibraryScannerTests.swift in Sources */,

@@ -458,19 +458,26 @@ final class LibraryScanner: ObservableObject {
         _ entries: [(url: URL, fileSize: Int64?)]
     ) async -> (pending: [URL], skippedCount: Int) {
         guard !entries.isEmpty else { return ([], 0) }
+        let cacheDir = self.cacheDir
         return await Task.detached(priority: .utility) { [db = self.db] in
-            let indexedFileSizes: [String: Int64]
+            let indexedTracks: [String: (fileSize: Int64, artworkPath: String?)]
             do {
-                indexedFileSizes = try await db.read { dbConn in
-                    var map: [String: Int64] = [:]
+                indexedTracks = try await db.read { dbConn in
+                    var map: [String: (fileSize: Int64, artworkPath: String?)] = [:]
                     let rows = try Row.fetchAll(
                         dbConn,
-                        sql: "SELECT filePath, fileSize FROM tracks WHERE fileSize IS NOT NULL AND fileSize > 0"
+                        sql: """
+                            SELECT t.filePath, t.fileSize, a.artworkCachePath
+                            FROM tracks t
+                            LEFT JOIN albums a ON a.id = t.albumId
+                            WHERE t.fileSize IS NOT NULL AND t.fileSize > 0
+                            """
                     )
                     for row in rows {
                         if let path = row["filePath"] as String?,
                            let size = row["fileSize"] as Int64? {
-                            map[path] = size
+                            let artworkPath = row["artworkCachePath"] as String?
+                            map[path] = (fileSize: size, artworkPath: artworkPath)
                         }
                     }
                     return map
@@ -480,20 +487,38 @@ final class LibraryScanner: ObservableObject {
                 return (entries.map(\.url), 0)
             }
 
-            guard !indexedFileSizes.isEmpty else {
+            guard !indexedTracks.isEmpty else {
                 return (entries.map(\.url), 0)
             }
 
             let fm = FileManager.default
+            var artworkExistsCache: [String: Bool] = [:]
             var pending: [URL] = []
             pending.reserveCapacity(entries.count)
             var skippedCount = 0
 
             for entry in entries {
                 if Task.isCancelled { break }
-                guard let knownSize = indexedFileSizes[entry.url.path] else {
+                guard let known = indexedTracks[entry.url.path] else {
                     pending.append(entry.url)
                     continue
+                }
+
+                // If SQLite references an artwork file that is missing on disk,
+                // re-extract this track so album art is rebuilt automatically.
+                if let artworkPath = known.artworkPath, !artworkPath.isEmpty, let cacheDir {
+                    let exists: Bool
+                    if let cached = artworkExistsCache[artworkPath] {
+                        exists = cached
+                    } else {
+                        let found = fm.fileExists(atPath: cacheDir.appendingPathComponent(artworkPath).path)
+                        artworkExistsCache[artworkPath] = found
+                        exists = found
+                    }
+                    if !exists {
+                        pending.append(entry.url)
+                        continue
+                    }
                 }
 
                 let diskSize: Int64?
@@ -506,7 +531,7 @@ final class LibraryScanner: ObservableObject {
                     diskSize = nil
                 }
 
-                if let diskSize, diskSize > 0, diskSize == knownSize {
+                if let diskSize, diskSize > 0, diskSize == known.fileSize {
                     skippedCount += 1
                 } else {
                     pending.append(entry.url)

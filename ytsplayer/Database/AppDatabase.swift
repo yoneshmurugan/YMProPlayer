@@ -30,7 +30,7 @@ struct AlbumRecord: Codable, FetchableRecord, PersistableRecord {
     var artistId: Int64?
     var albumArtist: String?
     var year: Int?
-    var artworkCachePath: String?   // Relative to ~/Library/Caches/ytsplayer/artwork/
+    var artworkCachePath: String?   // Relative to ~/Library/Application Support/ytsplayer/artwork/
 }
 
 struct TrackRecord: Codable, FetchableRecord, PersistableRecord {
