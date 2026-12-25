@@ -60,7 +60,12 @@ struct LyricsOverlayView: View {
             }
         }
         .onAppear { loadInitialData() }
-        .onChange(of: playbackVM.currentTrack?.id) { _ in loadInitialData() }
+        .onChange(of: playbackVM.currentTrack?.id) { _, _ in loadInitialData() }
+        .onChange(of: playbackVM.currentTrack?.lyrics) { _, newLyrics in
+            if let l = newLyrics, !l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                setLyrics(l)
+            }
+        }
     }
     
     private var lyricsContent: some View {
@@ -267,8 +272,8 @@ struct LyricsOverlayView: View {
         mdIsrc = track.isrc ?? ""
         mdBpm = track.bpm.map { String($0) } ?? ""
         
-        if let l = track.lyrics, !l.isEmpty {
-            setLyrics(l)
+        if let localLyrics = Self.resolveLocalLyrics(for: track, database: database) {
+            setLyrics(localLyrics)
         } else {
             setLyrics(nil)
         }
@@ -389,33 +394,57 @@ struct LyricsOverlayView: View {
     }
     
     private func setLyrics(_ text: String?) {
-        guard let text = text else {
-            self.cachedParsedLyrics = []
-            return
-        }
-        
-        self.cachedParsedLyrics = text.components(separatedBy: .newlines).compactMap { line in
+        self.cachedParsedLyrics = Self.parseLyrics(text)
+    }
+
+    static func parseLyrics(_ text: String?) -> [LyricLine] {
+        guard let text = text else { return [] }
+
+        return text.components(separatedBy: .newlines).compactMap { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { return nil }
-            if trimmed.hasPrefix("[") && trimmed.count > 10 {
-                let timeString = trimmed.dropFirst().prefix(8)
-                let textPart = trimmed.dropFirst(10)
+            if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
+                let timeString = trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]
                 let parts = timeString.components(separatedBy: ":")
                 if parts.count == 2, let min = Double(parts[0]), let sec = Double(parts[1]) {
-                    return LyricLine(time: min * 60 + sec, text: String(textPart))
+                    let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
+                        .trimmingCharacters(in: .whitespaces)
+                    return LyricLine(time: min * 60 + sec, text: afterBracket)
                 }
             }
             return LyricLine(time: nil, text: trimmed)
         }
     }
-    
+
+    static func resolveLocalLyrics(for track: TrackViewModel, database: DatabasePool?) -> String? {
+        if let lyrics = track.lyrics, !lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return lyrics
+        }
+        guard track.id > 0, let database else { return nil }
+        let dbLyrics: String? = try? database.read { db in
+            try String.fetchOne(db, sql: "SELECT lyrics FROM tracks WHERE id = ?", arguments: [track.id])
+        }
+        if let dbLyrics, !dbLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return dbLyrics
+        }
+        return nil
+    }
+
+    static func fetchLyrics(for track: TrackViewModel, database: DatabasePool) async throws -> String {
+        try await LyricsService.shared.fetchAndEmbedLyrics(for: track, database: database)
+    }
+
     private func fetchLyrics() async {
         guard let track = playbackVM.currentTrack else { return }
+        let requestedTrackId = track.id
         isLoading = true
         do {
-            let fetched = try await LyricsService.shared.fetchAndEmbedLyrics(for: track, database: database)
+            let fetched = try await Self.fetchLyrics(for: track, database: database)
             await MainActor.run {
-                self.setLyrics(fetched)
+                if self.playbackVM.currentTrack?.id == requestedTrackId {
+                    self.setLyrics(fetched)
+                    self.playbackVM.currentTrack?.lyrics = fetched
+                }
                 self.isLoading = false
             }
         } catch {
@@ -469,14 +498,19 @@ extension LyricsOverlayView {
     }
 }
 
-private struct SyncedLyricsScrollView: View {
+struct SyncedLyricsScrollView: View {
     @ObservedObject var progressState: PlaybackProgressState
     let parsedLines: [LyricsOverlayView.LyricLine]
     let duration: Double
+    var isCompact: Bool = false
+
+    private var isSynced: Bool {
+        parsedLines.contains(where: { $0.time != nil })
+    }
 
     private var currentLineIndex: Int? {
+        guard isSynced, duration > 0 else { return nil }
         let currentProgress = progressState.playbackProgress * duration
-        guard !parsedLines.isEmpty, parsedLines[0].time != nil else { return nil }
         var lastValidIndex: Int = 0
         for (i, line) in parsedLines.enumerated() {
             if let t = line.time {
@@ -492,42 +526,75 @@ private struct SyncedLyricsScrollView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 24) {
+            ScrollView(showsIndicators: !isCompact) {
+                VStack(alignment: isCompact ? .leading : .center, spacing: isCompact ? (isSynced ? 14 : 10) : 24) {
+                    let activeIndex = currentLineIndex
                     ForEach(Array(parsedLines.enumerated()), id: \.element.id) { index, line in
-                        let activeIndex = currentLineIndex
-                        let isCurrent = index == activeIndex
-                        let isPast = activeIndex != nil && index < activeIndex!
+                        let isCurrent = isSynced && index == activeIndex
+                        let isPast = isSynced && activeIndex != nil && index < activeIndex!
 
-                        Text(line.text)
-                            .font(.system(size: isCurrent ? 36 : 28, weight: isCurrent ? .bold : .semibold))
-                            .foregroundColor(isCurrent ? .white : .primary.opacity(isPast ? 0.3 : 0.6))
-                            .multilineTextAlignment(.center)
-                            .scaleEffect(isCurrent ? 1.05 : 1.0)
-                            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isCurrent)
-                            .id(index)
+                        if isCompact {
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(
+                                    size: isSynced ? (isCurrent ? 18 : 15) : 14,
+                                    weight: isSynced ? (isCurrent ? .bold : .semibold) : .medium,
+                                    design: .rounded
+                                ))
+                                .foregroundStyle(
+                                    isSynced
+                                        ? (isCurrent ? Color.primary : Color.primary.opacity(isPast ? 0.32 : 0.55))
+                                        : Color.primary.opacity(0.86)
+                                )
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .animation(.easeOut(duration: 0.2), value: isCurrent)
+                                .id(index)
+                        } else {
+                            Text(line.text)
+                                .font(.system(size: isCurrent ? 36 : 28, weight: isCurrent ? .bold : .semibold))
+                                .foregroundColor(isCurrent ? .white : .primary.opacity(isPast ? 0.3 : 0.6))
+                                .multilineTextAlignment(.center)
+                                .scaleEffect(isCurrent ? 1.05 : 1.0)
+                                .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isCurrent)
+                                .id(index)
+                        }
                     }
                 }
-                .padding(.vertical, 300)
-                .padding(.horizontal, 40)
-                .frame(maxWidth: .infinity)
+                .padding(.vertical, isCompact ? (isSynced ? 110 : 12) : 300)
+                .padding(.horizontal, isCompact ? 6 : 40)
+                .frame(maxWidth: .infinity, alignment: isCompact ? .leading : .center)
             }
-            .onChange(of: currentLineIndex) { newIndex in
+            .onChange(of: currentLineIndex) { _, newIndex in
                 if let index = newIndex {
-                    withAnimation(.easeInOut(duration: 0.5)) {
-                        proxy.scrollTo(index, anchor: .center)
+                    withAnimation(.easeInOut(duration: isCompact ? 0.4 : 0.5)) {
+                        proxy.scrollTo(index, anchor: isCompact ? UnitPoint(x: 0.5, y: 0.35) : .center)
                     }
                 }
             }
         }
         .mask(
             LinearGradient(
-                gradient: Gradient(stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black, location: 0.2),
-                    .init(color: .black, location: 0.8),
-                    .init(color: .clear, location: 1)
-                ]),
+                gradient: Gradient(stops: isCompact
+                    ? (isSynced
+                        ? [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.08),
+                            .init(color: .black, location: 0.88),
+                            .init(color: .clear, location: 1)
+                        ]
+                        : [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.03),
+                            .init(color: .black, location: 0.92),
+                            .init(color: .clear, location: 1)
+                        ])
+                    : [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.2),
+                        .init(color: .black, location: 0.8),
+                        .init(color: .clear, location: 1)
+                    ]),
                 startPoint: .top,
                 endPoint: .bottom
             )

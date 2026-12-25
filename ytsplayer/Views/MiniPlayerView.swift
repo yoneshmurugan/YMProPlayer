@@ -120,6 +120,16 @@ struct MiniPlayerView: View {
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 16)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        if let path = vm.currentTrack?.filePath, !path.isEmpty {
+                            Button {
+                                PlaybackViewModel.showInFinder(path: path)
+                            } label: {
+                                Label("Show in Finder", systemImage: "folder")
+                            }
+                        }
+                    }
                     
                     Spacer(minLength: 6)
                     
@@ -129,6 +139,8 @@ struct MiniPlayerView: View {
                             Image(systemName: "shuffle")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(vm.isShuffled ? themeManager.accentColor.color : .white.opacity(0.8))
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .focusable(false)
@@ -166,6 +178,8 @@ struct MiniPlayerView: View {
                             Image(systemName: vm.repeatMode.systemImage)
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(vm.repeatMode != .off ? themeManager.accentColor.color : .white.opacity(0.8))
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .focusable(false)
@@ -187,6 +201,15 @@ struct MiniPlayerView: View {
         }
         .frame(width: 260, height: 260)
         .cornerRadius(16) // Smooth rounded corners for the entire window
+        .contextMenu {
+            if let path = vm.currentTrack?.filePath, !path.isEmpty {
+                Button {
+                    PlaybackViewModel.showInFinder(path: path)
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }
+            }
+        }
         .onHover { h in
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
                 isHovered = h

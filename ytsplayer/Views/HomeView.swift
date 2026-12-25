@@ -3,6 +3,7 @@
 
 import SwiftUI
 import AppKit
+import GRDB
 
 struct HomeView: View {
     @ObservedObject var libraryVM: LibraryViewModel
@@ -17,6 +18,27 @@ struct HomeView: View {
     @EnvironmentObject var playlistManager: PlaylistManager
     @EnvironmentObject var themeManager: ThemeManager
     @Environment(\.openWindow) var openWindow
+
+    @State private var displayedQuickPicks: [TrackViewModel]
+    @State private var reloadRotation: Double = 0
+    @State private var isReloadingQuickPicks: Bool = false
+    @State private var hasRequestedInitialLoad: Bool = false
+    @State private var quickPicksRefreshTask: Task<Void, Never>?
+
+    init(
+        libraryVM: LibraryViewModel,
+        playbackVM: PlaybackViewModel,
+        onSearchTapped: @escaping () -> Void,
+        onProfileTapped: @escaping () -> Void,
+        onNavigateToTab: ((AppTab) -> Void)? = nil
+    ) {
+        self.libraryVM = libraryVM
+        self.playbackVM = playbackVM
+        self.onSearchTapped = onSearchTapped
+        self.onProfileTapped = onProfileTapped
+        self.onNavigateToTab = onNavigateToTab
+        _displayedQuickPicks = State(initialValue: playbackVM.listenNowQuickPicksCache?.tracks ?? libraryVM.quickPicks)
+    }
 
     var body: some View {
         ScrollView {
@@ -41,7 +63,7 @@ struct HomeView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 24)
 
-                if libraryVM.quickPicks.isEmpty && libraryVM.mostPlayedAlbums.isEmpty && libraryVM.mostPlayedArtists.isEmpty {
+                if displayedQuickPicks.isEmpty && libraryVM.mostPlayedAlbums.isEmpty && libraryVM.mostPlayedArtists.isEmpty {
                     VStack(spacing: 16) {
                         Image(systemName: "music.note.house")
                             .font(.system(size: 64))
@@ -72,25 +94,23 @@ struct HomeView: View {
                     // 0. Continue Listening Hero Card
                     ContinueListeningHeroCard(
                         playbackVM: playbackVM,
-                        libraryVM: libraryVM
+                        libraryVM: libraryVM,
+                        quickPicks: displayedQuickPicks
                     )
                     .padding(.horizontal, 20)
 
                     // 1. Quick Picks (3-row horizontal grid)
-                    if !libraryVM.quickPicks.isEmpty {
+                    if !displayedQuickPicks.isEmpty {
                         VStack(alignment: .leading, spacing: 16) {
-                            sectionHeader(title: "Quick Picks") {
-                                onNavigateToTab?(.tracks)
-                            }
+                            quickPicksHeader
 
                             HoverCarouselContainer(
-                                itemIDs: Array(0..<libraryVM.quickPicks.count),
+                                itemIDs: displayedQuickPicks.map(\.id),
                                 step: 3,
                                 height: 200
                             ) {
                                 LazyHGrid(rows: Array(repeating: GridItem(.fixed(60), spacing: 8), count: 3), spacing: 16) {
-                                    ForEach(0..<libraryVM.quickPicks.count, id: \.self) { index in
-                                        let track = libraryVM.quickPicks[index]
+                                    ForEach(Array(displayedQuickPicks.enumerated()), id: \.element.id) { index, track in
                                         RecentTrackCell(
                                             track: track,
                                             onPlayNext: { playbackVM.playNext(track) },
@@ -98,9 +118,9 @@ struct HomeView: View {
                                         )
                                         .equatable()
                                         .frame(width: 320, height: 60)
-                                        .id(index)
+                                        .id(track.id)
                                         .onTapGesture {
-                                            playbackVM.play(track: track, queue: libraryVM.quickPicks, startIndex: index, context: .quickPicks)
+                                            playbackVM.play(track: track, queue: displayedQuickPicks, startIndex: index, context: .quickPicks)
                                         }
                                     }
                                 }
@@ -176,9 +196,168 @@ struct HomeView: View {
             }
         }
         .onAppear {
-            libraryVM.refreshQuickPicks()
-            if libraryVM.mostPlayedAlbums.isEmpty {
+            if let cache = playbackVM.listenNowQuickPicksCache, !cache.tracks.isEmpty,
+               displayedQuickPicks.map(\.id) != cache.tracks.map(\.id) {
+                displayedQuickPicks = cache.tracks
+            }
+            syncQuickPicksFromCache(forceReload: false)
+            if libraryVM.mostPlayedAlbums.isEmpty && !libraryVM.isLoading && !hasRequestedInitialLoad {
+                hasRequestedInitialLoad = true
                 libraryVM.loadAlbums() // Loads everything
+            }
+        }
+        .onDisappear {
+            quickPicksRefreshTask?.cancel()
+            quickPicksRefreshTask = nil
+            isReloadingQuickPicks = false
+        }
+        .onChange(of: libraryVM.quickPicks) { _, newPicks in
+            // Only adopt libraryVM.quickPicks when no Listen Now cache exists yet (initial launch)
+            // or when library becomes empty; otherwise preserve the static cached Quick Picks.
+            if playbackVM.listenNowQuickPicksCache == nil && !newPicks.isEmpty && displayedQuickPicks.isEmpty {
+                let deduped = HomeViewQuickPicksHelper.deduplicate(newPicks)
+                if libraryVM.totalTrackCount > 0 {
+                    playbackVM.listenNowQuickPicksCache = ListenNowQuickPicksCache(
+                        tracks: deduped,
+                        totalTrackCount: libraryVM.totalTrackCount
+                    )
+                }
+                displayedQuickPicks = deduped
+            } else if newPicks.isEmpty && !displayedQuickPicks.isEmpty {
+                syncQuickPicksFromCache(forceReload: false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
+            syncQuickPicksFromCache(forceReload: false)
+        }
+    }
+
+    private var quickPicksHeader: some View {
+        HStack(spacing: 10) {
+            Text("Quick Picks")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.primary)
+
+            Spacer()
+
+            Button {
+                reloadQuickPicks()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(reloadRotation))
+                    Text("Reload")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .foregroundStyle(themeManager.accentColor.color)
+                .background(Capsule().fill(themeManager.accentColor.color.opacity(0.12)))
+                .overlay(Capsule().strokeBorder(themeManager.accentColor.color.opacity(0.28), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .disabled(isReloadingQuickPicks)
+            .help("Get new Quick Picks")
+
+            Button("See all") { onNavigateToTab?(.tracks) }
+                .font(.system(size: 14))
+                .foregroundStyle(themeManager.accentColor.color)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func reloadQuickPicks() {
+        guard !isReloadingQuickPicks else { return }
+        withAnimation(.easeInOut(duration: 0.5)) {
+            reloadRotation += 360
+        }
+        syncQuickPicksFromCache(forceReload: true)
+    }
+
+    private func syncQuickPicksFromCache(forceReload: Bool) {
+        if forceReload {
+            isReloadingQuickPicks = true
+        }
+        quickPicksRefreshTask?.cancel()
+
+        let cachedSnapshot = playbackVM.listenNowQuickPicksCache
+        let fallbackPicks = libraryVM.quickPicks
+        let fallbackTotalCount = libraryVM.totalTrackCount
+        let currentOrder = displayedQuickPicks.map(\.id)
+        let excludingIds = Set(currentOrder.isEmpty ? (cachedSnapshot?.tracks.map(\.id) ?? []) : currentOrder)
+
+        quickPicksRefreshTask = Task {
+            let outcome = await Task.detached(priority: .userInitiated) { () -> HomeViewQuickPicksHelper.Outcome in
+                let db = AppDatabase.shared
+                let dbCount = (try? db.countAllTracks()) ?? 0
+                guard dbCount > 0 else { return .cleared }
+
+                if !forceReload,
+                   let cache = cachedSnapshot,
+                   !cache.tracks.isEmpty,
+                   cache.totalTrackCount == dbCount {
+                    if let validated = HomeViewQuickPicksHelper.validateAndRefreshFavorites(cached: cache.tracks, in: db) {
+                        return .reuse(tracks: validated.tracks, totalTrackCount: dbCount, changed: validated.changed)
+                    }
+                }
+
+                if !forceReload,
+                   cachedSnapshot == nil,
+                   !fallbackPicks.isEmpty,
+                   fallbackTotalCount == dbCount {
+                    let deduped = HomeViewQuickPicksHelper.deduplicate(fallbackPicks)
+                    if let validated = HomeViewQuickPicksHelper.validateAndRefreshFavorites(cached: deduped, in: db) {
+                        return .fetched(tracks: validated.tracks, totalTrackCount: dbCount, animate: false)
+                    }
+                }
+
+                let picked = HomeViewQuickPicksHelper.fetchFresh(
+                    from: db,
+                    dbCount: dbCount,
+                    excluding: forceReload ? excludingIds : [],
+                    previousOrder: currentOrder
+                )
+                return .fetched(tracks: picked, totalTrackCount: dbCount, animate: forceReload)
+            }.value
+
+            guard !Task.isCancelled else { return }
+
+            switch outcome {
+            case .cleared:
+                playbackVM.listenNowQuickPicksCache = nil
+                if !displayedQuickPicks.isEmpty {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        displayedQuickPicks = []
+                    }
+                }
+            case .reuse(let tracks, let totalTrackCount, let changed):
+                if changed || playbackVM.listenNowQuickPicksCache?.totalTrackCount != totalTrackCount {
+                    playbackVM.listenNowQuickPicksCache = ListenNowQuickPicksCache(
+                        tracks: tracks,
+                        totalTrackCount: totalTrackCount
+                    )
+                }
+                if changed || displayedQuickPicks.map(\.id) != tracks.map(\.id) {
+                    displayedQuickPicks = tracks
+                }
+            case .fetched(let tracks, let totalTrackCount, let animate):
+                playbackVM.listenNowQuickPicksCache = ListenNowQuickPicksCache(
+                    tracks: tracks,
+                    totalTrackCount: totalTrackCount
+                )
+                if animate {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        displayedQuickPicks = tracks
+                    }
+                } else {
+                    displayedQuickPicks = tracks
+                }
+            }
+
+            if forceReload {
+                isReloadingQuickPicks = false
             }
         }
     }
@@ -254,7 +433,7 @@ struct HomeView: View {
                             }
                         }
                         .contextMenu {
-                            ArtistContextMenu(
+                            ArtistContextMenuHome(
                                 artist: artist,
                                 libraryVM: libraryVM,
                                 playbackVM: playbackVM
@@ -285,11 +464,145 @@ struct HomeView: View {
 
 }
 
+// MARK: - HomeView Quick Picks & Finder Helpers
+
+private enum HomeViewQuickPicksHelper {
+    enum Outcome {
+        case cleared
+        case reuse(tracks: [TrackViewModel], totalTrackCount: Int, changed: Bool)
+        case fetched(tracks: [TrackViewModel], totalTrackCount: Int, animate: Bool)
+    }
+
+    static func deduplicate(_ tracks: [TrackViewModel]) -> [TrackViewModel] {
+        var seen = Set<Int64>()
+        seen.reserveCapacity(tracks.count)
+        return tracks.filter { seen.insert($0.id).inserted }
+    }
+
+    static func validateAndRefreshFavorites(
+        cached: [TrackViewModel],
+        in db: DatabasePool
+    ) -> (tracks: [TrackViewModel], changed: Bool)? {
+        let deduped = deduplicate(cached)
+        let ids = deduped.map(\.id)
+        guard !ids.isEmpty else { return nil }
+
+        let favoritesById: [Int64: Bool]? = try? db.read { db in
+            let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, isFavorite FROM tracks WHERE id IN (\(placeholders))",
+                arguments: StatementArguments(ids)
+            )
+            var map: [Int64: Bool] = [:]
+            map.reserveCapacity(rows.count)
+            for row in rows {
+                if let id: Int64 = row["id"] {
+                    let isFav: Bool = row["isFavorite"] ?? false
+                    map[id] = isFav
+                }
+            }
+            return map
+        }
+
+        guard let favoritesById, favoritesById.count == deduped.count else {
+            return nil
+        }
+
+        var changed = deduped.count != cached.count
+        var updated = deduped
+        for index in updated.indices {
+            let id = updated[index].id
+            if let latestFav = favoritesById[id], updated[index].isFavorite != latestFav {
+                updated[index].isFavorite = latestFav
+                changed = true
+            }
+        }
+        return (updated, changed)
+    }
+
+    static func fetchFresh(
+        from db: DatabasePool,
+        dbCount: Int,
+        excluding: Set<Int64>,
+        previousOrder: [Int64],
+        targetCount: Int = 15
+    ) -> [TrackViewModel] {
+        let desiredCount = min(targetCount, dbCount)
+        let poolLimit = min(dbCount, max(targetCount * 3, 45))
+        let pool = deduplicate((try? db.fetchQuickPicks(limit: poolLimit)) ?? [])
+        guard !pool.isEmpty else { return [] }
+
+        var chosen: [TrackViewModel]
+        if excluding.isEmpty {
+            chosen = Array(pool.prefix(desiredCount))
+        } else {
+            let preferred = pool.filter { !excluding.contains($0.id) }
+            let fallback = pool.filter { excluding.contains($0.id) }
+            chosen = Array((preferred + fallback).prefix(desiredCount))
+        }
+
+        if chosen.count > 1 && chosen.map(\.id) == previousOrder {
+            chosen.shuffle()
+        }
+        return chosen
+    }
+}
+
+private enum HomeViewFinderResolver {
+    static func showFirstTrackInFinder(forAlbumId albumId: Int64) {
+        Task {
+            let path = await Task.detached(priority: .userInitiated) { () -> String? in
+                try? AppDatabase.shared.read { db in
+                    try String.fetchOne(db, sql: """
+                        SELECT tracks.filePath
+                        FROM tracks
+                        WHERE tracks.albumId IN (
+                            SELECT a.id FROM albums a
+                            WHERE a.title COLLATE NOCASE = (SELECT title FROM albums WHERE id = ?)
+                        )
+                        ORDER BY tracks.discNumber, tracks.trackNumber, tracks.title COLLATE NOCASE
+                        LIMIT 1
+                    """, arguments: [albumId])
+                }
+            }.value
+            if let path, !path.isEmpty {
+                await MainActor.run {
+                    PlaybackViewModel.showInFinder(path: path)
+                }
+            }
+        }
+    }
+
+    static func showFirstTrackInFinder(forArtistId artistId: Int64) {
+        Task {
+            let path = await Task.detached(priority: .userInitiated) { () -> String? in
+                try? AppDatabase.shared.read { db in
+                    try String.fetchOne(db, sql: """
+                        SELECT tracks.filePath
+                        FROM tracks
+                        LEFT JOIN albums ON albums.id = tracks.albumId
+                        WHERE tracks.artistId = ?
+                        ORDER BY albums.year DESC, albums.title COLLATE NOCASE, tracks.discNumber, tracks.trackNumber
+                        LIMIT 1
+                    """, arguments: [artistId])
+                }
+            }.value
+            if let path, !path.isEmpty {
+                await MainActor.run {
+                    PlaybackViewModel.showInFinder(path: path)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Continue Listening Hero Card
 
 private struct ContinueListeningHeroCard: View {
     @ObservedObject var playbackVM: PlaybackViewModel
     @ObservedObject var libraryVM: LibraryViewModel
+    let quickPicks: [TrackViewModel]
 
     @EnvironmentObject var heroState: HeroState
     @EnvironmentObject var themeManager: ThemeManager
@@ -384,6 +697,21 @@ private struct ContinueListeningHeroCard: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
             )
+            .contextMenu {
+                if let track = activeTrack {
+                    Button {
+                        PlaybackViewModel.showInFinder(path: track.filePath)
+                    } label: {
+                        Label("Show in Finder", systemImage: "folder")
+                    }
+                } else if let album = fallbackAlbum {
+                    Button {
+                        HomeViewFinderResolver.showFirstTrackInFinder(forAlbumId: album.id)
+                    } label: {
+                        Label("Show in Finder", systemImage: "folder")
+                    }
+                }
+            }
         }
     }
 
@@ -427,6 +755,7 @@ private struct ContinueListeningHeroCard: View {
     @ViewBuilder
     private var formatBadges: some View {
         if let track = activeTrack {
+            let ext = (track.filePath as NSString).pathExtension.uppercased()
             if MultichannelBadgeHelper.isMultichannel(track) {
                 DolbyDoubleDLogo()
                     .fill(Color.primary.opacity(0.88))
@@ -436,10 +765,12 @@ private struct ContinueListeningHeroCard: View {
                     .background(Capsule().fill(Color.primary.opacity(0.08)))
                     .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.5))
                 if track.isAtmosJOC {
-                    heroBadge("Atmos", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                    heroBadge("Atmos", accent: MultichannelBadgeHelper.atmosGold)
+                }
+                if !ext.isEmpty {
+                    heroBadge(ext)
                 }
             } else {
-                let ext = (track.filePath as NSString).pathExtension.uppercased()
                 let sr = playbackVM.currentSampleRate > 0 ? playbackVM.currentSampleRate : track.sampleRate
                 let bd = playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : track.bitDepth
                 let isHiRes = bd >= 24 || sr >= 96000
@@ -530,7 +861,7 @@ private struct ContinueListeningHeroCard: View {
         if let track = activeTrack {
             let pool = playbackVM.queue.count > 1
                 ? playbackVM.queue.map { $0.track }
-                : (!libraryVM.quickPicks.isEmpty ? libraryVM.quickPicks : libraryVM.mostPlayedTracks)
+                : (!quickPicks.isEmpty ? quickPicks : libraryVM.mostPlayedTracks)
             playbackVM.playShuffled(tracks: pool.isEmpty ? [track] : pool)
         } else if let album = fallbackAlbum {
             let tracks = libraryVM.fetchTracks(for: album)
@@ -757,6 +1088,63 @@ struct AlbumContextMenuHome: View {
         AddToPlaylistMenu {
             libraryVM.fetchTracks(for: album).map(\.id)
         }
+        Divider()
+        Button {
+            HomeViewFinderResolver.showFirstTrackInFinder(forAlbumId: album.id)
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
+    }
+}
+
+private struct ArtistContextMenuHome: View {
+    let artist: ArtistViewModel
+    @ObservedObject var libraryVM: LibraryViewModel
+    let playbackVM: PlaybackViewModel
+
+    var body: some View {
+        Button("Play All") {
+            let tracks = libraryVM.fetchTracks(for: artist)
+            if let first = tracks.first {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0)
+            }
+        }
+        Button("Shuffle Play") {
+            let tracks = libraryVM.fetchTracks(for: artist)
+            playbackVM.playShuffled(tracks: tracks)
+        }
+        Divider()
+        Button("Play Next") {
+            let tracks = libraryVM.fetchTracks(for: artist)
+            for track in tracks.reversed() {
+                playbackVM.playNext(track)
+            }
+        }
+        Button("Add to Queue") {
+            let tracks = libraryVM.fetchTracks(for: artist)
+            for track in tracks {
+                playbackVM.enqueue(track)
+            }
+        }
+        Divider()
+        Button("Refresh Photo & Bio") {
+            let artistId = artist.id
+            Task {
+                _ = await ArtistMetadataService.shared.enrichArtistIfNeeded(artistId: artistId, force: true)
+            }
+        }
+        Button("Use Song Album Art") {
+            let artistId = artist.id
+            Task {
+                try? await ArtistMetadataService.shared.revertToSongAlbumArt(forArtistId: artistId)
+            }
+        }
+        Divider()
+        Button {
+            HomeViewFinderResolver.showFirstTrackInFinder(forArtistId: artist.id)
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
     }
 }
 
@@ -804,10 +1192,14 @@ struct RecentTrackCell: View, Equatable {
 
     static func == (lhs: RecentTrackCell, rhs: RecentTrackCell) -> Bool {
         lhs.track.id == rhs.track.id &&
+        lhs.track.filePath == rhs.track.filePath &&
         lhs.track.title == rhs.track.title &&
         lhs.track.artistName == rhs.track.artistName &&
         lhs.track.albumArtworkPath == rhs.track.albumArtworkPath &&
-        lhs.track.isFavorite == rhs.track.isFavorite
+        lhs.track.isFavorite == rhs.track.isFavorite &&
+        lhs.track.channels == rhs.track.channels &&
+        lhs.track.codecName == rhs.track.codecName &&
+        lhs.track.isAtmosJOC == rhs.track.isAtmosJOC
     }
 
     @State private var isHovered = false
@@ -855,6 +1247,10 @@ struct RecentTrackCell: View, Equatable {
                         .lineLimit(1)
                     if MultichannelBadgeHelper.isMultichannel(track) {
                         DolbyInlineIcon(height: 8, color: .primary.opacity(0.65))
+                        let ext = (track.filePath as NSString).pathExtension.uppercased()
+                        if !ext.isEmpty {
+                            CompactTrackBadgePill(text: ext, accent: .primary.opacity(0.75))
+                        }
                     }
                 }
                 Text(track.artistName ?? "Unknown Artist")
@@ -945,6 +1341,13 @@ struct RecentTrackCell: View, Equatable {
         addToPlaylistItem.submenu = playlistSubmenu
         menu.addItem(addToPlaylistItem)
 
+        menu.addItem(.separator())
+        let showInFinderItem = ClosureMenuItem(title: "Show in Finder") {
+            PlaybackViewModel.showInFinder(path: track.filePath)
+        }
+        showInFinderItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Show in Finder")
+        menu.addItem(showInFinderItem)
+
         if let event = NSApp.currentEvent,
            let window = event.window,
            let targetView = window.contentView?.hitTest(event.locationInWindow) {
@@ -976,6 +1379,12 @@ struct RecentTrackCell: View, Equatable {
         }
         Divider()
         AddToPlaylistMenu { [track.id] }
+        Divider()
+        Button {
+            PlaybackViewModel.showInFinder(path: track.filePath)
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
     }
 }
 

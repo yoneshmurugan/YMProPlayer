@@ -225,6 +225,28 @@ private struct QueueRowView: View {
 
                 Spacer()
 
+                if MultichannelBadgeHelper.isMultichannel(track) {
+                    let ext = (track.filePath as NSString).pathExtension.uppercased()
+                    HStack(spacing: 4) {
+                        DolbyInlineIcon(
+                            height: 7.5,
+                            color: isPlaying ? Color.purple : Color.primary.opacity(0.68)
+                        )
+                        if !ext.isEmpty {
+                            Text(ext)
+                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                .tracking(0.3)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1.5)
+                                .foregroundStyle(.secondary)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
+                        }
+                    }
+                }
+
                 Text(formatDuration(track.duration))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary.opacity(0.75))
@@ -257,6 +279,12 @@ private struct QueueRowView: View {
         .contextMenu {
             Button("Play Next", action: onPlayNext)
             Button("Add to Queue", action: onEnqueue)
+            Divider()
+            Button {
+                PlaybackViewModel.showInFinder(path: track.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
             Divider()
             Button("Remove from Queue", role: .destructive, action: onRemove)
         }

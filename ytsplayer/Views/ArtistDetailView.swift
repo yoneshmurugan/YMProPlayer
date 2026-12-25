@@ -55,6 +55,24 @@ struct ArtistDetailView: View {
                         .clipped()
                         .clipShape(Circle())
                         .shadow(color: .black.opacity(0.35), radius: 14)
+                        .contextMenu {
+                            if !tracks.isEmpty {
+                                Button("Play All") {
+                                    playAll()
+                                }
+                                Button("Shuffle Play") {
+                                    shuffleAll()
+                                }
+                                Divider()
+                            }
+                            Button {
+                                if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forArtistId: displayArtist.id) {
+                                    PlaybackViewModel.showInFinder(path: path)
+                                }
+                            } label: {
+                                Label("Show in Finder", systemImage: "folder")
+                            }
+                        }
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text(displayArtist.name)
@@ -163,6 +181,16 @@ struct ArtistDetailView: View {
                                 } label: {
                                     Label("Use Song Album Artwork", systemImage: "opticaldisc")
                                 }
+
+                                Divider()
+
+                                Button {
+                                    if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forArtistId: displayArtist.id) {
+                                        PlaybackViewModel.showInFinder(path: path)
+                                    }
+                                } label: {
+                                    Label("Show in Finder", systemImage: "folder")
+                                }
                             } label: {
                                 Image(systemName: "ellipsis")
                                     .font(.system(size: 13, weight: .semibold))
@@ -256,6 +284,16 @@ struct ArtistDetailView: View {
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .contentShape(Rectangle())
+                            .contextMenu {
+                                if let firstPath = section.items.first?.track.filePath {
+                                    Button {
+                                        PlaybackViewModel.showInFinder(path: firstPath)
+                                    } label: {
+                                        Label("Show in Finder", systemImage: "folder")
+                                    }
+                                }
+                            }
                     }
                 }
             }

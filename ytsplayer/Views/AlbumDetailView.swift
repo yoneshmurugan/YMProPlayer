@@ -259,6 +259,14 @@ struct AlbumDetailContextMenu: View {
                 }
             }
         }
+        Divider()
+        Button {
+            if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forAlbumId: album.id) {
+                PlaybackViewModel.showInFinder(path: path)
+            }
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
     }
 }
 
@@ -314,6 +322,14 @@ struct AlbumTrackRow: View {
                         .background(Color.orange.opacity(0.15))
                         .foregroundStyle(.orange)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+
+                // Dolby indicator (paired with file extension badge)
+                if MultichannelBadgeHelper.isMultichannel(track) {
+                    DolbyInlineIcon(
+                        height: 8,
+                        color: isPlaying ? themeManager.accentColor.color : .primary.opacity(0.68)
+                    )
                 }
 
                 // File Type Badge
@@ -393,6 +409,12 @@ struct AlbumTrackRow: View {
                         }
                     }
                 }
+            }
+            Divider()
+            Button {
+                PlaybackViewModel.showInFinder(path: track.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
             }
         }
     }

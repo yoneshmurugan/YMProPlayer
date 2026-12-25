@@ -2,6 +2,125 @@
 // ytsplayer
 
 import SwiftUI
+import GRDB
+
+// MARK: - Shared Finder Reveal Helpers
+
+enum LibraryFinderHelper {
+    static func firstTrackPath(forAlbumId albumId: Int64) -> String? {
+        try? AppDatabase.shared.read { db in
+            try String.fetchOne(db, sql: """
+                SELECT tracks.filePath
+                FROM tracks
+                WHERE tracks.albumId IN (
+                    SELECT a.id FROM albums a
+                    WHERE a.title COLLATE NOCASE = (SELECT title FROM albums WHERE id = ?)
+                )
+                ORDER BY CASE WHEN tracks.albumId = ? THEN 0 ELSE 1 END,
+                         tracks.discNumber, tracks.trackNumber, tracks.title COLLATE NOCASE
+                LIMIT 1
+            """, arguments: [albumId, albumId])
+        }
+    }
+
+    static func firstTrackPath(forArtistId artistId: Int64) -> String? {
+        try? AppDatabase.shared.read { db in
+            try String.fetchOne(db, sql: """
+                SELECT tracks.filePath
+                FROM tracks
+                LEFT JOIN albums ON albums.id = tracks.albumId
+                WHERE tracks.artistId = ?
+                ORDER BY albums.year DESC, albums.title COLLATE NOCASE, tracks.discNumber, tracks.trackNumber
+                LIMIT 1
+            """, arguments: [artistId])
+        }
+    }
+
+    static func firstTrackPath(forPlaylistId playlistId: Int64) -> String? {
+        switch playlistId {
+        case -1:
+            return try? AppDatabase.shared.read { db in
+                try String.fetchOne(db, sql: """
+                    SELECT filePath FROM tracks
+                    WHERE isFavorite = 1
+                    ORDER BY title COLLATE NOCASE
+                    LIMIT 1
+                """)
+            }
+        case -2:
+            return try? AppDatabase.shared.read { db in
+                try String.fetchOne(db, sql: """
+                    SELECT filePath FROM tracks
+                    WHERE playCount > 0
+                    ORDER BY playCount DESC, lastPlayedAt DESC
+                    LIMIT 1
+                """)
+            }
+        case -3:
+            return try? AppDatabase.shared.read { db in
+                try String.fetchOne(db, sql: """
+                    SELECT filePath FROM tracks
+                    WHERE bitDepth >= 24
+                    ORDER BY title COLLATE NOCASE
+                    LIMIT 1
+                """)
+            }
+        default:
+            let isSmart = (try? AppDatabase.shared.read { db in
+                (try Int.fetchOne(db, sql: "SELECT isSmart FROM playlists WHERE id = ?", arguments: [playlistId]) ?? 0) != 0
+            }) ?? false
+            if isSmart {
+                return (try? AppDatabase.shared.fetchTracks(forSmartPlaylistId: playlistId))?.first?.filePath
+            }
+            return try? AppDatabase.shared.read { db in
+                try String.fetchOne(db, sql: """
+                    SELECT tracks.filePath
+                    FROM playlist_tracks
+                    JOIN tracks ON playlist_tracks.trackId = tracks.id
+                    WHERE playlist_tracks.playlistId = ?
+                    ORDER BY playlist_tracks.orderIndex ASC
+                    LIMIT 1
+                """, arguments: [playlistId])
+            }
+        }
+    }
+
+    static func trackPaths(forTrackIds trackIds: [Int64]) -> [String] {
+        guard !trackIds.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: trackIds.count).joined(separator: ", ")
+        return (try? AppDatabase.shared.read { db in
+            try String.fetchAll(
+                db,
+                sql: "SELECT filePath FROM tracks WHERE id IN (\(placeholders))",
+                arguments: StatementArguments(trackIds)
+            )
+        }) ?? []
+    }
+
+    @MainActor
+    static func revealFirstTrack(forAlbumId albumId: Int64) {
+        if let path = firstTrackPath(forAlbumId: albumId) {
+            PlaybackViewModel.showInFinder(path: path)
+        }
+    }
+
+    @MainActor
+    static func revealFirstTrack(forArtistId artistId: Int64) {
+        if let path = firstTrackPath(forArtistId: artistId) {
+            PlaybackViewModel.showInFinder(path: path)
+        }
+    }
+
+    @MainActor
+    static func revealFirstTrack(forPlaylistId playlistId: Int64) {
+        Task.detached(priority: .userInitiated) {
+            guard let path = firstTrackPath(forPlaylistId: playlistId) else { return }
+            await MainActor.run {
+                PlaybackViewModel.showInFinder(path: path)
+            }
+        }
+    }
+}
 
 struct LibraryView: View {
     @ObservedObject var libraryVM: LibraryViewModel
@@ -372,6 +491,12 @@ struct AlbumContextMenu: View {
                     }
                 }
             }
+        }
+        Divider()
+        Button {
+            LibraryFinderHelper.revealFirstTrack(forAlbumId: album.id)
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
         }
     }
 }

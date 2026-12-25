@@ -53,6 +53,7 @@ struct FullScreenPlayerContent: View {
                     .frame(maxWidth: 220, maxHeight: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .shadow(color: .black.opacity(0.6), radius: 40, y: 20)
+                    .contextMenu { showInFinderMenuItems }
 
                 Spacer().frame(height: 24)
 
@@ -71,6 +72,8 @@ struct FullScreenPlayerContent: View {
                         .font(.system(size: 15))
                         .foregroundColor(.primary.opacity(0.45))
                 }
+                .contentShape(Rectangle())
+                .contextMenu { showInFinderMenuItems }
 
                 Spacer().frame(height: 20)
 
@@ -196,6 +199,10 @@ struct FullScreenPlayerContent: View {
         } else if sampleRate > 0 {
             HStack(spacing: 8) {
                 if let track, MultichannelBadgeHelper.isMultichannel(track) {
+                    let ext = (track.filePath as NSString).pathExtension.uppercased()
+                    if !ext.isEmpty {
+                        specBadge(ext)
+                    }
                     DolbyDoubleDLogo()
                         .fill(Color.white.opacity(0.92))
                         .frame(width: 24, height: 11)
@@ -232,6 +239,8 @@ struct FullScreenPlayerContent: View {
             .font(.system(size: 10, weight: .semibold, design: .rounded))
             .textCase(.uppercase)
             .tracking(0.5)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
             .foregroundStyle(accent.opacity(0.9))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -239,6 +248,17 @@ struct FullScreenPlayerContent: View {
                 Capsule()
                     .stroke(accent.opacity(0.3), lineWidth: 1)
             )
+    }
+
+    @ViewBuilder
+    private var showInFinderMenuItems: some View {
+        if let path = track?.filePath, !path.isEmpty {
+            Button {
+                PlaybackViewModel.showInFinder(path: path)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        }
     }
 
     @ViewBuilder

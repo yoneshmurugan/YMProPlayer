@@ -176,6 +176,12 @@ struct ArtistContextMenu: View {
                 try? await ArtistMetadataService.shared.revertToSongAlbumArt(forArtistId: artistId)
             }
         }
+        Divider()
+        Button {
+            LibraryFinderHelper.revealFirstTrack(forArtistId: artist.id)
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
     }
 }
 

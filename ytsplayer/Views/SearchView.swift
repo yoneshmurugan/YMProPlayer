@@ -99,6 +99,37 @@ struct SearchView: View {
                                         heroState.selectedArtist = artist
                                     }
                                 }
+                                .contextMenu {
+                                    Button("Play All") {
+                                        let tracks = libraryVM.fetchTracks(for: artist)
+                                        if let first = tracks.first {
+                                            playbackVM.play(track: first, queue: tracks, startIndex: 0)
+                                        }
+                                    }
+                                    Button("Shuffle Play") {
+                                        let tracks = libraryVM.fetchTracks(for: artist)
+                                        playbackVM.playShuffled(tracks: tracks)
+                                    }
+                                    Divider()
+                                    Button("Play Next") {
+                                        let tracks = libraryVM.fetchTracks(for: artist)
+                                        for track in tracks.reversed() {
+                                            playbackVM.playNext(track)
+                                        }
+                                    }
+                                    Button("Add to Queue") {
+                                        let tracks = libraryVM.fetchTracks(for: artist)
+                                        for track in tracks {
+                                            playbackVM.enqueue(track)
+                                        }
+                                    }
+                                    Divider()
+                                    Button {
+                                        LibraryFinderHelper.revealFirstTrack(forArtistId: artist.id)
+                                    } label: {
+                                        Label("Show in Finder", systemImage: "folder")
+                                    }
+                                }
                             }
                         }
                     }
@@ -124,6 +155,13 @@ struct SearchView: View {
                                     withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
                                         heroState.selectedAlbum = album
                                     }
+                                }
+                                .contextMenu {
+                                    AlbumContextMenu(
+                                        album: album,
+                                        libraryVM: libraryVM,
+                                        playbackVM: playbackVM
+                                    )
                                 }
                             }
                         }
@@ -158,6 +196,12 @@ struct SearchView: View {
                                     Button("Shuffle Play") {
                                         let tracks = playlistManager.fetchTracks(forPlaylistId: playlist.id)
                                         playbackVM.playShuffled(tracks: tracks)
+                                    }
+                                    Divider()
+                                    Button {
+                                        LibraryFinderHelper.revealFirstTrack(forPlaylistId: playlist.id)
+                                    } label: {
+                                        Label("Show in Finder", systemImage: "folder")
                                     }
                                 }
                             }
@@ -206,6 +250,12 @@ struct SearchView: View {
                                                 }
                                             }
                                         }
+                                    }
+                                    Divider()
+                                    Button {
+                                        PlaybackViewModel.showInFinder(path: track.filePath)
+                                    } label: {
+                                        Label("Show in Finder", systemImage: "folder")
                                     }
                                 }
                             }
@@ -389,6 +439,12 @@ private struct SearchSongRow: View {
             Spacer()
 
             HStack(spacing: 5) {
+                if MultichannelBadgeHelper.isMultichannel(track) {
+                    DolbyInlineIcon(
+                        height: 7.5,
+                        color: isActive ? accentColor : .primary.opacity(0.68)
+                    )
+                }
                 if isHiRes {
                     miniBadge("Hi-Res", color: Color(red: 0.9, green: 0.75, blue: 0.2))
                 }

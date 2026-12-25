@@ -505,6 +505,17 @@ private struct SidebarOutputStatusCard: View {
     @State private var isHogMode: Bool = false
     @State private var eqEnabled: Bool = false
     @State private var crossfeedEnabled: Bool = false
+    @State private var isSpatialActive: Bool = false
+    @State private var isAppleAtmosActive: Bool = false
+    @State private var currentTrackChannels: Int = 0
+
+    private var isEQDisabledForSpatial: Bool {
+        isSpatialActive || isAppleAtmosActive || currentTrackChannels > 2
+    }
+
+    private var isEQBypassedBySpatial: Bool {
+        isEQDisabledForSpatial && (eqEnabled || crossfeedEnabled)
+    }
 
     private var rateBadgeText: String {
         let activeHz = sampleRate > 0 ? Double(sampleRate) : hardwareSampleRate
@@ -518,7 +529,10 @@ private struct SidebarOutputStatusCard: View {
     }
 
     private var activeModePill: (title: String, color: Color) {
-        if eqEnabled || crossfeedEnabled {
+        if isEQBypassedBySpatial {
+            return ("EQ Bypassed", .secondary)
+        }
+        if !isEQDisabledForSpatial && (eqEnabled || crossfeedEnabled) {
             return ("EQ", colorScheme == .light ? Color(red: 0.09, green: 0.39, blue: 0.85) : .blue)
         }
         let bitPerfectColor = ThemePalette.accentHighlightPurple(for: colorScheme)
@@ -570,11 +584,14 @@ private struct SidebarOutputStatusCard: View {
                         Text(activeModePill.title)
                             .font(.system(size: 9.5, weight: .bold, design: .rounded))
                             .foregroundStyle(activeModePill.color)
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(activeModePill.color.opacity(0.14), in: Capsule())
                     .overlay(Capsule().stroke(activeModePill.color.opacity(0.35), lineWidth: 0.75))
+                    .grayscale(isEQBypassedBySpatial ? 1.0 : 0.0)
+                    .opacity(isEQBypassedBySpatial ? 0.68 : 1.0)
                 }
             }
             .padding(.horizontal, 10)
@@ -609,6 +626,9 @@ private struct SidebarOutputStatusCard: View {
         .onReceive(playbackVM.$isHogMode) { isHogMode = $0 }
         .onReceive(playbackVM.$eqEnabled) { eqEnabled = $0 }
         .onReceive(playbackVM.$crossfeedEnabled) { crossfeedEnabled = $0 }
+        .onReceive(playbackVM.$isSpatialActive) { isSpatialActive = $0 }
+        .onReceive(playbackVM.$isAppleAtmosActive) { isAppleAtmosActive = $0 }
+        .onReceive(playbackVM.$currentTrack) { currentTrackChannels = $0?.channels ?? 0 }
         .onReceive(NotificationCenter.default.publisher(for: .audioDeviceDidChange)) { _ in
             syncSnapshot()
         }
@@ -626,6 +646,9 @@ private struct SidebarOutputStatusCard: View {
         isHogMode = playbackVM.isHogMode
         eqEnabled = playbackVM.eqEnabled
         crossfeedEnabled = playbackVM.crossfeedEnabled
+        isSpatialActive = playbackVM.isSpatialActive
+        isAppleAtmosActive = playbackVM.isAppleAtmosActive
+        currentTrackChannels = playbackVM.currentTrack?.channels ?? 0
     }
 }
 

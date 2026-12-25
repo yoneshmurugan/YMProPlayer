@@ -24,6 +24,10 @@ struct EQModalView: View {
     @State private var customPresetCategory: EQPresetCategory = .headphone
     @State private var importErrorMessage: String? = nil
 
+    private var isDisabledForSpatial: Bool {
+        playbackVM.isEQDisabledForSpatial
+    }
+
     private var filteredPresets: [EQPreset] {
         let matches = presetStore.searchPresets(query: searchQuery, category: selectedCategory)
         if showCustomOnly {
@@ -39,9 +43,18 @@ struct EQModalView: View {
             Divider()
                 .opacity(0.4)
 
+            if isDisabledForSpatial {
+                spatialBypassBanner
+                Divider()
+                    .opacity(0.4)
+            }
+
             HStack(spacing: 0) {
                 presetBrowserSidebar
                     .frame(width: 280)
+                    .disabled(isDisabledForSpatial)
+                    .opacity(isDisabledForSpatial ? 0.45 : 1.0)
+                    .grayscale(isDisabledForSpatial ? 1.0 : 0.0)
 
                 Divider()
                     .opacity(0.4)
@@ -54,6 +67,21 @@ struct EQModalView: View {
         .background(.ultraThinMaterial)
     }
 
+    private var spatialBypassBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "waveform.slash")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text("EQ is bypassed during Spatial / Multichannel playback.")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.06))
+    }
+
     // MARK: - Top Header
 
     private var topHeaderBar: some View {
@@ -61,14 +89,21 @@ struct EQModalView: View {
             HStack(spacing: 10) {
                 Image(systemName: "slider.vertical.3")
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(isDisabledForSpatial ? Color.secondary : Color.accentColor)
                     .frame(width: 32, height: 32)
-                    .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(
+                        (isDisabledForSpatial ? Color.secondary : Color.accentColor).opacity(0.15),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Equalizer Studio")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
-                    Text("Active: \(playbackVM.activeEQPresetName)")
+                    Text(
+                        isDisabledForSpatial
+                            ? "Active: \(playbackVM.activeEQPresetName) · Bypassed"
+                            : "Active: \(playbackVM.activeEQPresetName)"
+                    )
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -77,39 +112,44 @@ struct EQModalView: View {
 
             Spacer()
 
-            // Master EQ Toggle
-            HStack(spacing: 6) {
-                Text("EQ")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(playbackVM.eqEnabled ? .primary : .secondary)
-                Toggle("", isOn: $playbackVM.eqEnabled)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05), in: Capsule())
+            HStack(spacing: 14) {
+                // Master EQ Toggle
+                HStack(spacing: 6) {
+                    Text("EQ")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(playbackVM.eqEnabled ? .primary : .secondary)
+                    Toggle("", isOn: $playbackVM.eqEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.05), in: Capsule())
 
-            // Bauer Crossfeed Toggle
-            HStack(spacing: 6) {
-                Text("Crossfeed")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(playbackVM.crossfeedEnabled ? .primary : .secondary)
-                Toggle("", isOn: $playbackVM.crossfeedEnabled)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05), in: Capsule())
+                // Bauer Crossfeed Toggle
+                HStack(spacing: 6) {
+                    Text("Crossfeed")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(playbackVM.crossfeedEnabled ? .primary : .secondary)
+                    Toggle("", isOn: $playbackVM.crossfeedEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.05), in: Capsule())
 
-            Button("Reset Flat") {
-                playbackVM.resetEQToFlat()
+                Button("Reset Flat") {
+                    playbackVM.resetEQToFlat()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .disabled(isDisabledForSpatial)
+            .opacity(isDisabledForSpatial ? 0.45 : 1.0)
+            .grayscale(isDisabledForSpatial ? 1.0 : 0.0)
 
             Button(action: { dismiss() }) {
                 Image(systemName: "xmark.circle.fill")
@@ -366,14 +406,16 @@ struct EQModalView: View {
     // MARK: - Right Main Pane: Response Curve + Preamp + 10 Band Sliders
 
     private var eqStudioMainPane: some View {
-        VStack(spacing: 12) {
+        let eqControlsActive = playbackVM.eqEnabled && !isDisabledForSpatial
+
+        return VStack(spacing: 12) {
             outputEQLockBar
 
             // Live Response Curve Graph
             EQResponseCurveView(
                 gains: normalizedGains,
                 preampDB: playbackVM.eqPreampDB,
-                isEnabled: playbackVM.eqEnabled
+                isEnabled: eqControlsActive
             )
             .frame(height: 140)
             .padding(12)
@@ -382,6 +424,9 @@ struct EQModalView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(Color.primary.opacity(0.08), lineWidth: 1)
             )
+            .disabled(isDisabledForSpatial)
+            .opacity(isDisabledForSpatial ? 0.45 : 1.0)
+            .grayscale(isDisabledForSpatial ? 1.0 : 0.0)
 
             // Preamp Strip + 10-Band Vertical Sliders
             HStack(spacing: 14) {
@@ -396,10 +441,20 @@ struct EQModalView: View {
             .frame(maxHeight: .infinity)
             .padding(14)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .disabled(isDisabledForSpatial)
+            .opacity(isDisabledForSpatial ? 0.45 : 1.0)
+            .grayscale(isDisabledForSpatial ? 1.0 : 0.0)
 
             // Footer notice
             HStack(spacing: 8) {
-                if playbackVM.eqEnabled || playbackVM.crossfeedEnabled {
+                if isDisabledForSpatial {
+                    Image(systemName: "waveform.slash")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text("EQ & Crossfeed are bypassed during Spatial / Multichannel playback.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else if playbackVM.eqEnabled || playbackVM.crossfeedEnabled {
                     Image(systemName: "waveform.badge.magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.blue)
@@ -417,7 +472,7 @@ struct EQModalView: View {
 
                 Spacer()
 
-                if playbackVM.eqEnabled {
+                if eqControlsActive {
                     let peakGain = (normalizedGains.max() ?? 0.0) + playbackVM.eqPreampDB
                     Text(String(format: "Peak Headroom: %+.1f dB", peakGain))
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -513,7 +568,7 @@ struct EQModalView: View {
                     set: { playbackVM.eqPreampDB = max(-15.0, min(6.0, ($0 * 10).rounded() / 10)) }
                 ),
                 range: -15.0...6.0,
-                isEnabled: playbackVM.eqEnabled,
+                isEnabled: playbackVM.eqEnabled && !isDisabledForSpatial,
                 accentColor: .purple,
                 onDoubleClickReset: { playbackVM.eqPreampDB = 0.0 }
             )
@@ -526,7 +581,7 @@ struct EQModalView: View {
             .controlSize(.mini)
             .lineLimit(1)
             .frame(height: SliderColumnMetrics.footerHeight)
-            .disabled(!playbackVM.eqEnabled)
+            .disabled(!playbackVM.eqEnabled || isDisabledForSpatial)
             .help("Set preamp to prevent clipping on boosted bands")
         }
         .opacity(playbackVM.eqEnabled ? 1.0 : 0.55)
@@ -567,7 +622,7 @@ struct EQModalView: View {
                             }
                         ),
                         range: -12.0...12.0,
-                        isEnabled: playbackVM.eqEnabled,
+                        isEnabled: playbackVM.eqEnabled && !isDisabledForSpatial,
                         accentColor: .accentColor,
                         onDoubleClickReset: {
                             var copy = normalizedGains

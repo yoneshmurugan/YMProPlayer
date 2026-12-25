@@ -38,6 +38,16 @@ enum RepeatMode: String, CaseIterable {
     }
 }
 
+enum InspectorPanelTab: String, Equatable {
+    case queue
+    case lyrics
+}
+
+struct ListenNowQuickPicksCache {
+    var tracks: [TrackViewModel] = []
+    var totalTrackCount: Int = 0
+}
+
 struct QueueItem: Identifiable, Equatable {
     let id: UUID
     let track: TrackViewModel
@@ -81,9 +91,18 @@ final class PlaybackViewModel: ObservableObject {
     @Published var currentBitDepth: Int     = 0
     @Published var currentTrack: TrackViewModel? {
         didSet {
-            handleCurrentTrackChangeForWaveform(newPath: currentTrack?.filePath)
+            if currentTrack?.filePath != oldValue?.filePath {
+                waveformTask?.cancel()
+                waveformTask = nil
+                if cachedWaveformPath != currentTrack?.filePath {
+                    cachedWaveformPath = nil
+                    cachedWaveformNormalizedPeaks = []
+                }
+            }
         }
     }
+    @Published var inspectorTab: InspectorPanelTab = .queue
+    var listenNowQuickPicksCache: ListenNowQuickPicksCache?
     @Published var queue: [QueueItem]       = []
     @Published var queueIndex: Int          = 0
     @Published var isShuffled: Bool         = false
@@ -395,6 +414,10 @@ final class PlaybackViewModel: ObservableObject {
         (currentTrack?.channels ?? 0) > 2 || isSpatialActive || isAppleAtmosActive
     }
 
+    var isEQDisabledForSpatial: Bool {
+        isSpatialActive || isAppleAtmosActive || (currentTrack?.channels ?? 0) > 2
+    }
+
     var spatialOutputTypeLabel: String {
         spatialEngine.detectedOutputTypeLabel
     }
@@ -496,6 +519,7 @@ final class PlaybackViewModel: ObservableObject {
     private let db: DatabasePool?
     private var gaplessTrackEnqueued: Bool = false
     private var enqueuedGaplessItemId: UUID?
+    private var nativeGaplessEnqueuedPath: String?
 
     var isGaplessEnqueued: Bool { gaplessTrackEnqueued }
     private var pollerCancellable: AnyCancellable?
@@ -596,6 +620,44 @@ final class PlaybackViewModel: ObservableObject {
             }
     }
 
+    // MARK: - Finder Helpers
+
+    static func showInFinder(path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let fm = FileManager.default
+        let fileURL = URL(fileURLWithPath: trimmed)
+        if fm.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        } else {
+            let parentURL = fileURL.deletingLastPathComponent()
+            if fm.fileExists(atPath: parentURL.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([parentURL])
+            }
+        }
+    }
+
+    static func showInFinder(paths: [String]) {
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var existingURLs: [URL] = []
+        var firstNonEmpty: String?
+        for rawPath in paths {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if firstNonEmpty == nil { firstNonEmpty = trimmed }
+            guard seen.insert(trimmed).inserted else { continue }
+            if fm.fileExists(atPath: trimmed) {
+                existingURLs.append(URL(fileURLWithPath: trimmed))
+            }
+        }
+        if !existingURLs.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(existingURLs)
+        } else if let fallback = firstNonEmpty {
+            showInFinder(path: fallback)
+        }
+    }
+
     // MARK: - Transport
 
     func play(track: TrackViewModel, queue: [TrackViewModel], startIndex: Int, context: PlaybackContext = .none) {
@@ -607,7 +669,32 @@ final class PlaybackViewModel: ObservableObject {
             return
         }
 
-        isShuffled = false
+        if isShuffled {
+            let matchesUnshuffled = !unshuffledQueue.isEmpty
+                && queue.count == unshuffledQueue.count
+                && zip(queue, unshuffledQueue).allSatisfy { $0.id == $1.track.id && $0.filePath == $1.track.filePath }
+            if matchesUnshuffled, unshuffledQueue.indices.contains(startIndex) {
+                let targetItemId = unshuffledQueue[startIndex].id
+                if let shuffledIdx = self.queue.firstIndex(where: { $0.id == targetItemId }) {
+                    startLoadingTrack(self.queue[shuffledIdx].track, at: shuffledIdx, context: context)
+                    return
+                }
+            }
+
+            let originalItems = queue.map { QueueItem(track: $0) }
+            unshuffledQueue = originalItems
+            let targetItem: QueueItem
+            var remaining = originalItems
+            if remaining.indices.contains(startIndex) {
+                targetItem = remaining.remove(at: startIndex)
+            } else {
+                targetItem = QueueItem(track: track)
+            }
+            let shuffledItems = [targetItem] + Self.fisherYatesShuffled(remaining)
+            playQueueItems(shuffledItems, startIndex: 0, context: context, trackOverride: track)
+            return
+        }
+
         unshuffledQueue = []
         let items = queue.map { QueueItem(track: $0) }
         playQueueItems(items, startIndex: startIndex, context: context, trackOverride: track)
@@ -643,16 +730,36 @@ final class PlaybackViewModel: ObservableObject {
     
     // MARK: - Queue Management
 
-    private static func fisherYatesShuffled<T>(_ items: [T]) -> [T] {
+    private static func fisherYatesShuffled<T: Identifiable>(_ items: [T]) -> [T] where T.ID: Equatable {
         var copy = items
         guard copy.count > 1 else { return copy }
-        for i in stride(from: copy.count - 1, through: 1, by: -1) {
-            let j = Int.random(in: 0...i)
-            if i != j {
-                copy.swapAt(i, j)
+        let originalIDs = copy.map(\.id)
+        var attempts = 0
+        repeat {
+            for i in stride(from: copy.count - 1, through: 1, by: -1) {
+                let j = Int.random(in: 0...i)
+                if i != j {
+                    copy.swapAt(i, j)
+                }
             }
+            attempts += 1
+        } while attempts < 4 && copy.map(\.id) == originalIDs
+        if copy.map(\.id) == originalIDs {
+            copy.swapAt(0, copy.count - 1)
         }
         return copy
+    }
+
+    private static func isFLACFile(_ path: String) -> Bool {
+        (path as NSString).pathExtension.lowercased() == "flac"
+    }
+
+    private func isGaplessEligible(currentPath: String, nextTrack: TrackViewModel) -> Bool {
+        Self.isFLACFile(currentPath)
+            && Self.isFLACFile(nextTrack.filePath)
+            && nextTrack.channels <= 2
+            && currentSampleRate > 0
+            && nextTrack.sampleRate == currentSampleRate
     }
 
     private func nextGaplessTargetIndex() -> Int? {
@@ -666,32 +773,87 @@ final class PlaybackViewModel: ObservableObject {
         return nil
     }
 
-    private func tryEnqueueNextGaplessTrack() {
-        guard !isSpatialActive && !isAppleAtmosActive else { return }
-        guard let targetIndex = nextGaplessTargetIndex() else { return }
+    @discardableResult
+    private func tryEnqueueNextGaplessTrack() -> Bool {
+        guard !isSpatialActive && !isAppleAtmosActive,
+              let currentPath = currentTrack?.filePath,
+              let targetIndex = nextGaplessTargetIndex() else {
+            return false
+        }
         let nextItem = queue[targetIndex]
-        // Multichannel tracks must transition through SpatialAudioEngine, not stereo gapless
-        guard nextItem.track.channels <= 2 else { return }
-        // Gapless requires same sample rate for true seamlessness
-        if nextItem.track.sampleRate == currentSampleRate {
-            halEngine.enqueueNextTrack(filePath: nextItem.track.filePath)
-            gaplessTrackEnqueued = true
-            enqueuedGaplessItemId = nextItem.id
+        // Multichannel tracks must transition through SpatialAudioEngine, not stereo gapless.
+        // CoreAudioHALEngine only supports seamless gapless transitions for matching-SR FLAC -> FLAC.
+        guard isGaplessEligible(currentPath: currentPath, nextTrack: nextItem.track) else {
+            return false
+        }
+        halEngine.enqueueNextTrack(filePath: nextItem.track.filePath)
+        gaplessTrackEnqueued = true
+        enqueuedGaplessItemId = nextItem.id
+        if halEngine.isPlayingValue && halEngine.totalFramesValue > 0 {
+            nativeGaplessEnqueuedPath = nextItem.track.filePath
+        }
+        return true
+    }
+
+    private func invalidateNativeGaplessEnqueue(resumeFrameOverride: UInt64? = nil) {
+        let hadNative = nativeGaplessEnqueuedPath != nil
+        gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
+        nativeGaplessEnqueuedPath = nil
+        guard hadNative,
+              !isSpatialActive,
+              !isAppleAtmosActive,
+              !isScrubbing,
+              let track = currentTrack else {
+            return
+        }
+        let targetFrame = resumeFrameOverride ?? halEngine.currentFrameValue
+        let sourceSR = UInt32(max(0, currentSampleRate))
+        let shouldAutoPlay = isPlaying
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = Task {
+            await self.loadAndPlay(
+                track: track,
+                resumeAtFrame: targetFrame,
+                sourceSampleRate: sourceSR,
+                autoPlay: shouldAutoPlay
+            )
         }
     }
 
     private func refreshGaplessScheduling() {
+        let hadNative = nativeGaplessEnqueuedPath != nil
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
-        guard isPlaying,
-              !isSpatialActive,
-              !isAppleAtmosActive,
-              !isScrubbing,
-              UserDefaults.standard.bool(forKey: "isGaplessEnabled"),
-              playbackProgress > 0.95 else {
+
+        let canScheduleNew = isPlaying
+            && !isSpatialActive
+            && !isAppleAtmosActive
+            && !isScrubbing
+            && UserDefaults.standard.bool(forKey: "isGaplessEnabled")
+            && playbackProgress > 0.95
+
+        if canScheduleNew && tryEnqueueNextGaplessTrack() {
             return
         }
-        tryEnqueueNextGaplessTrack()
+
+        if hadNative {
+            if repeatMode == .one,
+               isPlaying,
+               !isSpatialActive,
+               !isAppleAtmosActive,
+               let current = currentTrack,
+               Self.isFLACFile(current.filePath),
+               queue.indices.contains(queueIndex) {
+                halEngine.enqueueNextTrack(filePath: current.filePath)
+                gaplessTrackEnqueued = true
+                enqueuedGaplessItemId = queue[queueIndex].id
+                nativeGaplessEnqueuedPath = current.filePath
+                return
+            }
+            invalidateNativeGaplessEnqueue()
+        }
     }
 
     private func stopSpatialEngineIfNeeded() {
@@ -952,6 +1114,7 @@ final class PlaybackViewModel: ObservableObject {
                     isBuffering = false
                     gaplessTrackEnqueued = false
                     enqueuedGaplessItemId = nil
+                    nativeGaplessEnqueuedPath = nil
                     pendingResumeFrame = nil
                     pendingResumeSampleRate = 0
                     needsDeviceReloadOnResume = true
@@ -975,6 +1138,7 @@ final class PlaybackViewModel: ObservableObject {
                 isBuffering = false
                 gaplessTrackEnqueued = false
                 enqueuedGaplessItemId = nil
+                nativeGaplessEnqueuedPath = nil
                 pendingResumeFrame = nil
                 pendingResumeSampleRate = 0
                 needsDeviceReloadOnResume = false
@@ -1001,6 +1165,7 @@ final class PlaybackViewModel: ObservableObject {
         needsDeviceReloadOnResume = false
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
+        nativeGaplessEnqueuedPath = nil
         stopSpatialEngineIfNeeded()
         halEngine.stopAndResetForClearQueue()
         isPlaying = false
@@ -1126,6 +1291,30 @@ final class PlaybackViewModel: ObservableObject {
         clearQueue()
     }
 
+    private func stopAtEndOfQueue() {
+        gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
+        nativeGaplessEnqueuedPath = nil
+        isPlaying = false
+        isBuffering = false
+        if isAppleAtmosActive {
+            atmosEngine.pause()
+            atmosEngine.seek(to: 0)
+        } else if isSpatialActive {
+            spatialEngine.pause()
+            _ = spatialEngine.seek(to: 0)
+        } else {
+            AEC_SetIsPlaying(halEngine.context, false)
+            AEC_SetCurrentFrame(halEngine.context, 0)
+            pendingResumeFrame = 0
+            pendingResumeSampleRate = 0
+            needsDeviceReloadOnResume = true
+        }
+        playbackProgress = 0.0
+        currentTimeString = "0:00"
+        updateNowPlayingInfo()
+    }
+
     func skipNext() {
         guard !queue.isEmpty else { return }
         let nextIndex = queueIndex + 1
@@ -1134,7 +1323,11 @@ final class PlaybackViewModel: ObservableObject {
         } else if repeatMode == .all {
             startLoadingTrack(queue[0].track, at: 0, context: currentContext)
         } else {
+            let generationBefore = loadGeneration
             onQueueEnded?()
+            if loadGeneration == generationBefore {
+                stopAtEndOfQueue()
+            }
         }
     }
 
@@ -1159,6 +1352,8 @@ final class PlaybackViewModel: ObservableObject {
 
     func seek(to fraction: Double) {
         let clamped = max(0.0, min(1.0, fraction))
+        gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
         if isAppleAtmosActive {
             let dur = atmosEngine.durationSeconds > 0 ? atmosEngine.durationSeconds : (currentTrack?.duration ?? 0.0)
             atmosEngine.seek(to: clamped * dur)
@@ -1169,6 +1364,16 @@ final class PlaybackViewModel: ObservableObject {
         } else {
             let total  = halEngine.totalFramesValue
             let target = UInt64(clamped * Double(total))
+            if needsDeviceReloadOnResume {
+                pendingResumeFrame = target
+                let sr = max(1, activeSampleRateValue)
+                playbackProgress = clamped
+                currentTimeString = formatTime(Double(target) / Double(sr))
+            }
+            if !isScrubbing && nativeGaplessEnqueuedPath != nil {
+                invalidateNativeGaplessEnqueue(resumeFrameOverride: target)
+                return
+            }
             halEngine.seek(to: target)
             AEC_SetCurrentFrame(halEngine.context, target)
         }
@@ -1434,6 +1639,7 @@ final class PlaybackViewModel: ObservableObject {
         currentBitDepth      = track.bitDepth
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
+        nativeGaplessEnqueuedPath = nil
 
         // CRITICAL: Perform synchronous file I/O and bookmark resolution on a background thread
         // to prevent locking up the main thread (beachballing) on slow network/cloud drives.
@@ -1517,7 +1723,7 @@ final class PlaybackViewModel: ObservableObject {
                     if grantedURL.startAccessingSecurityScopedResource() {
                         securityScopedURL = grantedURL
                         NSLog("[ytsplayer] Security scope granted after user approval: \(grantedURL.path)")
-                        if cachedWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty {
+                        if cachedWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty && waveformTask == nil {
                             cachedWaveformPath = nil
                             handleCurrentTrackChangeForWaveform(newPath: effectivePath)
                         }
@@ -2056,13 +2262,22 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func handleTrackCompletion() {
+        gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
+        nativeGaplessEnqueuedPath = nil
         isPlaying = false
         if repeatMode == .one,
            let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
             let targetIndex = queue.indices.contains(queueIndex) ? queueIndex : 0
             startLoadingTrack(track, at: targetIndex, context: currentContext)
+        } else if queue.isEmpty {
+            stopAtEndOfQueue()
         } else {
+            let generationBefore = loadGeneration
             skipNext()
+            if loadGeneration == generationBefore {
+                stopAtEndOfQueue()
+            }
         }
     }
 
@@ -2159,6 +2374,7 @@ final class PlaybackViewModel: ObservableObject {
                 gaplessTrackEnqueued = false
                 let enqueuedId = enqueuedGaplessItemId
                 enqueuedGaplessItemId = nil
+                nativeGaplessEnqueuedPath = nil
                 let targetIndex: Int? = {
                     if let enqueuedId, let idx = queue.firstIndex(where: { $0.id == enqueuedId }) {
                         return idx
@@ -2167,11 +2383,18 @@ final class PlaybackViewModel: ObservableObject {
                 }()
                 if let targetIndex, queue.indices.contains(targetIndex) {
                     queueIndex = targetIndex
-                    currentTrack = queue[targetIndex].track
+                    let nextTrack = queue[targetIndex].track
+                    currentTrack = nextTrack
+                    let engineSR = Int(halEngine.context.pointee.sampleRate)
+                    let engineBD = Int(halEngine.context.pointee.bitDepth)
+                    if engineSR > 0 { currentSampleRate = engineSR }
+                    else if nextTrack.sampleRate > 0 { currentSampleRate = nextTrack.sampleRate }
+                    if engineBD > 0 { currentBitDepth = engineBD }
+                    else if nextTrack.bitDepth > 0 { currentBitDepth = nextTrack.bitDepth }
                     // Trigger UI updates
                     updateNowPlayingInfo()
-                    if queue[targetIndex].track.id > 0 {
-                        onTrackPlayed?(queue[targetIndex].track.id)
+                    if nextTrack.id > 0 {
+                        onTrackPlayed?(nextTrack.id)
                     }
                 }
             }

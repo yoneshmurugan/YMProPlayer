@@ -126,6 +126,13 @@ struct ExpandableFolderRow: View {
                 }
             }
         }
+        .contextMenu {
+            Button {
+                PlaybackViewModel.showInFinder(path: node.id.path)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        }
     }
 }
 
@@ -550,10 +557,25 @@ struct TracksView: View {
                 .lineLimit(1)
 
             if MultichannelBadgeHelper.isMultichannel(track) {
-                DolbyInlineIcon(
-                    height: 8,
-                    color: currentTrackId == track.id ? Color.purple : Color.primary.opacity(0.6)
-                )
+                let ext = track.sortType
+                HStack(spacing: 4) {
+                    DolbyInlineIcon(
+                        height: 8,
+                        color: currentTrackId == track.id ? Color.purple : Color.primary.opacity(0.6)
+                    )
+                    if !ext.isEmpty {
+                        Text(ext)
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .tracking(0.3)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1.5)
+                            .foregroundStyle(.secondary)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
+                    }
+                }
             }
 
             if track.isFavorite {
@@ -613,14 +635,17 @@ struct TracksView: View {
             }
         }
         Divider()
-        Button("Show in Finder") {
-            let urls = items.compactMap { id -> URL? in
-                guard let track = allTracks.first(where: { $0.id == id }) else { return nil }
-                return URL(fileURLWithPath: track.filePath)
+        Button {
+            let paths = items.compactMap { id -> String? in
+                allTracks.first(where: { $0.id == id })?.filePath
             }
-            if !urls.isEmpty {
-                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            if paths.count == 1, let single = paths.first {
+                PlaybackViewModel.showInFinder(path: single)
+            } else if !paths.isEmpty {
+                PlaybackViewModel.showInFinder(paths: paths)
             }
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
         }
         Divider()
         Button("Play Next") {
@@ -826,10 +851,25 @@ struct TrackRow: View, Equatable {
                         .foregroundStyle(isPlaying ? Color.purple : Color.white)
                         .lineLimit(1)
                     if MultichannelBadgeHelper.isMultichannel(track) {
-                        DolbyInlineIcon(
-                            height: 8,
-                            color: isPlaying ? Color.purple : Color.white.opacity(0.65)
-                        )
+                        let ext = track.sortType
+                        HStack(spacing: 4) {
+                            DolbyInlineIcon(
+                                height: 8,
+                                color: isPlaying ? Color.purple : Color.white.opacity(0.65)
+                            )
+                            if !ext.isEmpty {
+                                Text(ext)
+                                    .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                    .tracking(0.3)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1.5)
+                                    .foregroundStyle(.secondary)
+                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                    .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
+                            }
+                        }
                     }
                 }
             }
@@ -991,6 +1031,21 @@ struct TrackRow: View, Equatable {
                         }
                     }
                 }
+            }
+            Divider()
+            Button {
+                if selectedTracks.contains(track.id) && selectedTracks.count > 1 {
+                    let paths = LibraryFinderHelper.trackPaths(forTrackIds: Array(selectedTracks))
+                    if paths.count == 1, let single = paths.first {
+                        PlaybackViewModel.showInFinder(path: single)
+                    } else if !paths.isEmpty {
+                        PlaybackViewModel.showInFinder(paths: paths)
+                    }
+                } else {
+                    PlaybackViewModel.showInFinder(path: track.filePath)
+                }
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
             }
         }
     }

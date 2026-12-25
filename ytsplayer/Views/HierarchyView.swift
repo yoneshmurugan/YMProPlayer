@@ -478,11 +478,15 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
             }
 
             Divider()
-            Button("Show in Finder") {
-                let urls = activeItems.map { URL(fileURLWithPath: $0.url.path) }
-                if !urls.isEmpty {
-                    NSWorkspace.shared.activateFileViewerSelecting(urls)
+            Button {
+                let paths = activeItems.map(\.url.path)
+                if paths.count == 1, let single = paths.first {
+                    PlaybackViewModel.showInFinder(path: single)
+                } else if !paths.isEmpty {
+                    PlaybackViewModel.showInFinder(paths: paths)
                 }
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
             }
         }
     }

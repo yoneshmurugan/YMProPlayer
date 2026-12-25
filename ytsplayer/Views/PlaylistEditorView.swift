@@ -9,6 +9,7 @@ struct PlaylistEditorView: View {
     @EnvironmentObject var playbackVM: PlaybackViewModel
     
     @Environment(\.dismiss) var dismiss
+    @Environment(\.openWindow) var openWindow
     
     @State private var playlistName: String = ""
     @State private var originalPlaylistName: String = ""
@@ -61,6 +62,15 @@ struct PlaylistEditorView: View {
                 .frame(width: 140, height: 140)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .shadow(color: .black.opacity(0.4), radius: 16, y: 8)
+                .contextMenu {
+                    if let firstPath = tracks.first?.filePath {
+                        Button {
+                            PlaybackViewModel.showInFinder(path: firstPath)
+                        } label: {
+                            Label("Show in Finder", systemImage: "folder")
+                        }
+                    }
+                }
                 
                 VStack(alignment: .leading, spacing: 12) {
                     Text(isSmartPlaylist ? "SMART PLAYLIST" : "PLAYLIST")
@@ -391,7 +401,39 @@ struct PlaylistEditorView: View {
         }
         .onDrop(of: [.plainText], delegate: PlaylistDropDelegate(item: track, items: $tracks, canReorder: canModifyTracks, draggedItem: $draggedItem, isSearchActive: !searchQuery.isEmpty))
         .contextMenu {
+            Button("Play Next") {
+                playbackVM.playNext(track)
+            }
+            Button("Add to Queue") {
+                playbackVM.enqueue(track)
+            }
+            Divider()
+            Menu("Add to Playlist") {
+                Button("New Playlist...") {
+                    if let id = playlistManager.createPlaylist(name: "New Playlist") {
+                        playlistManager.addTracks(to: id, trackIds: [track.id])
+                        openWindow(id: "PlaylistEditor", value: id)
+                    }
+                }
+                let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+                if !editablePlaylists.isEmpty {
+                    Divider()
+                    ForEach(editablePlaylists) { playlist in
+                        Button(playlist.name) {
+                            playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
+                            openWindow(id: "PlaylistEditor", value: playlist.id)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button {
+                PlaybackViewModel.showInFinder(path: track.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
             if canModifyTracks {
+                Divider()
                 Button("Remove from Playlist", role: .destructive) {
                     removeTrack(track)
                 }

@@ -16,6 +16,7 @@ final class PlaybackDefaultsTests: XCTestCase {
         "outputDeviceUID",
         "outputDeviceID",
         "repeatMode",
+        "isGaplessEnabled",
         "perOutputEQLockEnabled",
         "perOutputEQProfilesJSON",
         "dspEqGains",
@@ -478,16 +479,369 @@ final class PlaybackDefaultsTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
     }
 
-    private static func makeTestTracks(count: Int) -> [TrackViewModel] {
+    @MainActor
+    func testShuffleAvoidsIdentityOrderOnSmallQueuesAndPlayPreservesShuffle() {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        // toggleShuffle() on 3 tracks keeps active at index 0 and changes order of remaining 2 tracks
+        let threeTracks = Self.makeTestTracks(count: 3)
+        vm.play(track: threeTracks[0], queue: threeTracks, startIndex: 0)
+        vm.toggleShuffle()
+
+        XCTAssertTrue(vm.isShuffled)
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.queue.first?.track.id, threeTracks[0].id)
+        XCTAssertNotEqual(vm.queue.map(\.track.id), threeTracks.map(\.id), "Shuffle on 3 tracks must avoid returning identical order")
+        XCTAssertEqual(vm.unshuffledQueue.map(\.track.id), threeTracks.map(\.id))
+
+        // play(track:queue:startIndex:) from the same unshuffled list preserves shuffle and jumps to matching shuffled item
+        let savedShuffledIDs = vm.queue.map(\.id)
+        let targetTrack = threeTracks[2]
+        let expectedItemId = vm.unshuffledQueue[2].id
+        vm.play(track: targetTrack, queue: threeTracks, startIndex: 2)
+
+        XCTAssertTrue(vm.isShuffled, "Playing a track from the current unshuffled list must preserve shuffle")
+        XCTAssertEqual(vm.queue.map(\.id), savedShuffledIDs, "Shuffled queue order must remain unchanged when jumping inside same list")
+        XCTAssertEqual(vm.queue[vm.queueIndex].id, expectedItemId)
+
+        // play(track:queue:startIndex:) with a new queue while shuffled preserves shuffle, puts clicked track at index 0
+        let newTracks = Self.makeTestTracks(count: 5, idOffset: 100)
+        vm.play(track: newTracks[3], queue: newTracks, startIndex: 3)
+
+        XCTAssertTrue(vm.isShuffled, "Playing a new list while shuffled must keep shuffle enabled")
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.queue.first?.track.id, newTracks[3].id)
+        XCTAssertEqual(vm.unshuffledQueue.map(\.track.id), newTracks.map(\.id))
+        XCTAssertNotEqual(
+            vm.queue.dropFirst().map(\.track.id),
+            newTracks.filter { $0.id != newTracks[3].id }.map(\.id),
+            "Remaining tracks in new shuffled queue must avoid identity order"
+        )
+
+        // playShuffled() on 2 tracks avoids identity order
+        let twoTracks = Self.makeTestTracks(count: 2, idOffset: 200)
+        vm.playShuffled(tracks: twoTracks)
+
+        XCTAssertTrue(vm.isShuffled)
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.unshuffledQueue.map(\.track.id), twoTracks.map(\.id))
+        XCTAssertNotEqual(vm.queue.map(\.track.id), twoTracks.map(\.id), "playShuffled() on 2 tracks must visibly change order")
+    }
+
+    @MainActor
+    func testPlayNextInsertsAfterActiveAndSyncsUnshuffledQueue() {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 3)
+        let injected1 = Self.makeTestTracks(count: 1, idOffset: 50)[0]
+        let injected2 = Self.makeTestTracks(count: 1, idOffset: 60)[0]
+
+        // playNext on empty queue starts with that track
+        vm.playNext(tracks[0])
+        XCTAssertEqual(vm.queue.map(\.track.id), [tracks[0].id])
+        XCTAssertEqual(vm.queueIndex, 0)
+
+        // Replace with 3-track queue and insert after active index 1
+        vm.play(track: tracks[1], queue: tracks, startIndex: 1)
+        vm.playNext(injected1)
+        XCTAssertEqual(vm.queue.map(\.track.id), [tracks[0].id, tracks[1].id, injected1.id, tracks[2].id])
+        XCTAssertEqual(vm.queueIndex, 1)
+
+        // While shuffled, playNext inserts right after active item in both queue and unshuffledQueue
+        vm.toggleShuffle()
+        let activeItemId = vm.queue[vm.queueIndex].id
+        vm.playNext(injected2)
+
+        XCTAssertEqual(vm.queue[vm.queueIndex + 1].track.id, injected2.id)
+        if let unshuffledActiveIdx = vm.unshuffledQueue.firstIndex(where: { $0.id == activeItemId }) {
+            XCTAssertEqual(vm.unshuffledQueue[unshuffledActiveIdx + 1].track.id, injected2.id)
+        } else {
+            XCTFail("Active item must exist in unshuffledQueue")
+        }
+    }
+
+    @MainActor
+    func testSingleTrackRepeatModesAndEndOfQueueStopsCleanly() async throws {
+        UserDefaults.standard.removeObject(forKey: "repeatMode")
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let single = Self.makeTestTracks(count: 1)
+        vm.play(track: single[0], queue: single, startIndex: 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        var queueEndedCount = 0
+        vm.onQueueEnded = { queueEndedCount += 1 }
+
+        // .off EOF stops cleanly, clears AEC_GetIsPlaying (no 15Hz EOF loop), resets progress to 0
+        vm.repeatMode = .off
+        vm.currentTrack = single[0]
+        vm.isPlaying = true
+        AEC_SetIsPlaying(engine.context, true)
+        AEC_SetTotalFrames(engine.context, 44_100 * 10)
+        AEC_SetCurrentFrame(engine.context, 44_100 * 10)
+
+        vm.syncFromEngine()
+
+        XCTAssertEqual(queueEndedCount, 1)
+        XCTAssertFalse(vm.isPlaying)
+        XCTAssertFalse(AEC_GetIsPlaying(engine.context), "stopAtEndOfQueue must clear C engine isPlaying flag")
+        XCTAssertEqual(vm.playbackProgress, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(vm.currentTimeString, "0:00")
+        XCTAssertEqual(AEC_GetCurrentFrame(engine.context), 0)
+
+        // Subsequent poll must not re-fire EOF / onQueueEnded
+        vm.syncFromEngine()
+        XCTAssertEqual(queueEndedCount, 1)
+
+        // .all on single track wraps to index 0 without invoking onQueueEnded
+        vm.repeatMode = .all
+        vm.skipNext()
+        XCTAssertEqual(queueEndedCount, 1)
+        XCTAssertEqual(vm.queueIndex, 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        vm.skipPrevious()
+        XCTAssertEqual(queueEndedCount, 1)
+        XCTAssertEqual(vm.queueIndex, 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // .one on single track reloads index 0 on EOF without invoking onQueueEnded
+        vm.repeatMode = .one
+        vm.currentTrack = single[0]
+        vm.isPlaying = true
+        AEC_SetTotalFrames(engine.context, 44_100 * 10)
+        AEC_SetCurrentFrame(engine.context, 44_100 * 10)
+
+        vm.syncFromEngine()
+
+        XCTAssertEqual(queueEndedCount, 1)
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.currentTrack?.id, single[0].id)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // .off skipPrevious at index 0 with elapsed <= 3s restarts track at 0 instead of wrapping
+        vm.repeatMode = .off
+        vm.currentSampleRate = 44_100
+        AEC_SetTotalFrames(engine.context, 44_100 * 60)
+        AEC_SetCurrentFrame(engine.context, 44_100 * 2)
+        vm.skipPrevious()
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(engine.currentFrameValue, 0)
+    }
+
+    @MainActor
+    func testRepeatAllAndShuffleWrapping() async throws {
+        UserDefaults.standard.removeObject(forKey: "repeatMode")
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 4)
+        vm.play(track: tracks[0], queue: tracks, startIndex: 0)
+        vm.toggleShuffle()
+        vm.repeatMode = .all
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let shuffledIDs = vm.queue.map(\.track.id)
+
+        // Wrap backwards from index 0 to last track in shuffled order
+        vm.currentSampleRate = 44_100
+        AEC_SetTotalFrames(engine.context, 44_100 * 60)
+        AEC_SetCurrentFrame(engine.context, 44_100)
+        vm.skipPrevious()
+
+        XCTAssertEqual(vm.queueIndex, 3)
+        XCTAssertEqual(vm.queue[vm.queueIndex].track.id, shuffledIDs[3])
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // Wrap forwards from last track to index 0 in shuffled order
+        vm.skipNext()
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.queue[vm.queueIndex].track.id, shuffledIDs[0])
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    @MainActor
+    func testGaplessEligibilityInvalidationAndRepeatOneOverride() async throws {
+        UserDefaults.standard.set(true, forKey: "isGaplessEnabled")
+        UserDefaults.standard.set("off", forKey: "repeatMode")
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let flac1 = Self.makeTestTracks(count: 1, idOffset: 0, sampleRate: 44_100, channels: 2, fileExtension: "flac")[0]
+        let flac2 = Self.makeTestTracks(count: 1, idOffset: 1, sampleRate: 44_100, channels: 2, fileExtension: "flac")[0]
+        let flac96 = Self.makeTestTracks(count: 1, idOffset: 2, sampleRate: 96_000, channels: 2, fileExtension: "flac")[0]
+        let flacMulti = Self.makeTestTracks(count: 1, idOffset: 3, sampleRate: 44_100, channels: 6, fileExtension: "flac")[0]
+        let mp3Next = Self.makeTestTracks(count: 1, idOffset: 4, sampleRate: 44_100, channels: 2, fileExtension: "mp3")[0]
+
+        func primeNearEOF(track: TrackViewModel, queue: [TrackViewModel], index: Int = 0) async throws {
+            vm.play(track: track, queue: queue, startIndex: index)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            vm.currentTrack = track
+            vm.currentSampleRate = track.sampleRate
+            vm.isPlaying = true
+            vm.playbackProgress = 0.96
+            AEC_SetIsPlaying(engine.context, true)
+            AEC_SetTotalFrames(engine.context, UInt64(track.sampleRate) * 100)
+            AEC_SetCurrentFrame(engine.context, UInt64(track.sampleRate) * 96)
+            vm.syncFromEngine()
+        }
+
+        // Ineligible: non-FLAC next track
+        try await primeNearEOF(track: flac1, queue: [flac1, mp3Next])
+        XCTAssertFalse(vm.isGaplessEnqueued, "Non-FLAC transitions must not set gaplessTrackEnqueued")
+
+        // Ineligible: mismatched sample rate
+        try await primeNearEOF(track: flac1, queue: [flac1, flac96])
+        XCTAssertFalse(vm.isGaplessEnqueued, "Mismatched sample rates must not set gaplessTrackEnqueued")
+
+        // Ineligible: multichannel next track
+        try await primeNearEOF(track: flac1, queue: [flac1, flacMulti])
+        XCTAssertFalse(vm.isGaplessEnqueued, "Multichannel tracks must not enter stereo gapless enqueue")
+
+        // Eligible: matching stereo FLAC -> FLAC near EOF
+        try await primeNearEOF(track: flac1, queue: [flac1, flac2])
+        XCTAssertTrue(vm.isGaplessEnqueued, "Matching stereo FLAC -> FLAC past 95% must enqueue gapless")
+
+        // Repeat One override retains native gapless enqueue (pointing at current FLAC track)
+        vm.repeatMode = .one
+        XCTAssertTrue(vm.isGaplessEnqueued, "Switching to Repeat One with active native FLAC enqueue must override with current track")
+
+        // Switching from Repeat .all (last track) to .off invalidates gapless enqueue
+        vm.repeatMode = .all
+        try await primeNearEOF(track: flac2, queue: [flac1, flac2], index: 1)
+        XCTAssertTrue(vm.isGaplessEnqueued, "Last track under Repeat All should enqueue index 0 gaplessly")
+        vm.repeatMode = .off
+        XCTAssertFalse(vm.isGaplessEnqueued, "Switching from Repeat All to Off at last track must clear gapless enqueue")
+
+        // Non-scrubbing seek invalidates gapless enqueue
+        try await primeNearEOF(track: flac1, queue: [flac1, flac2])
+        XCTAssertTrue(vm.isGaplessEnqueued)
+        vm.isScrubbing = false
+        vm.seek(to: 0.25)
+        XCTAssertFalse(vm.isGaplessEnqueued, "Seeking must clear gapless enqueue flag")
+
+        // Toggling shuffle moves active flac2 from index 1 -> 0 and refreshes gapless enqueue to flac1
+        vm.repeatMode = .all
+        try await primeNearEOF(track: flac2, queue: [flac1, flac2], index: 1)
+        XCTAssertTrue(vm.isGaplessEnqueued)
+        vm.repeatMode = .off
+        XCTAssertFalse(vm.isGaplessEnqueued)
+        vm.toggleShuffle()
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertTrue(vm.isGaplessEnqueued, "Shuffling last track to index 0 near EOF should re-enqueue the new next FLAC track")
+
+        // clearQueue resets shuffle & gapless state cleanly
+        vm.clearQueue()
+        XCTAssertFalse(vm.isShuffled)
+        XCTAssertFalse(vm.isGaplessEnqueued)
+
+        // Removing queued next track clears gapless enqueue
+        try await primeNearEOF(track: flac1, queue: [flac1, flac2])
+        XCTAssertTrue(vm.isGaplessEnqueued)
+        vm.removeFromQueue(at: 1)
+        XCTAssertFalse(vm.isGaplessEnqueued)
+    }
+
+    @MainActor
+    func testEQDisabledForSpatialInspectorTabAndQuickPicksCache() {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        // InspectorPanelTab defaults and transitions
+        XCTAssertEqual(InspectorPanelTab.queue.rawValue, "queue")
+        XCTAssertEqual(InspectorPanelTab.lyrics.rawValue, "lyrics")
+        XCTAssertEqual(vm.inspectorTab, .queue)
+        vm.inspectorTab = .lyrics
+        XCTAssertEqual(vm.inspectorTab, .lyrics)
+        vm.inspectorTab = .queue
+        XCTAssertEqual(vm.inspectorTab, .queue)
+
+        // ListenNowQuickPicksCache defaults and assignment
+        let emptyCache = ListenNowQuickPicksCache()
+        XCTAssertTrue(emptyCache.tracks.isEmpty)
+        XCTAssertEqual(emptyCache.totalTrackCount, 0)
+        XCTAssertNil(vm.listenNowQuickPicksCache)
+        let picks = Self.makeTestTracks(count: 3)
+        vm.listenNowQuickPicksCache = ListenNowQuickPicksCache(tracks: picks, totalTrackCount: 42)
+        XCTAssertEqual(vm.listenNowQuickPicksCache?.tracks.map(\.id), picks.map(\.id))
+        XCTAssertEqual(vm.listenNowQuickPicksCache?.totalTrackCount, 42)
+
+        // isEQDisabledForSpatial rules
+        let stereo = Self.makeTestTracks(count: 1, sampleRate: 44_100, channels: 2, fileExtension: "flac")[0]
+        let multichannel = Self.makeTestTracks(count: 1, idOffset: 10, sampleRate: 48_000, channels: 6, fileExtension: "m4a")[0]
+
+        vm.currentTrack = nil
+        XCTAssertFalse(vm.isEQDisabledForSpatial)
+
+        vm.currentTrack = stereo
+        XCTAssertFalse(vm.isEQDisabledForSpatial)
+
+        vm.currentTrack = multichannel
+        XCTAssertTrue(vm.isEQDisabledForSpatial)
+
+        // Returning to stereo re-enables EQ
+        vm.currentTrack = stereo
+        XCTAssertFalse(vm.isEQDisabledForSpatial)
+
+        // Empty Finder paths must safely no-op
+        PlaybackViewModel.showInFinder(path: "")
+        PlaybackViewModel.showInFinder(path: "   ")
+        PlaybackViewModel.showInFinder(paths: [])
+    }
+
+    private static func makeTestTracks(
+        count: Int,
+        idOffset: Int64 = 0,
+        sampleRate: Int = 44_100,
+        channels: Int = 2,
+        fileExtension: String = "flac"
+    ) -> [TrackViewModel] {
         (1...count).map { idx in
-            TrackViewModel(
-                id: Int64(idx),
-                filePath: "/nonexistent/test_track_\(idx).flac",
-                title: "Track \(idx)",
+            let id = idOffset + Int64(idx)
+            return TrackViewModel(
+                id: id,
+                filePath: "/nonexistent/test_track_\(id).\(fileExtension)",
+                title: "Track \(id)",
                 trackNumber: idx,
                 discNumber: 1,
                 duration: 180.0 + Double(idx),
-                sampleRate: 44_100,
+                sampleRate: sampleRate,
                 bitDepth: 16,
                 artistName: "Artist",
                 albumTitle: "Album",
@@ -495,7 +849,7 @@ final class PlaybackDefaultsTests: XCTestCase {
                 lyrics: nil,
                 fileSize: 10_000_000,
                 bitrate: 900_000,
-                channels: 2,
+                channels: channels,
                 playCount: 0,
                 isFavorite: false,
                 genre: nil,
