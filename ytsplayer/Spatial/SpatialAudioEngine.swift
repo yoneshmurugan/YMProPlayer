@@ -938,7 +938,11 @@ final class SpatialAudioEngine {
     func play() {
         guard isLoaded, let ctx = renderContext, let mcDecoder = decoder, let rb = ringBuffer else { return }
         if didReachEOF {
-            seek(to: 0)
+            guard seek(to: 0) else {
+                lastLoadError = lastLoadError ?? "Failed to restart multichannel playback."
+                isPlaying = false
+                return
+            }
         }
 
         didReachEOF = false
@@ -1064,10 +1068,16 @@ final class SpatialAudioEngine {
         }
 
         if wasPlaying {
+            if ok, let rb = ringBuffer {
+                waitForPrefill(decoder: mcDecoder, ringBuffer: rb, maxWaitSeconds: 0.25)
+                SpatialRenderSync_ResetConsumedFrames(ctx.pointee.sync)
+                SpatialRenderSync_SetLastPullWasEmpty(ctx.pointee.sync, false)
+            }
             SpatialRenderSync_SetMuted(ctx.pointee.sync, false)
             SpatialRenderSync_SetQuiesced(ctx.pointee.sync, false)
             do {
                 try outputAU.start()
+                isPlaying = true
             } catch {
                 lastLoadError = error.localizedDescription
                 isPlaying = false
@@ -1370,7 +1380,7 @@ final class SpatialAudioEngine {
     }
 
     private func checkEOFState() {
-        guard isPlaying, let mcDecoder = decoder, let rb = ringBuffer, let ctx = renderContext else {
+        guard isPlaying, !didReachEOF, let mcDecoder = decoder, let rb = ringBuffer, let ctx = renderContext else {
             return
         }
         guard !SpatialRenderSync_IsMuted(ctx.pointee.sync) else { return }

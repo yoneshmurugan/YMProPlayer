@@ -23,7 +23,10 @@ final class PlaybackDefaultsTests: XCTestCase {
         "dspEqPreampDB",
         "dspEqPresetName",
         "useAppleAtmosDecoder",
-        "hdmiDiscreteSurroundEnabled"
+        "hdmiDiscreteSurroundEnabled",
+        "spatialAudioMode",
+        "spatialGainTrim",
+        "spatialLastEnabledMode"
     ]
 
     private var savedDefaults: [String: Any] = [:]
@@ -823,6 +826,211 @@ final class PlaybackDefaultsTests: XCTestCase {
         PlaybackViewModel.showInFinder(path: "")
         PlaybackViewModel.showInFinder(path: "   ")
         PlaybackViewModel.showInFinder(paths: [])
+    }
+
+    func testEnhancedLRCAppleMusicLrcRedSRTWebVTTAndPlainLyricsParsing() {
+        // Example A: Apple Music / Paxsenix inline word timestamps + metadata + v1:
+        let exampleA = """
+        [ti:hate that i made you love me]
+        [ar:Ariana Grande]
+        [by:Mornye via Paxsenix API (source: Apple Music)]
+
+        v1: <00:10.112>i <00:11.371>can't <00:11.653>tell <00:12.021>you <00:12.371>why<00:13.497>
+        v1: <00:13.580>but <00:13.852>something <00:14.602>inside<00:15.882>
+        """
+        let parsedA = LyricsOverlayView.parseLyrics(exampleA)
+        XCTAssertEqual(parsedA.count, 2)
+        XCTAssertEqual(parsedA[0].time ?? -1, 10.112, accuracy: 0.001)
+        XCTAssertEqual(parsedA[0].text, "i can't tell you why")
+        XCTAssertEqual(parsedA[1].time ?? -1, 13.580, accuracy: 0.001)
+        XCTAssertEqual(parsedA[1].text, "but something inside")
+
+        // Example B: lrc.red zero-space word tags with duplicate adjacent timestamps
+        let exampleB = """
+        [ti:Oxytocin]
+        [ar:Billie Eilish]
+        [by:Mornye via Paxsenix API (source: lrc.red)]
+
+        v1:<00:16.255>Can't<00:16.535><00:16.535>take<00:16.796><00:16.796>it<00:16.995><00:16.995>back<00:17.272><00:17.272>once<00:17.515><00:17.515>it's<00:17.715><00:17.715>been<00:17.967><00:17.967>set<00:18.476><00:18.476>in<00:18.923><00:18.923>mo<00:19.355><00:19.355>tion<00:20.199>
+        """
+        let parsedB = LyricsOverlayView.parseLyrics(exampleB)
+        XCTAssertEqual(parsedB.count, 1)
+        XCTAssertEqual(parsedB[0].time ?? -1, 16.255, accuracy: 0.001)
+        XCTAssertEqual(parsedB[0].text, "Can't take it back once it's been set in mo tion")
+
+        // Metadata + [offset:500] (positive shifts earlier, clamped >= 0) + multi-timestamp + [bg:]
+        let multiLRC = """
+        [offset:500]
+        [00:00.20]Intro line
+        [00:12.00][01:15.00]Chorus [bg:echo]
+        [00:05.00]Middle line
+        """
+        let parsedMulti = LyricsOverlayView.parseLyrics(multiLRC)
+        XCTAssertEqual(parsedMulti.count, 4)
+        XCTAssertEqual(parsedMulti[0].time ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertEqual(parsedMulti[0].text, "Intro line")
+        XCTAssertEqual(parsedMulti[1].time ?? -1, 4.5, accuracy: 0.001)
+        XCTAssertEqual(parsedMulti[1].text, "Middle line")
+        XCTAssertEqual(parsedMulti[2].time ?? -1, 11.5, accuracy: 0.001)
+        XCTAssertEqual(parsedMulti[2].text, "Chorus echo")
+        XCTAssertEqual(parsedMulti[3].time ?? -1, 74.5, accuracy: 0.001)
+        XCTAssertEqual(parsedMulti[3].text, "Chorus echo")
+
+        // SRT cues (sequence numbers stripped, comma fractional seconds supported)
+        let srt = """
+        1
+        00:00:02,250 --> 00:00:04,500
+        First SRT line
+
+        2
+        00:01:05,000 --> 00:01:08,000
+        Second line part A
+        part B
+        """
+        let parsedSRT = LyricsOverlayView.parseLyrics(srt)
+        XCTAssertEqual(parsedSRT.count, 2)
+        XCTAssertEqual(parsedSRT[0].time ?? -1, 2.25, accuracy: 0.001)
+        XCTAssertEqual(parsedSRT[0].text, "First SRT line")
+        XCTAssertEqual(parsedSRT[1].time ?? -1, 65.0, accuracy: 0.001)
+        XCTAssertEqual(parsedSRT[1].text, "Second line part A part B")
+
+        // WebVTT cues (header + NOTE block dropped, inline tags stripped)
+        let vtt = """
+        WEBVTT
+
+        NOTE Ignore this metadata block
+
+        00:00:03.500 --> 00:00:06.000
+        <i><v Singer>Hello world</v></i>
+        """
+        let parsedVTT = LyricsOverlayView.parseLyrics(vtt)
+        XCTAssertEqual(parsedVTT.count, 1)
+        XCTAssertEqual(parsedVTT[0].time ?? -1, 3.5, accuracy: 0.001)
+        XCTAssertEqual(parsedVTT[0].text, "Hello world")
+
+        // Plain unsynced lyrics
+        let plain = "Line one\nLine two"
+        let parsedPlain = LyricsOverlayView.parseLyrics(plain)
+        XCTAssertEqual(parsedPlain.count, 2)
+        XCTAssertNil(parsedPlain[0].time)
+        XCTAssertEqual(parsedPlain[0].text, "Line one")
+        XCTAssertNil(parsedPlain[1].time)
+        XCTAssertEqual(parsedPlain[1].text, "Line two")
+
+        // Empty / nil lyrics
+        XCTAssertTrue(LyricsOverlayView.parseLyrics(nil).isEmpty)
+        XCTAssertTrue(LyricsOverlayView.parseLyrics("").isEmpty)
+    }
+
+    @MainActor
+    func testSpatialAudioMasterTogglePersistenceAndModeRestoration() {
+        UserDefaults.standard.removeObject(forKey: "spatialLastEnabledMode")
+        UserDefaults.standard.set(SpatialAudioMode.off.rawValue, forKey: SpatialAudioMode.userDefaultsKey)
+        UserDefaults.standard.set(false, forKey: SpatialAudioMode.useAppleAtmosDecoderKey)
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        XCTAssertFalse(vm.isSpatialAudioEnabled)
+        XCTAssertEqual(vm.spatialMode, .off)
+
+        // Turning ON with no prior saved mode defaults to .dryStudio
+        vm.setSpatialAudioEnabled(true)
+        XCTAssertTrue(vm.isSpatialAudioEnabled)
+        XCTAssertEqual(vm.spatialMode, .dryStudio)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "spatialLastEnabledMode"), SpatialAudioMode.dryStudio.rawValue)
+
+        // Selecting .movie persists as last enabled mode
+        vm.spatialMode = .movie
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "spatialLastEnabledMode"), SpatialAudioMode.movie.rawValue)
+
+        // Turning OFF clears both spatialMode and useAppleAtmosDecoder while remembering .movie
+        vm.useAppleAtmosDecoder = true
+        vm.setSpatialAudioEnabled(false)
+        XCTAssertFalse(vm.isSpatialAudioEnabled)
+        XCTAssertEqual(vm.spatialMode, .off)
+        XCTAssertFalse(vm.useAppleAtmosDecoder)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "spatialLastEnabledMode"), SpatialAudioMode.movie.rawValue)
+
+        // Turning ON restores .movie
+        vm.setSpatialAudioEnabled(true)
+        XCTAssertTrue(vm.isSpatialAudioEnabled)
+        XCTAssertEqual(vm.spatialMode, .movie)
+
+        // Even if spatialMode is .off, useAppleAtmosDecoder = true keeps master toggle ON; disabling clears it
+        vm.spatialMode = .off
+        vm.useAppleAtmosDecoder = true
+        XCTAssertTrue(vm.isSpatialAudioEnabled)
+        vm.setSpatialAudioEnabled(false)
+        XCTAssertFalse(vm.isSpatialAudioEnabled)
+        XCTAssertFalse(vm.useAppleAtmosDecoder)
+        XCTAssertEqual(vm.spatialMode, .off)
+    }
+
+    @MainActor
+    func testRepeatOneProgressResetAndSkipPreviousRestartHonestIsPlaying() async throws {
+        UserDefaults.standard.set("one", forKey: "repeatMode")
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let tracks = Self.makeTestTracks(count: 2)
+        vm.play(track: tracks[0], queue: tracks, startIndex: 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // Simulate track sitting at EOF (100% / 0:18) under Repeat One
+        vm.currentTrack = tracks[0]
+        vm.currentSampleRate = 44_100
+        vm.playbackProgress = 1.0
+        vm.currentTimeString = "0:18"
+        vm.isPlaying = true
+        AEC_SetTotalFrames(engine.context, 44_100 * 18)
+        AEC_SetCurrentFrame(engine.context, 44_100 * 18)
+
+        vm.syncFromEngine()
+
+        // Progress UI must reset immediately to 0:00 without waiting for async reload
+        XCTAssertEqual(vm.queueIndex, 0)
+        XCTAssertEqual(vm.progressState.playbackProgress, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(vm.playbackProgress, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(vm.currentTimeString, "0:00")
+
+        // After nonexistent file fails to load, isPlaying must be false honestly
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(vm.isPlaying)
+
+        // skipPrevious() while paused at >3s synchronously resets frame to 0 and keeps isPlaying false
+        vm.currentSampleRate = 44_100
+        AEC_SetTotalFrames(engine.context, 44_100 * 60)
+        AEC_SetCurrentFrame(engine.context, 44_100 * 5)
+        vm.skipPrevious()
+        XCTAssertEqual(engine.currentFrameValue, 0)
+        XCTAssertFalse(vm.isPlaying)
+
+        // skipPrevious() while playing at >3s triggers restartCurrentTrack(), resets UI to 0:00, and honestly clears isPlaying on load failure
+        vm.currentTrack = tracks[0]
+        vm.playbackProgress = 0.4
+        vm.currentTimeString = "0:24"
+        vm.isPlaying = true
+        AEC_SetCurrentFrame(engine.context, 44_100 * 24)
+        vm.skipPrevious()
+
+        XCTAssertEqual(engine.currentFrameValue, 0)
+        XCTAssertEqual(vm.progressState.playbackProgress, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(vm.currentTimeString, "0:00")
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(vm.isPlaying, "Failed reload on Previous must leave isPlaying false instead of stuck playing")
     }
 
     private static func makeTestTracks(

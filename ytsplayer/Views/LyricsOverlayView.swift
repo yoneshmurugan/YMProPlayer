@@ -64,6 +64,8 @@ struct LyricsOverlayView: View {
         .onChange(of: playbackVM.currentTrack?.lyrics) { _, newLyrics in
             if let l = newLyrics, !l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 setLyrics(l)
+            } else {
+                setLyrics(nil)
             }
         }
     }
@@ -397,23 +399,270 @@ struct LyricsOverlayView: View {
         self.cachedParsedLyrics = Self.parseLyrics(text)
     }
 
+    private enum LyricsRegex {
+        static let metadataTag = try! NSRegularExpression(
+            pattern: #"^\s*\[(ti|ar|al|au|by|length|offset|re|ve|id|la|tool|lr|hash|sign|qq|total|language)\s*:(.*)\]\s*$"#,
+            options: [.caseInsensitive]
+        )
+        static let leadingBracketTimestamp = try! NSRegularExpression(
+            pattern: #"^\s*\[(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]"#
+        )
+        static let voicePrefix = try! NSRegularExpression(
+            pattern: #"^\s*v\d+\s*:\s*"#,
+            options: [.caseInsensitive]
+        )
+        static let backgroundVocal = try! NSRegularExpression(
+            pattern: #"\[bg\s*:\s*([^\]]*)\]"#,
+            options: [.caseInsensitive]
+        )
+        static let inlineTimestamp = try! NSRegularExpression(
+            pattern: #"<(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)>"#
+        )
+        static let edgeInlineTimestamps = try! NSRegularExpression(
+            pattern: #"^(?:\s*<\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?>)+|(?:\s*<\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?>)+\s*$"#
+        )
+        static let inlineTimestampRun = try! NSRegularExpression(
+            pattern: #"(?:<\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?>)+"#
+        )
+        static let srtCueLine = try! NSRegularExpression(
+            pattern: #"^\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?).*$"#
+        )
+        static let vttTag = try! NSRegularExpression(
+            pattern: #"</?(?:i|b|u|c|v)(?:\.[^>]*)?>|<v\s+[^>]*>"#,
+            options: [.caseInsensitive]
+        )
+        static let whitespaceRun = try! NSRegularExpression(pattern: #"\s+"#)
+        static let digitsOnly = try! NSRegularExpression(pattern: #"^\d+$"#)
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Double? {
+        let normalized = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        let colonParts = normalized.components(separatedBy: ":")
+        guard colonParts.count == 2 || colonParts.count == 3 else { return nil }
+
+        let secPart = colonParts[colonParts.count - 1]
+        let secComponents = secPart.components(separatedBy: ".")
+        guard secComponents.count == 1 || secComponents.count == 2,
+              let wholeSeconds = Double(secComponents[0]) else {
+            return nil
+        }
+
+        let fractional: Double
+        if secComponents.count == 2 {
+            let digits = secComponents[1]
+            guard !digits.isEmpty, digits.allSatisfy(\.isNumber),
+                  let frac = Double("0." + digits) else {
+                return nil
+            }
+            fractional = frac
+        } else {
+            fractional = 0
+        }
+
+        if colonParts.count == 2 {
+            guard let minutes = Double(colonParts[0]) else { return nil }
+            return minutes * 60.0 + wholeSeconds + fractional
+        } else {
+            guard let hours = Double(colonParts[0]),
+                  let minutes = Double(colonParts[1]) else {
+                return nil
+            }
+            return hours * 3600.0 + minutes * 60.0 + wholeSeconds + fractional
+        }
+    }
+
+    private static func firstMatch(_ regex: NSRegularExpression, in string: String) -> NSTextCheckingResult? {
+        regex.firstMatch(in: string, range: NSRange(string.startIndex..., in: string))
+    }
+
+    private static func matches(_ regex: NSRegularExpression, in string: String) -> [NSTextCheckingResult] {
+        regex.matches(in: string, range: NSRange(string.startIndex..., in: string))
+    }
+
+    private static func replacing(_ regex: NSRegularExpression, in string: String, with template: String) -> String {
+        regex.stringByReplacingMatches(in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
+    }
+
+    private static func substring(_ string: String, range: NSRange) -> String {
+        guard let swiftRange = Range(range, in: string) else { return "" }
+        return String(string[swiftRange])
+    }
+
+    private static func cleanInlineTextAndTimestamps(from raw: String) -> (earliestInlineTime: Double?, text: String) {
+        // Remove voice/speaker prefix like v1:, v2:, v3:
+        var working = replacing(LyricsRegex.voicePrefix, in: raw, with: "")
+
+        let inlineMatches = matches(LyricsRegex.inlineTimestamp, in: working)
+        var earliestInlineTime: Double? = nil
+        for match in inlineMatches {
+            let tsRaw = substring(working, range: match.range(at: 1))
+            if let t = parseTimestamp(tsRaw) {
+                if earliestInlineTime == nil || t < earliestInlineTime! {
+                    earliestInlineTime = t
+                }
+            }
+        }
+
+        if !inlineMatches.isEmpty {
+            // Trim leading and trailing <ts> tags first before inspecting internal whitespace
+            working = replacing(LyricsRegex.edgeInlineTimestamps, in: working, with: "")
+            let hasWhitespace = working.contains(where: { $0.isWhitespace })
+            if hasWhitespace {
+                // Apple Music / Paxsenix style: spaces already present, unwrap [bg:...] and strip <ts> cleanly
+                working = replacing(LyricsRegex.backgroundVocal, in: working, with: " $1 ")
+                working = replacing(LyricsRegex.inlineTimestampRun, in: working, with: "")
+            } else {
+                // lrc.red zero-space word-tag style: unwrap [bg:...] without adding false spaces, then split on <ts>+
+                working = replacing(LyricsRegex.backgroundVocal, in: working, with: "$1")
+                working = replacing(LyricsRegex.inlineTimestampRun, in: working, with: " ")
+            }
+        } else {
+            working = replacing(LyricsRegex.backgroundVocal, in: working, with: " $1 ")
+        }
+
+        working = replacing(LyricsRegex.vttTag, in: working, with: "")
+        working = replacing(LyricsRegex.whitespaceRun, in: working, with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return (earliestInlineTime, working)
+    }
+
     static func parseLyrics(_ text: String?) -> [LyricLine] {
         guard let text = text else { return [] }
 
-        return text.components(separatedBy: .newlines).compactMap { line in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { return nil }
-            if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
-                let timeString = trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]
-                let parts = timeString.components(separatedBy: ":")
-                if parts.count == 2, let min = Double(parts[0]), let sec = Double(parts[1]) {
-                    let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    return LyricLine(time: min * 60 + sec, text: afterBracket)
+        let rawLines = text.components(separatedBy: .newlines)
+        var offsetSeconds: Double = 0.0
+        var entries: [(rawTime: Double?, order: Int, text: String)] = []
+        var orderCounter = 0
+
+        var pendingCueTime: Double? = nil
+        var pendingCueLines: [String] = []
+        var isWebVTT = false
+        var skippingVTTBlock = false
+
+        func flushPendingCue() {
+            guard let cueTime = pendingCueTime else { return }
+            let joined = pendingCueLines.joined(separator: " ")
+            let (_, cleaned) = cleanInlineTextAndTimestamps(from: joined)
+            if !cleaned.isEmpty {
+                entries.append((rawTime: cueTime, order: orderCounter, text: cleaned))
+                orderCounter += 1
+            }
+            pendingCueTime = nil
+            pendingCueLines.removeAll(keepingCapacity: true)
+        }
+
+        for (index, rawLine) in rawLines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.isEmpty {
+                flushPendingCue()
+                skippingVTTBlock = false
+                continue
+            }
+
+            if index == 0 && trimmed.uppercased().hasPrefix("WEBVTT") {
+                isWebVTT = true
+                continue
+            }
+
+            if isWebVTT {
+                if skippingVTTBlock {
+                    continue
+                }
+                let upper = trimmed.uppercased()
+                if upper.hasPrefix("NOTE") || upper == "STYLE" || upper == "REGION" {
+                    skippingVTTBlock = true
+                    continue
                 }
             }
-            return LyricLine(time: nil, text: trimmed)
+
+            // SRT / WebVTT cue header line
+            if let cueMatch = firstMatch(LyricsRegex.srtCueLine, in: trimmed),
+               let startTime = parseTimestamp(substring(trimmed, range: cueMatch.range(at: 1))) {
+                flushPendingCue()
+                pendingCueTime = startTime
+                continue
+            }
+
+            // Accumulate lines belonging to an active SRT / WebVTT cue block
+            if pendingCueTime != nil {
+                pendingCueLines.append(trimmed)
+                continue
+            }
+
+            // Drop standalone SRT sequence numbers directly preceding a cue line
+            if firstMatch(LyricsRegex.digitsOnly, in: trimmed) != nil,
+               index + 1 < rawLines.count {
+                let nextTrimmed = rawLines[index + 1].trimmingCharacters(in: .whitespaces)
+                if firstMatch(LyricsRegex.srtCueLine, in: nextTrimmed) != nil {
+                    continue
+                }
+            }
+
+            // Strip LRC metadata tags and record [offset:ms]
+            if let metaMatch = firstMatch(LyricsRegex.metadataTag, in: trimmed) {
+                let tagName = substring(trimmed, range: metaMatch.range(at: 1)).lowercased()
+                if tagName == "offset" {
+                    let rawValue = substring(trimmed, range: metaMatch.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    if let offsetMs = Double(rawValue) {
+                        offsetSeconds = offsetMs / 1000.0
+                    }
+                }
+                continue
+            }
+
+            // Collect one or more leading [mm:ss.xxx] bracket timestamps
+            var remainder = trimmed
+            var bracketTimestamps: [Double] = []
+            while let match = firstMatch(LyricsRegex.leadingBracketTimestamp, in: remainder) {
+                let tsRaw = substring(remainder, range: match.range(at: 1))
+                if let t = parseTimestamp(tsRaw) {
+                    bracketTimestamps.append(t)
+                }
+                if let fullRange = Range(match.range, in: remainder) {
+                    remainder.removeSubrange(fullRange)
+                } else {
+                    break
+                }
+            }
+
+            let (earliestInlineTime, cleaned) = cleanInlineTextAndTimestamps(from: remainder)
+            guard !cleaned.isEmpty else { continue }
+
+            if !bracketTimestamps.isEmpty {
+                for t in bracketTimestamps {
+                    entries.append((rawTime: t, order: orderCounter, text: cleaned))
+                    orderCounter += 1
+                }
+            } else if let inlineTime = earliestInlineTime {
+                entries.append((rawTime: inlineTime, order: orderCounter, text: cleaned))
+                orderCounter += 1
+            } else {
+                entries.append((rawTime: nil, order: orderCounter, text: cleaned))
+                orderCounter += 1
+            }
         }
+
+        flushPendingCue()
+
+        let hasTimedLines = entries.contains(where: { $0.rawTime != nil })
+        if !hasTimedLines {
+            return entries.map { LyricLine(time: nil, text: $0.text) }
+        }
+
+        // Standard LRC offset: positive [offset:ms] shifts lyrics earlier.
+        let adjustedTimed = entries.compactMap { entry -> (time: Double, order: Int, text: String)? in
+            guard let t = entry.rawTime else { return nil }
+            return (time: max(0.0, t - offsetSeconds), order: entry.order, text: entry.text)
+        }.sorted { lhs, rhs in
+            if lhs.time != rhs.time {
+                return lhs.time < rhs.time
+            }
+            return lhs.order < rhs.order
+        }
+
+        return adjustedTimed.map { LyricLine(time: $0.time, text: $0.text) }
     }
 
     static func resolveLocalLyrics(for track: TrackViewModel, database: DatabasePool?) -> String? {

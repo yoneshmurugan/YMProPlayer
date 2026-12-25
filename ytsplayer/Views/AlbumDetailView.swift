@@ -324,25 +324,29 @@ struct AlbumTrackRow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
 
-                // Dolby indicator (paired with file extension badge)
-                if MultichannelBadgeHelper.isMultichannel(track) {
+                let isMultichannel = MultichannelBadgeHelper.isMultichannel(track)
+
+                // Dolby indicator (sleek Double-D only; hide extension badge for multichannel tracks)
+                if isMultichannel {
                     DolbyInlineIcon(
                         height: 8,
                         color: isPlaying ? themeManager.accentColor.color : .primary.opacity(0.68)
                     )
                 }
 
-                // File Type Badge
-                let ext = (track.filePath as NSString).pathExtension.uppercased()
-                Text(ext.isEmpty ? "AUDIO" : ext)
-                    .font(.system(size: 8, weight: .bold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color.gray.opacity(0.2))
-                    .foregroundStyle(.secondary)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                // File Type Badge (non-Dolby tracks)
+                if !isMultichannel {
+                    let ext = (track.filePath as NSString).pathExtension.uppercased()
+                    Text(ext.isEmpty ? "AUDIO" : ext)
+                        .font(.system(size: 8, weight: .bold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.gray.opacity(0.2))
+                        .foregroundStyle(.secondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
 
                 // Sample rate badge
                 Text("\(track.sampleRate / 1000)kHz·\(track.bitDepth)bit")

@@ -89,6 +89,7 @@ struct NowPlayingInspectorView: View {
                 .frame(width: geo.size.width, height: geo.size.height)
                 .clipShape(Rectangle())
             }
+            .ignoresSafeArea(.container, edges: .top)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -129,9 +130,12 @@ struct NowPlayingInspectorView: View {
             guard vm.inspectorTab == .lyrics else { return }
             if let newLyrics, !newLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cachedParsedLyrics = LyricsOverlayView.parseLyrics(newLyrics)
-                loadedLyricsTrackPath = vm.currentTrack?.filePath
+                lyricsErrorMessage = nil
+            } else {
+                cachedParsedLyrics = []
                 lyricsErrorMessage = nil
             }
+            loadedLyricsTrackPath = vm.currentTrack?.filePath
         }
         .onDisappear {
             lyricsFetchTask?.cancel()

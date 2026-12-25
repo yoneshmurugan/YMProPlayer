@@ -1247,10 +1247,6 @@ struct RecentTrackCell: View, Equatable {
                         .lineLimit(1)
                     if MultichannelBadgeHelper.isMultichannel(track) {
                         DolbyInlineIcon(height: 8, color: .primary.opacity(0.65))
-                        let ext = (track.filePath as NSString).pathExtension.uppercased()
-                        if !ext.isEmpty {
-                            CompactTrackBadgePill(text: ext, accent: .primary.opacity(0.75))
-                        }
                     }
                 }
                 Text(track.artistName ?? "Unknown Artist")

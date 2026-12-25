@@ -125,7 +125,7 @@ struct SignalPathPopoverView: View {
                 }
                 .padding(.vertical, 2)
             }
-            .frame(maxHeight: 340)
+            .frame(maxHeight: 280)
 
             Divider()
                 .opacity(0.35)
@@ -224,6 +224,9 @@ struct SignalPathPopoverView: View {
             }
             .padding(10)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            // ── Master Spatial Audio Toggle & Collapsible Controls ────────
+            SpatialAudioControlsSection(vm: playbackVM, isCompact: true, initiallyExpanded: false)
         }
         .padding(16)
         .frame(width: 392)

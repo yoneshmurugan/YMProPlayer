@@ -178,7 +178,7 @@ struct ContentView: View {
             )
         }
         .navigationSplitViewStyle(.balanced)
-
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .background(
             ZStack {
                 // ── Ambient Vibrant Background ──
@@ -211,6 +211,7 @@ struct ContentView: View {
                     }
             }
             .drawingGroup()
+            .ignoresSafeArea(.container, edges: .top)
         )
         .overlay(
             Group {

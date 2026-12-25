@@ -20,6 +20,9 @@ final class AppleAtmosPlayerEngine {
     var onPlaybackEnded: (() -> Void)?
 
     var currentTimeSeconds: Double {
+        if let pending = pendingSeekTarget {
+            return pending
+        }
         guard let player = player else { return 0.0 }
         let seconds = CMTimeGetSeconds(player.currentTime())
         return (seconds.isFinite && seconds > 0.0) ? seconds : 0.0
@@ -37,6 +40,8 @@ final class AppleAtmosPlayerEngine {
     private var playerItem: AVPlayerItem?
     private var masterVolume: Float = 1.0
     private var isMasterMuted: Bool = false
+    private var pendingSeekTarget: Double?
+    private var seekGeneration: UInt64 = 0
 
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
@@ -136,7 +141,10 @@ final class AppleAtmosPlayerEngine {
     }
 
     func play() {
-        guard isLoaded, let player = player else { return }
+        guard isLoaded, let player = player, playerItem?.status != .failed else {
+            isPlaying = false
+            return
+        }
         player.play()
         isPlaying = true
     }
@@ -149,6 +157,8 @@ final class AppleAtmosPlayerEngine {
 
     func stop() {
         removeObservers()
+        seekGeneration &+= 1
+        pendingSeekTarget = nil
         if let p = player {
             p.pause()
             p.isMuted = true
@@ -164,8 +174,16 @@ final class AppleAtmosPlayerEngine {
     func seek(to seconds: Double) {
         guard let player = player else { return }
         let clamped = seconds.isFinite ? max(0.0, seconds) : 0.0
+        seekGeneration &+= 1
+        let gen = seekGeneration
+        pendingSeekTarget = clamped
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.seekGeneration == gen else { return }
+                self.pendingSeekTarget = nil
+            }
+        }
     }
 
     func setVolume(_ linearGain: Float) {

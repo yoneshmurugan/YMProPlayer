@@ -395,12 +395,43 @@ final class PlaybackViewModel: ObservableObject {
         isSpatialActive && spatialEngine.isDiscreteSurroundActive
     }
 
+    private static let spatialLastEnabledModeKey = "spatialLastEnabledMode"
+
     @Published var spatialMode: SpatialAudioMode {
         didSet {
+            if spatialMode != .off {
+                UserDefaults.standard.set(spatialMode.rawValue, forKey: Self.spatialLastEnabledModeKey)
+            }
             spatialEngine.setSpatialMode(spatialMode)
             if isSpatialActive {
                 activeAudioPlaybackMode = spatialEngine.activePlaybackMode
             }
+        }
+    }
+
+    var isSpatialAudioEnabled: Bool {
+        spatialMode != .off || useAppleAtmosDecoder
+    }
+
+    func setSpatialAudioEnabled(_ enabled: Bool) {
+        if enabled {
+            let storedRaw = UserDefaults.standard.string(forKey: Self.spatialLastEnabledModeKey)
+            let restored = storedRaw
+                .flatMap(SpatialAudioMode.init(rawValue:))
+                .flatMap { $0 == .off ? nil : $0 } ?? .dryStudio
+            if spatialMode != restored {
+                spatialMode = restored
+            }
+            objectWillChange.send()
+        } else {
+            if spatialMode != .off {
+                UserDefaults.standard.set(spatialMode.rawValue, forKey: Self.spatialLastEnabledModeKey)
+                spatialMode = .off
+            }
+            if useAppleAtmosDecoder {
+                useAppleAtmosDecoder = false
+            }
+            objectWillChange.send()
         }
     }
 
@@ -532,6 +563,7 @@ final class PlaybackViewModel: ObservableObject {
     private var needsDeviceReloadOnResume: Bool = false
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private var isLoadingTrack: Bool = false
     private var cachedWaveformPath: String?
     private var cachedWaveformNormalizedPeaks: [Float] = []
     private var waveformPeakCache: [String: [Float]] = [:]
@@ -717,12 +749,40 @@ final class PlaybackViewModel: ObservableObject {
         startLoadingTrack(targetTrack, at: startIndex, context: context)
     }
 
+    private func resetProgressUI(for track: TrackViewModel?) {
+        playbackProgress = 0.0
+        currentTimeString = "0:00"
+        if let dur = track?.duration, dur.isFinite, dur > 0 {
+            totalTimeString = formatTime(dur)
+        } else {
+            totalTimeString = "0:00"
+        }
+    }
+
+    private func pauseActiveEngineSilently() {
+        if isAppleAtmosActive {
+            atmosEngine.pause()
+        } else if isSpatialActive {
+            spatialEngine.pause()
+        } else {
+            AEC_SetIsPlaying(halEngine.context, false)
+        }
+    }
+
     private func startLoadingTrack(_ track: TrackViewModel, at index: Int, context: PlaybackContext) {
         self.queueIndex = index
         self.currentContext = context
         pendingResumeFrame = nil
         pendingResumeSampleRate = 0
         needsDeviceReloadOnResume = false
+        gaplessTrackEnqueued = false
+        enqueuedGaplessItemId = nil
+        nativeGaplessEnqueuedPath = nil
+        pauseActiveEngineSilently()
+        isPlaying = false
+        isBuffering = true
+        isLoadingTrack = true
+        resetProgressUI(for: track)
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = Task { await loadAndPlay(track: track) }
@@ -1108,6 +1168,7 @@ final class PlaybackViewModel: ObservableObject {
                     loadGeneration &+= 1
                     loadTask?.cancel()
                     loadTask = nil
+                    isLoadingTrack = false
                     stopSpatialEngineIfNeeded()
                     halEngine.stopAndResetForClearQueue()
                     isPlaying = false
@@ -1132,6 +1193,7 @@ final class PlaybackViewModel: ObservableObject {
                 loadGeneration &+= 1
                 loadTask?.cancel()
                 loadTask = nil
+                isLoadingTrack = false
                 stopSpatialEngineIfNeeded()
                 halEngine.stopAndResetForClearQueue()
                 isPlaying = false
@@ -1160,6 +1222,7 @@ final class PlaybackViewModel: ObservableObject {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        isLoadingTrack = false
         pendingResumeFrame = nil
         pendingResumeSampleRate = 0
         needsDeviceReloadOnResume = false
@@ -1272,13 +1335,15 @@ final class PlaybackViewModel: ObservableObject {
                     }
                 } else if isAppleAtmosActive {
                     atmosEngine.play()
-                    isPlaying = true
+                    isPlaying = atmosEngine.isPlaying
                 } else if isSpatialActive {
+                    if spatialEngine.didReachEOF, let track = currentTrack {
+                        resetProgressUI(for: track)
+                    }
                     spatialEngine.play()
                     isPlaying = spatialEngine.isPlaying
                 } else {
-                    halEngine.resumePlayback()
-                    isPlaying = true
+                    isPlaying = halEngine.resumePlayback()
                 }
             } else if !queue.isEmpty {
                 startLoadingTrack(queue[queueIndex].track, at: queueIndex, context: currentContext)
@@ -1295,6 +1360,7 @@ final class PlaybackViewModel: ObservableObject {
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
         nativeGaplessEnqueuedPath = nil
+        isLoadingTrack = false
         isPlaying = false
         isBuffering = false
         if isAppleAtmosActive {
@@ -1335,18 +1401,39 @@ final class PlaybackViewModel: ObservableObject {
         guard !queue.isEmpty else { return }
         let elapsed = Double(activeCurrentFrameValue) / Double(max(1, activeSampleRateValue))
         if elapsed > 3.0 {
-            // Restart current track
-            seek(to: 0)
+            restartCurrentTrack()
         } else if queueIndex == 0 {
             if repeatMode == .all {
                 let lastIndex = queue.count - 1
                 startLoadingTrack(queue[lastIndex].track, at: lastIndex, context: currentContext)
             } else {
-                seek(to: 0)
+                restartCurrentTrack()
             }
         } else {
             let prevIndex = min(queueIndex - 1, queue.count - 1)
             startLoadingTrack(queue[prevIndex].track, at: prevIndex, context: currentContext)
+        }
+    }
+
+    private func restartCurrentTrack() {
+        if !isSpatialActive && !isAppleAtmosActive {
+            if isPlaying, !isScrubbing, let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
+                AEC_SetCurrentFrame(halEngine.context, 0)
+                resetProgressUI(for: track)
+                startLoadingTrack(track, at: queue.indices.contains(queueIndex) ? queueIndex : 0, context: currentContext)
+                return
+            }
+            seek(to: 0)
+            return
+        }
+
+        seek(to: 0)
+        if isSpatialActive && isPlaying && !spatialEngine.isPlaying,
+           let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
+            startLoadingTrack(track, at: queue.indices.contains(queueIndex) ? queueIndex : 0, context: currentContext)
+        } else if isAppleAtmosActive && isPlaying {
+            atmosEngine.play()
+            isPlaying = atmosEngine.isPlaying
         }
     }
 
@@ -1356,11 +1443,21 @@ final class PlaybackViewModel: ObservableObject {
         enqueuedGaplessItemId = nil
         if isAppleAtmosActive {
             let dur = atmosEngine.durationSeconds > 0 ? atmosEngine.durationSeconds : (currentTrack?.duration ?? 0.0)
-            atmosEngine.seek(to: clamped * dur)
+            let targetSec = clamped * dur
+            atmosEngine.seek(to: targetSec)
+            if !isScrubbing {
+                playbackProgress = clamped
+                currentTimeString = formatTime(targetSec)
+            }
         } else if isSpatialActive {
             let total = spatialEngine.totalFramesValue
             let target = Int64(clamped * Double(total))
-            _ = spatialEngine.seek(to: target)
+            let ok = spatialEngine.seek(to: target)
+            if ok && !isScrubbing {
+                let sr = max(1, activeSampleRateValue)
+                playbackProgress = clamped
+                currentTimeString = formatTime(Double(target) / Double(sr))
+            }
         } else {
             let total  = halEngine.totalFramesValue
             let target = UInt64(clamped * Double(total))
@@ -1629,8 +1726,15 @@ final class PlaybackViewModel: ObservableObject {
         sourceSampleRate: UInt32 = 0,
         autoPlay: Bool = true
     ) async {
+        guard !Task.isCancelled else { return }
         loadGeneration &+= 1
         let myGeneration = loadGeneration
+        isLoadingTrack       = true
+        defer {
+            if myGeneration == loadGeneration {
+                isLoadingTrack = false
+            }
+        }
         errorMessage         = nil
         isBuffering          = true
         isPlaying            = false
@@ -1640,6 +1744,9 @@ final class PlaybackViewModel: ObservableObject {
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
         nativeGaplessEnqueuedPath = nil
+        if (resumeAtFrame ?? 0) == 0 {
+            resetProgressUI(for: track)
+        }
 
         // CRITICAL: Perform synchronous file I/O and bookmark resolution on a background thread
         // to prevent locking up the main thread (beachballing) on slow network/cloud drives.
@@ -1806,7 +1913,7 @@ final class PlaybackViewModel: ObservableObject {
                     }
                     if autoPlay {
                         atmosEngine.play()
-                        self.isPlaying = true
+                        self.isPlaying = atmosEngine.isPlaying
                     } else {
                         self.isPlaying = false
                     }
@@ -1988,10 +2095,15 @@ final class PlaybackViewModel: ObservableObject {
                 }
             }
 
-            AEC_SetIsPlaying(halEngine.context, true)
-            isPlaying = true
+            if autoPlay {
+                AEC_SetIsPlaying(halEngine.context, true)
+                isPlaying = true
+            } else {
+                AEC_SetIsPlaying(halEngine.context, false)
+                isPlaying = false
+            }
             // Ephemeral tracks (id <= 0) must never trigger DB writes such as incrementPlayCount
-            if enrichedTrack.id > 0 {
+            if autoPlay && enrichedTrack.id > 0 {
                 onTrackPlayed?(enrichedTrack.id)
             }
         } else {
@@ -2269,6 +2381,27 @@ final class PlaybackViewModel: ObservableObject {
         if repeatMode == .one,
            let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
             let targetIndex = queue.indices.contains(queueIndex) ? queueIndex : 0
+            resetProgressUI(for: track)
+            if isSpatialActive && spatialEngine.isLoaded {
+                if spatialEngine.seek(to: 0) {
+                    spatialEngine.play()
+                    if spatialEngine.isPlaying {
+                        isPlaying = true
+                        if track.id > 0 { onTrackPlayed?(track.id) }
+                        updateNowPlayingInfo()
+                        return
+                    }
+                }
+            } else if isAppleAtmosActive && atmosEngine.isLoaded {
+                atmosEngine.seek(to: 0)
+                atmosEngine.play()
+                if atmosEngine.isPlaying {
+                    isPlaying = true
+                    if track.id > 0 { onTrackPlayed?(track.id) }
+                    updateNowPlayingInfo()
+                    return
+                }
+            }
             startLoadingTrack(track, at: targetIndex, context: currentContext)
         } else if queue.isEmpty {
             stopAtEndOfQueue()
@@ -2282,6 +2415,9 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     func syncFromEngine() {
+        if isLoadingTrack {
+            return
+        }
         if isAppleAtmosActive {
             let currentSec = atmosEngine.currentTimeSeconds
             let dur = atmosEngine.durationSeconds > 0 ? atmosEngine.durationSeconds : (currentTrack?.duration ?? 0.0)
@@ -2435,10 +2571,15 @@ final class PlaybackViewModel: ObservableObject {
                     return
                 }
                 if self.isSpatialActive {
-                    self.spatialEngine.updateOutputDevice(self.halEngine.currentDeviceID)
-                    self.activeAudioPlaybackMode = self.spatialEngine.activePlaybackMode
-                    self.isPlaying = self.spatialEngine.isPlaying
-                    self.updateNowPlayingInfo()
+                    if !self.isLoadingTrack {
+                        self.spatialEngine.updateOutputDevice(self.halEngine.currentDeviceID)
+                        self.activeAudioPlaybackMode = self.spatialEngine.activePlaybackMode
+                        self.isPlaying = self.spatialEngine.isPlaying
+                        self.updateNowPlayingInfo()
+                    }
+                    return
+                }
+                if self.isLoadingTrack {
                     return
                 }
                 let shouldResume = wasPlaying || self.isPlaying || self.isBuffering

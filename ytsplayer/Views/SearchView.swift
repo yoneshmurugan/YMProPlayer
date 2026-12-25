@@ -439,7 +439,8 @@ private struct SearchSongRow: View {
             Spacer()
 
             HStack(spacing: 5) {
-                if MultichannelBadgeHelper.isMultichannel(track) {
+                let isMultichannel = MultichannelBadgeHelper.isMultichannel(track)
+                if isMultichannel {
                     DolbyInlineIcon(
                         height: 7.5,
                         color: isActive ? accentColor : .primary.opacity(0.68)
@@ -448,7 +449,7 @@ private struct SearchSongRow: View {
                 if isHiRes {
                     miniBadge("Hi-Res", color: Color(red: 0.9, green: 0.75, blue: 0.2))
                 }
-                if !formatExtension.isEmpty {
+                if !isMultichannel && !formatExtension.isEmpty {
                     miniBadge(formatExtension, color: .secondary)
                 }
             }

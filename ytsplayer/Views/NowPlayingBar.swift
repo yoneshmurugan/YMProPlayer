@@ -1208,13 +1208,185 @@ struct AlbumCornerFormatBadges: View {
     }
 }
 
+// MARK: - Shared Spatial Audio Controls Section
+
+/// Reusable master Spatial Audio toggle + collapsible configuration dropdown.
+/// Shared across Settings → Audio, SignalPathPopoverView, and NowPlayingBar's Spatial popover.
+struct SpatialAudioControlsSection: View {
+    @ObservedObject var vm: PlaybackViewModel
+    var isCompact: Bool = false
+    var initiallyExpanded: Bool = true
+    @State private var isExpanded: Bool
+
+    private static let orderedModes: [SpatialAudioMode] = [.off, .default, .dryStudio, .movie]
+
+    init(vm: PlaybackViewModel, isCompact: Bool = false, initiallyExpanded: Bool = true) {
+        self.vm = vm
+        self.isCompact = isCompact
+        self.initiallyExpanded = initiallyExpanded
+        self._isExpanded = State(initialValue: vm.isSpatialAudioEnabled && initiallyExpanded)
+    }
+
+    private var isSystemSpatialLocked: Bool {
+        vm.useAppleAtmosDecoder || vm.isAppleAtmosActive
+    }
+
+    private var masterSubtitle: String {
+        guard vm.isSpatialAudioEnabled else {
+            return "Binaural spatial rendering for multichannel tracks"
+        }
+        if isSystemSpatialLocked {
+            return "System Spatial Engine (Beta)"
+        }
+        return vm.spatialMode.displayName
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: isExpanded && vm.isSpatialAudioEnabled ? 10 : 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Spatial Audio")
+                        .font(.system(size: isCompact ? 12 : 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                    Text(masterSubtitle)
+                        .font(.system(size: isCompact ? 10 : 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if vm.isSpatialAudioEnabled {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isExpanded.toggle()
+                        }
+                    }) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(isExpanded ? "Hide Spatial Audio options" : "Show Spatial Audio options")
+                }
+
+                Toggle("", isOn: Binding(
+                    get: { vm.isSpatialAudioEnabled },
+                    set: { enabled in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            vm.setSpatialAudioEnabled(enabled)
+                            isExpanded = enabled
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            if vm.isSpatialAudioEnabled && isExpanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    Divider().opacity(0.35)
+
+                    // Renderer Mode Dropdown
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Renderer Mode")
+                            .font(.system(size: isCompact ? 10.5 : 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $vm.spatialMode) {
+                            ForEach(Self.orderedModes, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .disabled(isSystemSpatialLocked)
+                    .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
+
+                    // Gain Trim
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Gain Trim")
+                            .font(.system(size: isCompact ? 10.5 : 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $vm.spatialGainTrim) {
+                            ForEach(SpatialGainTrim.allCases, id: \.self) { trim in
+                                Text(trim.displayName).tag(trim)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
+                    .disabled(isSystemSpatialLocked)
+                    .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
+
+                    Divider().opacity(0.25)
+
+                    // Discrete HDMI 5.1/7.1 LPCM Toggle
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("Discrete HDMI 5.1/7.1 LPCM")
+                                .font(.system(size: isCompact ? 11.5 : 12.5, weight: .semibold, design: .rounded))
+                            Text("Applies on >2ch outputs; stereo falls back to Spatial / downmix.")
+                                .font(.system(size: isCompact ? 9.5 : 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: $vm.hdmiDiscreteSurroundEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    // System Spatial Engine (Beta) Toggle
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("System Spatial Engine (Beta)")
+                                .font(.system(size: isCompact ? 11.5 : 12.5, weight: .semibold, design: .rounded))
+                            Text("Overrides Renderer Mode & Gain Trim on Atmos JOC tracks using macOS AVPlayer.")
+                                .font(.system(size: isCompact ? 9.5 : 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: $vm.useAppleAtmosDecoder)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(isCompact ? 10 : 0)
+        .background {
+            if isCompact {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            }
+        }
+        .onChange(of: vm.isSpatialAudioEnabled) { _, enabled in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isExpanded = enabled
+            }
+        }
+    }
+}
+
 // MARK: - Spatial Audio Popover View
 
 struct SpatialAudioPopoverView: View {
     @ObservedObject var vm: PlaybackViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let isSystemSpatialLocked = vm.useAppleAtmosDecoder || vm.isAppleAtmosActive
+
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 6) {
                 DolbyInlineIcon(height: 11, color: .primary.opacity(0.9))
                 Text("Spatial Audio")
@@ -1246,8 +1418,6 @@ struct SpatialAudioPopoverView: View {
             .padding(.vertical, 7)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            let isSystemSpatialLocked = vm.isAppleAtmosActive || (vm.useAppleAtmosDecoder && vm.currentTrack?.isAtmosJOC == true)
-
             if vm.isDiscreteSurroundActive {
                 CompactTrackBadgePill(
                     text: "Discrete HDMI · \(vm.spatialChannelLayoutLabel ?? "5.1") LPCM",
@@ -1260,44 +1430,7 @@ struct SpatialAudioPopoverView: View {
                 )
             }
 
-            if vm.currentTrack?.isAtmosJOC == true {
-                Toggle("System Spatial Engine (Beta)", isOn: $vm.useAppleAtmosDecoder)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-            }
-
-            // Mode Picker (greyed out when System Spatial AVPlayer route is active)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Renderer Mode")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.secondary)
-                Picker("", selection: $vm.spatialMode) {
-                    ForEach(SpatialAudioMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.radioGroup)
-            }
-            .disabled(isSystemSpatialLocked)
-            .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
-
-            // Gain Trim Toggle (greyed out when System Spatial AVPlayer route is active)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Gain Trim")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.secondary)
-                Picker("", selection: $vm.spatialGainTrim) {
-                    ForEach(SpatialGainTrim.allCases, id: \.self) { trim in
-                        Text(trim.displayName).tag(trim)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-            }
-            .disabled(isSystemSpatialLocked)
-            .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
+            SpatialAudioControlsSection(vm: vm, isCompact: true, initiallyExpanded: true)
 
             Divider().opacity(0.35)
 
@@ -1314,7 +1447,7 @@ struct SpatialAudioPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 296)
     }
 }
 

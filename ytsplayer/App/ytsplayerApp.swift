@@ -136,6 +136,38 @@ struct OpenWindowButton: View {
     }
 }
 
+private struct MainWindowChromeConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            configure(view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            configure(nsView.window)
+        }
+    }
+
+    private func configure(_ window: NSWindow?) {
+        guard let window else { return }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate {
     // SwiftUI 13+ automatically handles Dock clicks to reopen Window scenes,
     // so we don't need manual NSApp hacks here anymore!
@@ -160,6 +192,7 @@ struct ytsplayerApp: App {
                 .environmentObject(themeManager)
                 .preferredColorScheme(themeManager.themeMode.colorScheme)
                 .tint(themeManager.accentColor.color)
+                .background(MainWindowChromeConfigurator())
                 .onOpenURL { url in
                     // Start accessing the secure URL provided by Finder
                     _ = url.startAccessingSecurityScopedResource()
@@ -192,6 +225,7 @@ struct ytsplayerApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             // File menu: Add Music Folder… (replaces default New Window)
             CommandGroup(replacing: .newItem) {

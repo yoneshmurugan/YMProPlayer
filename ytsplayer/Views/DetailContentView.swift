@@ -107,7 +107,10 @@ struct DetailContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black.opacity(themeManager.themeMode == .light ? 0.02 : 0.12))
+            .background(
+                Color.black.opacity(themeManager.themeMode == .light ? 0.02 : 0.12)
+                    .ignoresSafeArea(.container, edges: .top)
+            )
             .safeAreaInset(edge: .bottom) {
                 Color.clear.frame(height: 120)
             }
@@ -199,6 +202,7 @@ struct DetailContentView: View {
 
             if showInspector {
                 Divider()
+                    .ignoresSafeArea(.container, edges: .top)
                 NowPlayingInspectorView(vm: playbackVM) {
                     if playbackVM.currentTrack != nil {
                         showFullScreenPlayer = true
@@ -206,11 +210,12 @@ struct DetailContentView: View {
                 }
                 .frame(width: 280)
                 .layoutPriority(1)
-                .background(themeManager.glassIntensity.material) // Match standard sidebar feel
+                .background(themeManager.glassIntensity.material, ignoresSafeAreaEdges: .top) // Match standard sidebar feel and bleed behind titlebar
                 .transition(.move(edge: .trailing))
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.75), value: showInspector)
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: {

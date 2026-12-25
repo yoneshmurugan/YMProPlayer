@@ -20,8 +20,6 @@ struct SettingsView: View {
     @AppStorage("isGaplessEnabled") private var isGaplessEnabled = false
     @AppStorage("isBitPerfect") private var isBitPerfect = false
     @AppStorage("sampleRatePreRollMs") private var sampleRatePreRollMs = 0
-    @AppStorage("hdmiDiscreteSurroundEnabled") private var hdmiDiscreteSurroundEnabled = true
-    @AppStorage("useAppleAtmosDecoder") private var useAppleAtmosDecoder = false
     @State private var hogModeEnabled = false
     @AppStorage("replayGainMode") private var replayGainMode = "off"
     @AppStorage("autoFetchArtistMetadata") private var autoFetchArtistMetadata = true
@@ -400,35 +398,7 @@ struct SettingsView: View {
             }
 
             Section("Multichannel & Spatial") {
-                VStack(alignment: .leading, spacing: 3) {
-                    Toggle(isOn: $hdmiDiscreteSurroundEnabled) {
-                        HStack {
-                            Text("Discrete HDMI 5.1/7.1 LPCM")
-                            InfoButton(
-                                title: "Discrete HDMI 5.1/7.1 LPCM",
-                                description: "Sends untouched discrete 5.1 or 7.1 planar PCM channels directly to AV receivers and multichannel interfaces over HDMI, DisplayPort, or Thunderbolt instead of binaural spatial rendering."
-                            )
-                        }
-                    }
-                    Text("Applies on >2ch output devices; stereo outputs fall back to Spatial / downmix.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Toggle(isOn: $useAppleAtmosDecoder) {
-                        HStack {
-                            Text("System Spatial Engine (Beta)")
-                            InfoButton(
-                                title: "System Spatial Engine (Beta)",
-                                description: "Uses macOS's native AVPlayer spatial route for Atmos JOC / E-AC-3 tracks instead of the default multichannel spatial decoder."
-                            )
-                        }
-                    }
-                    Text("Uses macOS native AVPlayer spatial routing for Atmos JOC tracks.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                SpatialAudioControlsSection(vm: playbackVM, isCompact: false, initiallyExpanded: true)
             }
         }
         .formStyle(.grouped)

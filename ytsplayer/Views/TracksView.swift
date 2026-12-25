@@ -557,25 +557,10 @@ struct TracksView: View {
                 .lineLimit(1)
 
             if MultichannelBadgeHelper.isMultichannel(track) {
-                let ext = track.sortType
-                HStack(spacing: 4) {
-                    DolbyInlineIcon(
-                        height: 8,
-                        color: currentTrackId == track.id ? Color.purple : Color.primary.opacity(0.6)
-                    )
-                    if !ext.isEmpty {
-                        Text(ext)
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .tracking(0.3)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1.5)
-                            .foregroundStyle(.secondary)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
-                            .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
-                    }
-                }
+                DolbyInlineIcon(
+                    height: 8,
+                    color: currentTrackId == track.id ? Color.purple : Color.primary.opacity(0.6)
+                )
             }
 
             if track.isFavorite {
@@ -851,25 +836,10 @@ struct TrackRow: View, Equatable {
                         .foregroundStyle(isPlaying ? Color.purple : Color.white)
                         .lineLimit(1)
                     if MultichannelBadgeHelper.isMultichannel(track) {
-                        let ext = track.sortType
-                        HStack(spacing: 4) {
-                            DolbyInlineIcon(
-                                height: 8,
-                                color: isPlaying ? Color.purple : Color.white.opacity(0.65)
-                            )
-                            if !ext.isEmpty {
-                                Text(ext)
-                                    .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                                    .tracking(0.3)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 4.5)
-                                    .padding(.vertical, 1.5)
-                                    .foregroundStyle(.secondary)
-                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
-                                    .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
-                            }
-                        }
+                        DolbyInlineIcon(
+                            height: 8,
+                            color: isPlaying ? Color.purple : Color.white.opacity(0.65)
+                        )
                     }
                 }
             }
