@@ -323,7 +323,7 @@ struct NowPlayingBar: View {
                                         : (vm.spatialMode == .off ? .cyan : Color(red: 0.56, green: 0.78, blue: 1.0)))
                                 let spatialTitle: String = {
                                     if vm.isAppleAtmosActive {
-                                        return "Atmos · AV"
+                                        return "System Spatial"
                                     }
                                     if vm.isDiscreteSurroundActive {
                                         return "Discrete \(vm.spatialChannelLayoutLabel ?? "LPCM")"
@@ -830,6 +830,8 @@ struct SpatialAudioPopoverView: View {
             .padding(.vertical, 7)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
+            let isSystemSpatialLocked = vm.isAppleAtmosActive || (vm.useAppleAtmosDecoder && vm.currentTrack?.isAtmosJOC == true)
+
             if vm.isDiscreteSurroundActive {
                 CompactTrackBadgePill(
                     text: "Discrete HDMI · \(vm.spatialChannelLayoutLabel ?? "5.1") LPCM",
@@ -837,19 +839,19 @@ struct SpatialAudioPopoverView: View {
                 )
             } else if vm.isAppleAtmosActive {
                 CompactTrackBadgePill(
-                    text: "Apple Atmos (AVPlayer)",
+                    text: "System Spatial (AVPlayer)",
                     accent: MultichannelBadgeHelper.atmosGold
                 )
             }
 
             if vm.currentTrack?.isAtmosJOC == true {
-                Toggle("Apple Atmos (Experimental)", isOn: $vm.useAppleAtmosDecoder)
+                Toggle("System Spatial Engine (Beta)", isOn: $vm.useAppleAtmosDecoder)
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
             }
 
-            // Mode Picker
+            // Mode Picker (greyed out when System Spatial AVPlayer route is active)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Renderer Mode")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -862,8 +864,10 @@ struct SpatialAudioPopoverView: View {
                 .labelsHidden()
                 .pickerStyle(.radioGroup)
             }
+            .disabled(isSystemSpatialLocked)
+            .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
 
-            // Gain Trim Toggle
+            // Gain Trim Toggle (greyed out when System Spatial AVPlayer route is active)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Gain Trim")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -876,6 +880,8 @@ struct SpatialAudioPopoverView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
             }
+            .disabled(isSystemSpatialLocked)
+            .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
 
             Divider().opacity(0.35)
 
@@ -883,7 +889,9 @@ struct SpatialAudioPopoverView: View {
                 Image(systemName: "info.circle")
                     .font(.system(size: 11))
                     .foregroundStyle(.cyan)
-                Text("EQ, Crossfeed, ReplayGain, and Bit-Perfect are bypassed for multichannel playback.")
+                Text(isSystemSpatialLocked
+                     ? "System Spatial controls rendering, height cues, and loudness automatically. Turn it off to switch renderer modes."
+                     : "EQ, Crossfeed, ReplayGain, and Bit-Perfect are bypassed for multichannel playback.")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -418,14 +418,14 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Toggle(isOn: $useAppleAtmosDecoder) {
                         HStack {
-                            Text("Apple Atmos Decoder (Experimental)")
+                            Text("System Spatial Engine (Beta)")
                             InfoButton(
-                                title: "Apple Atmos Decoder (Experimental)",
-                                description: "Uses macOS's system AVPlayer Dolby Atmos route for Atmos JOC / E-AC-3 tracks instead of the default multichannel spatial decoder."
+                                title: "System Spatial Engine (Beta)",
+                                description: "Uses macOS's native AVPlayer spatial route for Atmos JOC / E-AC-3 tracks instead of the default multichannel spatial decoder."
                             )
                         }
                     }
-                    Text("Uses macOS system AVPlayer Atmos route for Atmos JOC tracks.")
+                    Text("Uses macOS native AVPlayer spatial routing for Atmos JOC tracks.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }

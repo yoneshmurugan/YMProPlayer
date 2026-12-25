@@ -81,7 +81,7 @@ final class AppleAtmosPlayerEngine {
             Task { @MainActor [weak self] in
                 guard let self = self, self.playerItem === observedItem else { return }
                 if observedItem.status == .failed {
-                    self.lastError = observedItem.error?.localizedDescription ?? "Apple Atmos playback failed."
+                    self.lastError = observedItem.error?.localizedDescription ?? "System Spatial playback failed."
                     self.isPlaying = false
                 }
             }
@@ -123,7 +123,7 @@ final class AppleAtmosPlayerEngine {
             let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor [weak self] in
                 guard let self = self, self.playerItem === item else { return }
-                self.lastError = err?.localizedDescription ?? "Apple Atmos playback ended with an error."
+                self.lastError = err?.localizedDescription ?? "System Spatial playback ended with an error."
                 self.isPlaying = false
             }
         }
@@ -149,8 +149,12 @@ final class AppleAtmosPlayerEngine {
 
     func stop() {
         removeObservers()
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
+        if let p = player {
+            p.pause()
+            p.isMuted = true
+            p.replaceCurrentItem(with: nil)
+            p.audioOutputDeviceUniqueID = nil
+        }
         player = nil
         playerItem = nil
         isPlaying = false

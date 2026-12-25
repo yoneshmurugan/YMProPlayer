@@ -15,7 +15,14 @@ final class PlaybackDefaultsTests: XCTestCase {
         "allowDownsampling",
         "outputDeviceUID",
         "outputDeviceID",
-        "repeatMode"
+        "repeatMode",
+        "perOutputEQLockEnabled",
+        "perOutputEQProfilesJSON",
+        "dspEqGains",
+        "dspEqPreampDB",
+        "dspEqPresetName",
+        "useAppleAtmosDecoder",
+        "hdmiDiscreteSurroundEnabled"
     ]
 
     private var savedDefaults: [String: Any] = [:]
@@ -51,7 +58,7 @@ final class PlaybackDefaultsTests: XCTestCase {
 
     @MainActor
     func testFreshPlaybackDefaultsAreDisabled() {
-        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled"] {
+        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "perOutputEQLockEnabled", "useAppleAtmosDecoder"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
 
@@ -71,7 +78,7 @@ final class PlaybackDefaultsTests: XCTestCase {
 
     @MainActor
     func testBitPerfectAndHogPersistenceAcrossReinitialization() {
-        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled"] {
+        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "perOutputEQLockEnabled", "useAppleAtmosDecoder"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
 
@@ -98,7 +105,7 @@ final class PlaybackDefaultsTests: XCTestCase {
 
     @MainActor
     func testVolumeControlLockRulesAndSoftwareMuteBehavior() {
-        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled"] {
+        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "perOutputEQLockEnabled", "useAppleAtmosDecoder"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
 

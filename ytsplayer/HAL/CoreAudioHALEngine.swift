@@ -815,6 +815,113 @@ final class CoreAudioHALEngine {
         return false
     }
 
+    private func setupAndStartIOProcAsync(
+        generation: UInt64,
+        expectedSampleRate: Double,
+        maintainHogMode: Bool
+    ) async -> (succeeded: Bool, lastStatus: OSStatus) {
+        if ioProcID != nil {
+            stopPlayback()
+        }
+
+        guard currentDeviceID != kAudioObjectUnknown,
+              isValidOutputDevice(currentDeviceID),
+              isDeviceAlive(currentDeviceID) else {
+            NSLog("[ytsplayer] setupAndStartIOProcAsync aborted: device \(currentDeviceID) is unknown, invalid, or not alive.")
+            return (false, kAudioHardwareBadDeviceError)
+        }
+
+        var lastStatus: OSStatus = -1
+        var didBounceReleaseHog = false
+        let maxRetries = 6
+
+        for i in 1...maxRetries {
+            guard !Task.isCancelled, generation == loadGeneration else {
+                return (false, lastStatus)
+            }
+            guard isValidOutputDevice(currentDeviceID), isDeviceAlive(currentDeviceID) else {
+                NSLog("[ytsplayer] setupAndStartIOProcAsync aborted during retry \(i): device \(currentDeviceID) disappeared.")
+                return (false, kAudioHardwareBadDeviceError)
+            }
+
+            // After a Hog Mode bounce on EAGAIN (35), re-acquire Hog Mode and re-assert sample rate
+            // before attempting to start the IOProc again.
+            if didBounceReleaseHog {
+                didBounceReleaseHog = false
+                if maintainHogMode && !checkHogMode() {
+                    _ = acquireHogMode()
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    guard !Task.isCancelled, generation == loadGeneration else {
+                        return (false, lastStatus)
+                    }
+                }
+                if expectedSampleRate > 0,
+                   let nominal = currentNominalSampleRate(),
+                   abs(nominal - expectedSampleRate) >= 1.0 {
+                    _ = await setHardwareSampleRate(expectedSampleRate)
+                    guard !Task.isCancelled, generation == loadGeneration else {
+                        return (false, lastStatus)
+                    }
+                }
+            }
+
+            var procID: AudioDeviceIOProcID? = nil
+            let createStatus = AudioEngine_CreateIOProc(currentDeviceID, context, &procID)
+
+            if createStatus == noErr, let p = procID {
+                ioProcID = p
+
+                // Non-blocking settle time so DispatchQueue.main listeners & AVPlayer teardown keep draining.
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled,
+                      generation == loadGeneration,
+                      isValidOutputDevice(currentDeviceID),
+                      isDeviceAlive(currentDeviceID) else {
+                    AudioDeviceStop(currentDeviceID, p)
+                    AudioEngine_DestroyIOProc(currentDeviceID, p)
+                    ioProcID = nil
+                    return (false, lastStatus)
+                }
+
+                let startStatus = AudioDeviceStart(currentDeviceID, p)
+                if startStatus == noErr {
+                    NSLog("[ytsplayer] IOProc created and started successfully on attempt \(i).")
+                    return (true, noErr)
+                } else {
+                    lastStatus = startStatus
+                    NSLog("[ytsplayer] AudioDeviceStart failed (status: \(startStatus)). Destroying IOProc and retrying \(i)/\(maxRetries)...")
+                    AudioDeviceStop(currentDeviceID, p)
+                    AudioEngine_DestroyIOProc(currentDeviceID, p)
+                    ioProcID = nil
+
+                    // Error 35 (EAGAIN) commonly happens when Hog Mode is grabbed while AVPlayer's
+                    // AudioQueueObject / coreaudiod is still tearing down. Temporarily releasing Hog Mode
+                    // during backoff lets coreaudiod finish the handoff before re-acquiring on the next attempt.
+                    if startStatus == OSStatus(EAGAIN),
+                       maintainHogMode,
+                       i >= 2,
+                       i < maxRetries,
+                       (isHogMode || checkHogMode()) {
+                        NSLog("[ytsplayer] Temporarily releasing Hog Mode on attempt \(i) to clear CoreAudio EAGAIN (35)...")
+                        _ = releaseHogMode()
+                        didBounceReleaseHog = true
+                    }
+                }
+            } else {
+                lastStatus = createStatus
+                NSLog("[ytsplayer] AudioEngine_CreateIOProc failed (status: \(createStatus)). Retrying \(i)/\(maxRetries)...")
+            }
+
+            if i < maxRetries {
+                let backoffNs = UInt64(150_000_000 * i)
+                try? await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+
+        NSLog("[ytsplayer] setupAndStartIOProcAsync completely failed after \(maxRetries) attempts (lastStatus: \(lastStatus)).")
+        return (false, lastStatus)
+    }
+
     @discardableResult
     func resumePlayback() -> Bool {
         if ioProcID == nil {
@@ -1073,12 +1180,28 @@ final class CoreAudioHALEngine {
             let total = AEC_GetTotalFrames(context)
             AEC_SetTotalFrames(context, total / UInt64(ratio))
 
-            guard setupAndStartIOProc() else {
-                if acquiredTransientHog && checkHogMode() {
+            let ioResult = await setupAndStartIOProcAsync(
+                generation: myGeneration,
+                expectedSampleRate: hardwareRate,
+                maintainHogMode: userHogEnabled || acquiredTransientHog
+            )
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    if checkHogMode() { _ = releaseHogMode() }
+                    cleanupDecoders()
+                }
+                return false
+            }
+            guard ioResult.succeeded else {
+                if checkHogMode() {
                     _ = releaseHogMode()
                 }
-                lastLoadError = "Sample rate switch failed: could not start audio output stream."
-                NSLog("[ytsplayer] loadTrack failed: setupAndStartIOProc returned false")
+                if ioResult.lastStatus == OSStatus(EAGAIN) {
+                    lastLoadError = "Audio output device is busy (error 35). Please try again or disable Hog Mode."
+                } else {
+                    lastLoadError = "Sample rate switch failed: could not start audio output stream."
+                }
+                NSLog("[ytsplayer] loadTrack failed: setupAndStartIOProcAsync returned false (status: \(ioResult.lastStatus))")
                 cleanupDecoders()
                 return false
             }
@@ -1112,8 +1235,22 @@ final class CoreAudioHALEngine {
                     if myGeneration == loadGeneration { cleanupDecoders() }
                     return false
                 }
-                guard reasserted, setupAndStartIOProc() else {
-                    if acquiredTransientHog && checkHogMode() {
+                let reassertIO = reasserted
+                    ? await setupAndStartIOProcAsync(
+                        generation: myGeneration,
+                        expectedSampleRate: hardwareRate,
+                        maintainHogMode: userHogEnabled || acquiredTransientHog
+                    )
+                    : (succeeded: false, lastStatus: OSStatus(-1))
+                if Task.isCancelled || myGeneration != loadGeneration {
+                    if myGeneration == loadGeneration {
+                        if checkHogMode() { _ = releaseHogMode() }
+                        cleanupDecoders()
+                    }
+                    return false
+                }
+                guard reasserted, reassertIO.succeeded else {
+                    if checkHogMode() {
                         _ = releaseHogMode()
                     }
                     lastLoadError = "Sample rate switch failed after audio driver wakeup (expected \(Self.formatSampleRate(hardwareRate)))."
@@ -1156,8 +1293,27 @@ final class CoreAudioHALEngine {
             } else if !userHogEnabled && checkHogMode() {
                 _ = releaseHogMode()
             }
-            guard setupAndStartIOProc() else {
-                lastLoadError = "Failed to start audio output stream."
+            let ioResult = await setupAndStartIOProcAsync(
+                generation: myGeneration,
+                expectedSampleRate: 0,
+                maintainHogMode: userHogEnabled
+            )
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    if checkHogMode() { _ = releaseHogMode() }
+                    cleanupDecoders()
+                }
+                return false
+            }
+            guard ioResult.succeeded else {
+                if checkHogMode() {
+                    _ = releaseHogMode()
+                }
+                if ioResult.lastStatus == OSStatus(EAGAIN) {
+                    lastLoadError = "Audio output device is busy (error 35). Please try again or disable Hog Mode."
+                } else {
+                    lastLoadError = "Failed to start audio output stream."
+                }
                 cleanupDecoders()
                 return false
             }

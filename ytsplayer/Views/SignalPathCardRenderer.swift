@@ -175,7 +175,7 @@ struct SignalPathDetails: Equatable, Sendable {
             let isSpatial = (mode == .spatialBinaural)
             let rendererLabel: String
             if isAtmosAV {
-                rendererLabel = "Apple Atmos (AVPlayer System Route)"
+                rendererLabel = "System Spatial Route (AVPlayer)"
             } else if isDiscrete {
                 rendererLabel = "Direct Multichannel LPCM Pass-Through"
             } else if isSpatial {
@@ -206,7 +206,7 @@ struct SignalPathDetails: Equatable, Sendable {
                 ? "\(rateTransition) (\(isSpatial ? "AUSpatialMixer" : (isDiscrete ? "AUHAL" : "Linear")))"
                 : "Native 1:1 (\(outRateStr))"
 
-            let qualityTitle = isAtmosAV ? "Apple Atmos (AVPlayer System Route)" : mode.displayName
+            let qualityTitle = isAtmosAV ? "System Spatial Route (AVPlayer)" : mode.displayName
             let qualitySubtitle: String = {
                 if isAtmosAV { return "macOS system policy controls height rendering" }
                 if isDiscrete { return "Untouched \(layout) LPCM direct to \(deviceName)" }

@@ -1023,8 +1023,11 @@ final class SpatialAudioTests: XCTestCase {
             "isBitPerfect",
             "dspEqEnabled",
             "dspCrossfeedEnabled",
+            "perOutputEQLockEnabled",
             SpatialAudioMode.userDefaultsKey,
-            SpatialGainTrim.userDefaultsKey
+            SpatialGainTrim.userDefaultsKey,
+            SpatialAudioMode.useAppleAtmosDecoderKey,
+            SpatialAudioMode.hdmiDiscreteSurroundKey
         ]
         let previousValues = Dictionary(
             uniqueKeysWithValues: defaultsKeys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
@@ -1050,6 +1053,8 @@ final class SpatialAudioTests: XCTestCase {
         vm.eqEnabled = true
         vm.crossfeedEnabled = true
         vm.isBitPerfect = true
+        vm.useAppleAtmosDecoder = false
+        vm.hdmiDiscreteSurroundEnabled = false
         vm.spatialMode = .default
         vm.spatialGainTrim = .plus6dB
 

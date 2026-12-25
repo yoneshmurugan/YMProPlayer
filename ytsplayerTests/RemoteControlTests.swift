@@ -18,7 +18,14 @@ final class RemoteControlTests: XCTestCase {
         "outputDeviceUID",
         "outputDeviceID",
         "repeatMode",
-        "replayGainMode"
+        "replayGainMode",
+        "perOutputEQLockEnabled",
+        "perOutputEQProfilesJSON",
+        "dspEqGains",
+        "dspEqPreampDB",
+        "dspEqPresetName",
+        "useAppleAtmosDecoder",
+        "hdmiDiscreteSurroundEnabled"
     ]
 
     private nonisolated(unsafe) var savedStandardDefaults: [String: Any] = [:]
@@ -31,7 +38,7 @@ final class RemoteControlTests: XCTestCase {
                 savedStandardDefaults[key] = value
             }
         }
-        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "repeatMode"] {
+        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "repeatMode", "perOutputEQLockEnabled", "useAppleAtmosDecoder"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }

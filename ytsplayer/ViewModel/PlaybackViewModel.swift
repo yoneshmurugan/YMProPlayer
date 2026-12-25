@@ -350,6 +350,25 @@ final class PlaybackViewModel: ObservableObject {
     @Published var useAppleAtmosDecoder: Bool = SpatialAudioMode.loadUseAppleAtmosDecoder() {
         didSet {
             UserDefaults.standard.set(useAppleAtmosDecoder, forKey: SpatialAudioMode.useAppleAtmosDecoderKey)
+            guard oldValue != useAppleAtmosDecoder,
+                  let track = currentTrack,
+                  track.isAtmosJOC,
+                  (isSpatialActive || isAppleAtmosActive) else {
+                return
+            }
+            let resumeFrame = activeCurrentFrameValue
+            let sourceSR = UInt32(max(0, activeSampleRateValue))
+            let wasPlaying = isPlaying
+            loadGeneration &+= 1
+            loadTask?.cancel()
+            loadTask = Task {
+                await self.loadAndPlay(
+                    track: track,
+                    resumeAtFrame: resumeFrame,
+                    sourceSampleRate: sourceSR,
+                    autoPlay: wasPlaying
+                )
+            }
         }
     }
 
@@ -710,21 +729,30 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func applyOutputEQProfileIfAvailable(for deviceUID: String) {
-        guard perOutputEQLockEnabled,
-              !deviceUID.isEmpty,
-              let profile = outputEQStore.profile(for: deviceUID) else { return }
+        guard perOutputEQLockEnabled, !deviceUID.isEmpty else { return }
         isApplyingOutputEQProfile = true
         defer { isApplyingOutputEQProfile = false }
-        eqGains = EQPresetStore.normalizeGains(profile.gains)
-        eqPreampDB = EQPresetStore.clampPreamp(profile.preampDB)
-        activeEQPresetName = profile.presetName
-        eqEnabled = profile.eqEnabled
-        crossfeedEnabled = profile.crossfeedEnabled
-        if profile.eqEnabled || profile.crossfeedEnabled {
-            isBitPerfect = false
-            if isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
-                setHogMode(false)
+
+        if let profile = outputEQStore.profile(for: deviceUID) {
+            eqGains = EQPresetStore.normalizeGains(profile.gains)
+            eqPreampDB = EQPresetStore.clampPreamp(profile.preampDB)
+            activeEQPresetName = profile.presetName
+            eqEnabled = profile.eqEnabled
+            crossfeedEnabled = profile.crossfeedEnabled
+            if profile.eqEnabled || profile.crossfeedEnabled {
+                isBitPerfect = false
+                if isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
+                    setHogMode(false)
+                }
             }
+        } else {
+            // New output device with no saved profile yet: start clean (Flat / EQ Off)
+            // instead of leaking the previous device's EQ onto this output.
+            eqGains = Array(repeating: 0.0, count: 10)
+            eqPreampDB = 0.0
+            activeEQPresetName = "Flat"
+            eqEnabled = false
+            crossfeedEnabled = false
         }
     }
 
@@ -1390,7 +1418,12 @@ final class PlaybackViewModel: ObservableObject {
 
     // MARK: - Private
 
-    private func loadAndPlay(track: TrackViewModel, resumeAtFrame: UInt64? = nil, sourceSampleRate: UInt32 = 0) async {
+    private func loadAndPlay(
+        track: TrackViewModel,
+        resumeAtFrame: UInt64? = nil,
+        sourceSampleRate: UInt32 = 0,
+        autoPlay: Bool = true
+    ) async {
         loadGeneration &+= 1
         let myGeneration = loadGeneration
         errorMessage         = nil
@@ -1551,7 +1584,7 @@ final class PlaybackViewModel: ObservableObject {
                 return
             }
 
-            // Optional experimental Apple Atmos AVPlayer route for Atmos JOC tracks
+            // Optional opt-in system spatial AVPlayer route for Atmos JOC tracks
             if useAppleAtmosDecoder && enrichedTrack.isAtmosJOC {
                 spatialEngine.stop()
                 self.isSpatialActive = false
@@ -1565,8 +1598,12 @@ final class PlaybackViewModel: ObservableObject {
                         let sr = Double(max(1, sourceSampleRate > 0 ? Int(sourceSampleRate) : enrichedTrack.sampleRate))
                         atmosEngine.seek(to: Double(resumeFrame) / sr)
                     }
-                    atmosEngine.play()
-                    self.isPlaying = true
+                    if autoPlay {
+                        atmosEngine.play()
+                        self.isPlaying = true
+                    } else {
+                        self.isPlaying = false
+                    }
                     if enrichedTrack.id > 0 {
                         onTrackPlayed?(enrichedTrack.id)
                     }
@@ -1575,11 +1612,24 @@ final class PlaybackViewModel: ObservableObject {
                 } else {
                     atmosEngine.stop()
                     self.isAppleAtmosActive = false
-                    NSLog("[ytsplayer] Apple Atmos AVPlayer fallback to SpatialAudioEngine: \(atmosEngine.lastError ?? "unknown")")
+                    NSLog("[ytsplayer] System Spatial AVPlayer fallback to SpatialAudioEngine: \(atmosEngine.lastError ?? "unknown")")
                 }
             } else {
+                let wasUsingAVPlayer = isAppleAtmosActive || atmosEngine.isLoaded || atmosEngine.isPlaying
                 atmosEngine.stop()
                 self.isAppleAtmosActive = false
+                if wasUsingAVPlayer {
+                    // Let AVPlayer's underlying AudioQueue/FigFilePlayer detach from the device
+                    // before SpatialOutputAU opens it.
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if myGeneration == loadGeneration {
+                            isBuffering = false
+                            isPlaying = false
+                        }
+                        return
+                    }
+                }
             }
 
             spatialEngine.hdmiDiscreteSurroundEnabled = hdmiDiscreteSurroundEnabled
@@ -1616,8 +1666,12 @@ final class PlaybackViewModel: ObservableObject {
                     }
                 }
 
-                spatialEngine.play()
-                self.isPlaying = spatialEngine.isPlaying
+                if autoPlay {
+                    spatialEngine.play()
+                    self.isPlaying = spatialEngine.isPlaying
+                } else {
+                    self.isPlaying = false
+                }
                 if enrichedTrack.id > 0 {
                     onTrackPlayed?(enrichedTrack.id)
                 }
@@ -1634,7 +1688,22 @@ final class PlaybackViewModel: ObservableObject {
         }
 
         // Stereo track (<= 2 ch): tear down spatial engine and run bit-perfect HAL path verbatim
+        let wasUsingAVPlayer = isAppleAtmosActive || atmosEngine.isLoaded || atmosEngine.isPlaying
+        let wasUsingSpatial = isSpatialActive || spatialEngine.isLoaded || spatialEngine.isPlaying
         stopSpatialEngineIfNeeded()
+        if wasUsingAVPlayer || wasUsingSpatial {
+            // Give AVPlayer's AudioQueueObject / SpatialOutputAU a brief non-blocking settle
+            // window to release its CoreAudio HAL IO context before changing SR or acquiring Hog Mode.
+            let settleNs: UInt64 = wasUsingAVPlayer ? 200_000_000 : 50_000_000
+            try? await Task.sleep(nanoseconds: settleNs)
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    isBuffering = false
+                    isPlaying = false
+                }
+                return
+            }
+        }
 
         // Apply ReplayGain based on settings (consistent "off" default across app & Signal Path)
         let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
