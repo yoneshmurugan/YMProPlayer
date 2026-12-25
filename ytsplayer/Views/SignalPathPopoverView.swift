@@ -31,6 +31,11 @@ struct SignalPathPopoverView: View {
 
     private var qualityAccent: Color {
         guard playbackVM.currentTrack != nil else { return .secondary }
+        if details.isMultichannel {
+            return playbackVM.activeAudioPlaybackMode == .spatialBinaural
+                ? Color(red: 0.56, green: 0.78, blue: 1.0)
+                : .cyan
+        }
         if playbackVM.currentDownsampleRatio > 1 { return .orange }
         if details.dspActive { return .blue }
         if details.isBitPerfect { return Color(red: 0.78, green: 0.52, blue: 1.0) }
@@ -39,6 +44,9 @@ struct SignalPathPopoverView: View {
 
     private var qualityIcon: String {
         guard playbackVM.currentTrack != nil else { return "waveform" }
+        if details.isMultichannel {
+            return playbackVM.activeAudioPlaybackMode == .spatialBinaural ? "headphones" : "hifispeaker.2.fill"
+        }
         if playbackVM.currentDownsampleRatio > 1 { return "arrow.down.right.circle.fill" }
         if details.dspActive { return "slider.horizontal.3" }
         if details.isBitPerfect { return "sparkles" }
@@ -64,7 +72,7 @@ struct SignalPathPopoverView: View {
                         icon: "music.note",
                         title: "Track",
                         accent: playbackVM.currentTrack != nil ? Color(red: 0.78, green: 0.52, blue: 1.0) : .secondary,
-                        badge: playbackVM.currentTrack == nil ? nil : (info.isHiRes ? "HI-RES" : "LOSSLESS"),
+                        badge: playbackVM.currentTrack == nil ? nil : (info.isAtmosJOC ? "ATMOS" : (info.isMultichannel ? info.channelLayout : (info.isHiRes ? "HI-RES" : "LOSSLESS"))),
                         lines: playbackVM.currentTrack != nil
                             ? [info.trackDetail, info.gaplessLabel]
                             : [info.trackDetail],
@@ -95,7 +103,9 @@ struct SignalPathPopoverView: View {
                         icon: "dot.radiowaves.left.and.right",
                         title: "Output",
                         accent: info.isHogMode ? .orange : .cyan,
-                        badge: info.isHogMode ? "EXCLUSIVE" : "SHARED HAL",
+                        badge: info.isMultichannel
+                            ? (playbackVM.activeAudioPlaybackMode == .discreteSurround ? (info.channelLayout ?? "LPCM") : "STEREO")
+                            : (info.isHogMode ? "EXCLUSIVE" : "SHARED HAL"),
                         lines: [
                             info.outputModeLabel,
                             info.outputFormatLabel,
@@ -198,12 +208,14 @@ struct SignalPathPopoverView: View {
                     .disabled(dspActive)
                 }
 
-                if dspActive {
+                if dspActive || info.isMultichannel {
                     HStack(spacing: 6) {
                         Image(systemName: "info.circle.fill")
                             .font(.system(size: 10))
-                            .foregroundStyle(.blue)
-                        Text("Bit-Perfect & Hog Mode are disabled while EQ or Crossfeed is active.")
+                            .foregroundStyle(info.isMultichannel ? .cyan : .blue)
+                        Text(info.isMultichannel
+                             ? "Bit-Perfect & Hog Mode are bypassed during multichannel spatial playback."
+                             : "Bit-Perfect & Hog Mode are disabled while EQ or Crossfeed is active.")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -398,11 +410,11 @@ struct SignalPathPopoverView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text("DSP")
+                    Text(info.isMultichannel ? "Renderer" : "DSP")
                         .font(.system(size: 12, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
 
-                    Text(info.dspActive ? "FLOAT32" : "BYPASS")
+                    Text(info.isMultichannel ? (info.dspActive ? "SPATIAL" : "DOWNMIX") : (info.dspActive ? "FLOAT32" : "BYPASS"))
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 6)
@@ -411,17 +423,19 @@ struct SignalPathPopoverView: View {
 
                     Spacer(minLength: 4)
 
-                    Button("Studio…") {
-                        dismiss()
-                        if let onOpenEqualizer {
-                            onOpenEqualizer()
-                        } else {
-                            NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
+                    if !info.isMultichannel {
+                        Button("Studio…") {
+                            dismiss()
+                            if let onOpenEqualizer {
+                                onOpenEqualizer()
+                            } else {
+                                NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.accentColor)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color.accentColor)
                 }
 
                 Text(info.dspFormatLabel)

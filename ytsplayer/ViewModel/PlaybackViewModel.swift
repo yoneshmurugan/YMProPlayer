@@ -105,7 +105,8 @@ final class PlaybackViewModel: ObservableObject {
     var onTrackPlayed: ((Int64) -> Void)?
 
     var isVolumeControlLocked: Bool {
-        (isBitPerfect && isHogMode) || (isBitPerfect && !hasHardwareVolume)
+        if isSpatialActive || isAppleAtmosActive { return false }
+        return (isBitPerfect && isHogMode) || (isBitPerfect && !hasHardwareVolume)
     }
 
     private var usesHardwareVolumeControl: Bool {
@@ -137,7 +138,13 @@ final class PlaybackViewModel: ObservableObject {
                 }
                 return
             }
-            if usesHardwareVolumeControl {
+            if isAppleAtmosActive {
+                atmosEngine.setVolume(Float(volume))
+                atmosEngine.setMuted(volume <= 0.0001)
+            } else if isSpatialActive {
+                spatialEngine.setVolume(Float(volume))
+                spatialEngine.setMuted(volume <= 0.0001)
+            } else if usesHardwareVolumeControl {
                 halEngine.softwareVolume = 1.0
                 halEngine.setHardwareVolume(Float32(volume))
             } else {
@@ -173,7 +180,9 @@ final class PlaybackViewModel: ObservableObject {
     
     func adjustHardwareVolume(by delta: Float32) {
         guard !isVolumeControlLocked else { return }
-        if usesHardwareVolumeControl {
+        if isSpatialActive || isAppleAtmosActive {
+            self.volume = max(0.0, min(1.0, volume + Double(delta)))
+        } else if usesHardwareVolumeControl {
             let current = halEngine.getHardwareVolume() ?? Float32(volume)
             let newVol = max(0.0, min(1.0, current + delta))
             halEngine.softwareVolume = 1.0
@@ -189,7 +198,29 @@ final class PlaybackViewModel: ObservableObject {
 
     func toggleHardwareMute() {
         guard !isVolumeControlLocked else { return }
-        if usesHardwareVolumeControl {
+        if isAppleAtmosActive {
+            let current = Float32(volume)
+            if current > 0.01 {
+                lastNonMuteVolume = current
+                self.volume = 0.0
+                atmosEngine.setMuted(true)
+            } else {
+                let restore = lastNonMuteVolume > 0.01 ? lastNonMuteVolume : 0.5
+                self.volume = Double(restore)
+                atmosEngine.setMuted(false)
+            }
+        } else if isSpatialActive {
+            let current = Float32(volume)
+            if current > 0.01 {
+                lastNonMuteVolume = current
+                self.volume = 0.0
+                spatialEngine.setMuted(true)
+            } else {
+                let restore = lastNonMuteVolume > 0.01 ? lastNonMuteVolume : 0.5
+                self.volume = Double(restore)
+                spatialEngine.setMuted(false)
+            }
+        } else if usesHardwareVolumeControl {
             let current = halEngine.getHardwareVolume() ?? Float32(volume)
             if current > 0.01 {
                 lastNonMuteVolume = current
@@ -220,7 +251,7 @@ final class PlaybackViewModel: ObservableObject {
 
     func adjustVolume(by delta: Double) {
         guard !isVolumeControlLocked else { return }
-        let current = usesHardwareVolumeControl ? Double(halEngine.getHardwareVolume() ?? Float32(volume)) : volume
+        let current = (!isSpatialActive && !isAppleAtmosActive && usesHardwareVolumeControl) ? Double(halEngine.getHardwareVolume() ?? Float32(volume)) : volume
         let newVol = max(0.0, min(1.0, current + delta))
         self.volume = newVol
     }
@@ -231,12 +262,13 @@ final class PlaybackViewModel: ObservableObject {
         didSet {
             halEngine.eqEnabled = eqEnabled
             UserDefaults.standard.set(eqEnabled, forKey: "dspEqEnabled")
-            if eqEnabled {
+            if eqEnabled && !isApplyingOutputEQProfile {
                 self.isBitPerfect = false
                 if self.isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
                     self.setHogMode(false)
                 }
             }
+            saveCurrentOutputEQProfileIfNeeded()
         }
     }
     
@@ -244,12 +276,13 @@ final class PlaybackViewModel: ObservableObject {
         didSet {
             halEngine.crossfeedEnabled = crossfeedEnabled
             UserDefaults.standard.set(crossfeedEnabled, forKey: "dspCrossfeedEnabled")
-            if crossfeedEnabled {
+            if crossfeedEnabled && !isApplyingOutputEQProfile {
                 self.isBitPerfect = false
                 if self.isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
                     self.setHogMode(false)
                 }
             }
+            saveCurrentOutputEQProfileIfNeeded()
         }
     }
     
@@ -259,6 +292,7 @@ final class PlaybackViewModel: ObservableObject {
                 halEngine.setEQBandGain(index: index, gainDB: gain)
             }
             UserDefaults.standard.set(eqGains, forKey: "dspEqGains")
+            saveCurrentOutputEQProfileIfNeeded()
         }
     }
 
@@ -274,16 +308,129 @@ final class PlaybackViewModel: ObservableObject {
             }
             halEngine.setEQPreamp(db: clamped)
             UserDefaults.standard.set(clamped, forKey: "dspEqPreampDB")
+            saveCurrentOutputEQProfileIfNeeded()
         }
     }
 
     @Published var activeEQPresetName: String = UserDefaults.standard.string(forKey: "dspEqPresetName") ?? "Flat" {
         didSet {
             UserDefaults.standard.set(activeEQPresetName, forKey: "dspEqPresetName")
+            saveCurrentOutputEQProfileIfNeeded()
+        }
+    }
+
+    @Published var perOutputEQLockEnabled: Bool = false {
+        didSet {
+            guard !isApplyingOutputEQProfile else { return }
+            outputEQStore.isEnabled = perOutputEQLockEnabled
+            if perOutputEQLockEnabled {
+                saveCurrentOutputEQProfileIfNeeded()
+            }
         }
     }
 
     @Published private(set) var activeReplayGainDB: Double? = nil
+
+    // ── Spatial / Multichannel State ────────────────────────────────────────
+
+    @Published private(set) var isSpatialActive: Bool = false
+    @Published private(set) var isAppleAtmosActive: Bool = false
+    @Published private(set) var activeAudioPlaybackMode: AudioPlaybackMode = .stereoBitPerfect
+
+    @Published var hdmiDiscreteSurroundEnabled: Bool = SpatialAudioMode.loadHDMIDiscreteSurround() {
+        didSet {
+            UserDefaults.standard.set(hdmiDiscreteSurroundEnabled, forKey: SpatialAudioMode.hdmiDiscreteSurroundKey)
+            spatialEngine.hdmiDiscreteSurroundEnabled = hdmiDiscreteSurroundEnabled
+            if isSpatialActive {
+                activeAudioPlaybackMode = spatialEngine.activePlaybackMode
+            }
+        }
+    }
+
+    @Published var useAppleAtmosDecoder: Bool = SpatialAudioMode.loadUseAppleAtmosDecoder() {
+        didSet {
+            UserDefaults.standard.set(useAppleAtmosDecoder, forKey: SpatialAudioMode.useAppleAtmosDecoderKey)
+        }
+    }
+
+    var isDiscreteSurroundActive: Bool {
+        isSpatialActive && spatialEngine.isDiscreteSurroundActive
+    }
+
+    @Published var spatialMode: SpatialAudioMode {
+        didSet {
+            spatialEngine.setSpatialMode(spatialMode)
+            if isSpatialActive {
+                activeAudioPlaybackMode = spatialEngine.activePlaybackMode
+            }
+        }
+    }
+
+    @Published var spatialGainTrim: SpatialGainTrim {
+        didSet {
+            spatialEngine.setGainTrim(spatialGainTrim)
+        }
+    }
+
+    var isMultichannelTrack: Bool {
+        (currentTrack?.channels ?? 0) > 2 || isSpatialActive || isAppleAtmosActive
+    }
+
+    var spatialOutputTypeLabel: String {
+        spatialEngine.detectedOutputTypeLabel
+    }
+
+    var spatialLatencySeconds: Double {
+        spatialEngine.latencySeconds
+    }
+
+    var spatialOutputSampleRate: Double {
+        spatialEngine.outputSampleRate
+    }
+
+    var spatialActivePresetID: Int32 {
+        spatialEngine.activePresetID
+    }
+
+    var spatialIsUsingPersonalizedHRTF: Bool {
+        spatialEngine.isUsingPersonalizedHRTF
+    }
+
+    var spatialChannelLayoutLabel: String? {
+        if let layout = currentTrack?.channelLayout?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !layout.isEmpty {
+            return layout
+        }
+        let channels = currentTrack?.channels ?? (isSpatialActive ? spatialEngine.currentChannelCount : 0)
+        guard channels > 2 else { return nil }
+        return MultichannelMediaProber.channelLayoutLabel(
+            layoutTag: isSpatialActive ? spatialEngine.currentChannelLayoutTag : nil,
+            channelCount: channels
+        )
+    }
+
+    var activeCurrentFrameValue: UInt64 {
+        if isAppleAtmosActive {
+            return UInt64(max(0.0, atmosEngine.currentTimeSeconds * Double(max(1, activeSampleRateValue))))
+        }
+        return isSpatialActive ? UInt64(max(0, spatialEngine.currentFrameValue)) : halEngine.currentFrameValue
+    }
+
+    var activeTotalFramesValue: UInt64 {
+        if isAppleAtmosActive {
+            let dur = atmosEngine.durationSeconds > 0 ? atmosEngine.durationSeconds : (currentTrack?.duration ?? 0.0)
+            return UInt64(max(0.0, dur * Double(max(1, activeSampleRateValue))))
+        }
+        return isSpatialActive ? UInt64(max(0, spatialEngine.totalFramesValue)) : halEngine.totalFramesValue
+    }
+
+    var activeSampleRateValue: Int {
+        if isSpatialActive && spatialEngine.currentSampleRate > 0 {
+            return spatialEngine.currentSampleRate
+        }
+        let engineSR = Int(halEngine.context.pointee.sampleRate)
+        return engineSR > 0 ? engineSR : currentSampleRate
+    }
 
     var usesSoftwareVolume: Bool {
         !isBitPerfect && !usesHardwareVolumeControl
@@ -321,6 +468,12 @@ final class PlaybackViewModel: ObservableObject {
     }
     
     let halEngine: CoreAudioHALEngine
+    private let spatialEngine: SpatialAudioEngine
+    private let atmosEngine: AppleAtmosPlayerEngine
+    private let outputEQStore: OutputEQProfileStore
+    private var isApplyingOutputEQProfile: Bool = false
+    private var lastEQDeviceUID: String = ""
+    private var lastEQDeviceName: String = ""
     private let db: DatabasePool?
     private var gaplessTrackEnqueued: Bool = false
     private var enqueuedGaplessItemId: UUID?
@@ -354,9 +507,34 @@ final class PlaybackViewModel: ObservableObject {
         }
     }
 
-    init(halEngine: CoreAudioHALEngine, db: DatabasePool? = nil) {
+    init(
+        halEngine: CoreAudioHALEngine,
+        db: DatabasePool? = nil,
+        spatialEngine: SpatialAudioEngine? = nil,
+        atmosEngine: AppleAtmosPlayerEngine? = nil,
+        outputEQStore: OutputEQProfileStore? = nil
+    ) {
         self.halEngine = halEngine
+        let resolvedSpatialEngine = spatialEngine ?? SpatialAudioEngine()
+        let resolvedAtmosEngine = atmosEngine ?? AppleAtmosPlayerEngine()
+        let resolvedOutputEQStore = outputEQStore ?? OutputEQProfileStore()
+        self.spatialEngine = resolvedSpatialEngine
+        self.atmosEngine = resolvedAtmosEngine
+        self.outputEQStore = resolvedOutputEQStore
+        self.spatialMode = resolvedSpatialEngine.spatialMode
+        self.spatialGainTrim = resolvedSpatialEngine.gainTrim
         self.db = db
+        resolvedSpatialEngine.onPlaybackEnded = { [weak self] in
+            guard let self, self.isSpatialActive else { return }
+            self.handleTrackCompletion()
+        }
+        resolvedAtmosEngine.onPlaybackEnded = { [weak self] in
+            guard let self, self.isAppleAtmosActive else { return }
+            self.handleTrackCompletion()
+        }
+        self.isApplyingOutputEQProfile = true
+        self.perOutputEQLockEnabled = resolvedOutputEQStore.isEnabled
+        self.isApplyingOutputEQProfile = false
         startPoller()
         observeDeviceChanges()
         observeHogModeChanges()
@@ -376,6 +554,11 @@ final class PlaybackViewModel: ObservableObject {
         for (index, gain) in self.eqGains.enumerated() {
             self.halEngine.setEQBandGain(index: index, gainDB: gain)
         }
+        if self.perOutputEQLockEnabled {
+            self.applyOutputEQProfileIfAvailable(for: self.halEngine.currentDeviceUID)
+        }
+        self.lastEQDeviceUID = self.halEngine.currentDeviceUID
+        self.lastEQDeviceName = self.currentDeviceName
         
         setupRemoteCommandCenter()
     }
@@ -421,6 +604,7 @@ final class PlaybackViewModel: ObservableObject {
         guard items.indices.contains(startIndex) || trackOverride != nil else { return }
         let targetTrack = trackOverride ?? items[startIndex].track
         if items.allSatisfy({ $0.track.id > 0 }) && !retainedExternalScopedURLs.isEmpty {
+            stopSpatialEngineIfNeeded()
             halEngine.stopAndResetForClearQueue()
             releaseExternalScopedURLs()
         }
@@ -464,8 +648,11 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func tryEnqueueNextGaplessTrack() {
+        guard !isSpatialActive && !isAppleAtmosActive else { return }
         guard let targetIndex = nextGaplessTargetIndex() else { return }
         let nextItem = queue[targetIndex]
+        // Multichannel tracks must transition through SpatialAudioEngine, not stereo gapless
+        guard nextItem.track.channels <= 2 else { return }
         // Gapless requires same sample rate for true seamlessness
         if nextItem.track.sampleRate == currentSampleRate {
             halEngine.enqueueNextTrack(filePath: nextItem.track.filePath)
@@ -478,12 +665,67 @@ final class PlaybackViewModel: ObservableObject {
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
         guard isPlaying,
+              !isSpatialActive,
+              !isAppleAtmosActive,
               !isScrubbing,
               UserDefaults.standard.bool(forKey: "isGaplessEnabled"),
               playbackProgress > 0.95 else {
             return
         }
         tryEnqueueNextGaplessTrack()
+    }
+
+    private func stopSpatialEngineIfNeeded() {
+        if isSpatialActive || spatialEngine.isLoaded || spatialEngine.isPlaying {
+            spatialEngine.stop()
+        }
+        if isAppleAtmosActive || atmosEngine.isLoaded || atmosEngine.isPlaying {
+            atmosEngine.stop()
+        }
+        if isSpatialActive {
+            isSpatialActive = false
+        }
+        if isAppleAtmosActive {
+            isAppleAtmosActive = false
+        }
+        if activeAudioPlaybackMode != .stereoBitPerfect {
+            activeAudioPlaybackMode = .stereoBitPerfect
+        }
+    }
+
+    private func saveCurrentOutputEQProfileIfNeeded(deviceUIDOverride: String? = nil, deviceNameOverride: String? = nil) {
+        guard !isApplyingOutputEQProfile, perOutputEQLockEnabled else { return }
+        let uid = deviceUIDOverride ?? halEngine.currentDeviceUID
+        guard !uid.isEmpty else { return }
+        let name = deviceNameOverride ?? currentDeviceName
+        outputEQStore.save(OutputEQProfile(
+            deviceUID: uid,
+            deviceName: name,
+            eqEnabled: eqEnabled,
+            presetName: activeEQPresetName,
+            gains: eqGains,
+            preampDB: eqPreampDB,
+            crossfeedEnabled: crossfeedEnabled
+        ))
+    }
+
+    private func applyOutputEQProfileIfAvailable(for deviceUID: String) {
+        guard perOutputEQLockEnabled,
+              !deviceUID.isEmpty,
+              let profile = outputEQStore.profile(for: deviceUID) else { return }
+        isApplyingOutputEQProfile = true
+        defer { isApplyingOutputEQProfile = false }
+        eqGains = EQPresetStore.normalizeGains(profile.gains)
+        eqPreampDB = EQPresetStore.clampPreamp(profile.preampDB)
+        activeEQPresetName = profile.presetName
+        eqEnabled = profile.eqEnabled
+        crossfeedEnabled = profile.crossfeedEnabled
+        if profile.eqEnabled || profile.crossfeedEnabled {
+            isBitPerfect = false
+            if isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
+                setHogMode(false)
+            }
+        }
     }
 
     private func releaseExternalScopedURLs() {
@@ -623,6 +865,7 @@ final class PlaybackViewModel: ObservableObject {
             loadGeneration &+= 1
             loadTask?.cancel()
             loadTask = nil
+            stopSpatialEngineIfNeeded()
             halEngine.stopAndResetForClearQueue()
             releaseExternalScopedURLs()
             retainedExternalScopedURLs = result.scopedURLs
@@ -675,6 +918,7 @@ final class PlaybackViewModel: ObservableObject {
                     loadGeneration &+= 1
                     loadTask?.cancel()
                     loadTask = nil
+                    stopSpatialEngineIfNeeded()
                     halEngine.stopAndResetForClearQueue()
                     isPlaying = false
                     isBuffering = false
@@ -697,6 +941,7 @@ final class PlaybackViewModel: ObservableObject {
                 loadGeneration &+= 1
                 loadTask?.cancel()
                 loadTask = nil
+                stopSpatialEngineIfNeeded()
                 halEngine.stopAndResetForClearQueue()
                 isPlaying = false
                 isBuffering = false
@@ -728,6 +973,7 @@ final class PlaybackViewModel: ObservableObject {
         needsDeviceReloadOnResume = false
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
+        stopSpatialEngineIfNeeded()
         halEngine.stopAndResetForClearQueue()
         isPlaying = false
         isBuffering = false
@@ -810,7 +1056,13 @@ final class PlaybackViewModel: ObservableObject {
     func togglePlayPause() {
         let ctx = halEngine.context
         if isPlaying {
-            AEC_SetIsPlaying(ctx, false)
+            if isAppleAtmosActive {
+                atmosEngine.pause()
+            } else if isSpatialActive {
+                spatialEngine.pause()
+            } else {
+                AEC_SetIsPlaying(ctx, false)
+            }
             isPlaying = false
         } else {
             if let track = currentTrack {
@@ -825,6 +1077,12 @@ final class PlaybackViewModel: ObservableObject {
                     loadTask = Task {
                         await loadAndPlay(track: track, resumeAtFrame: frame, sourceSampleRate: sourceSR)
                     }
+                } else if isAppleAtmosActive {
+                    atmosEngine.play()
+                    isPlaying = true
+                } else if isSpatialActive {
+                    spatialEngine.play()
+                    isPlaying = spatialEngine.isPlaying
                 } else {
                     halEngine.resumePlayback()
                     isPlaying = true
@@ -854,7 +1112,7 @@ final class PlaybackViewModel: ObservableObject {
 
     func skipPrevious() {
         guard !queue.isEmpty else { return }
-        let elapsed = Double(halEngine.currentFrameValue) / Double(max(1, currentSampleRate))
+        let elapsed = Double(activeCurrentFrameValue) / Double(max(1, activeSampleRateValue))
         if elapsed > 3.0 {
             // Restart current track
             seek(to: 0)
@@ -872,10 +1130,20 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     func seek(to fraction: Double) {
-        let total  = halEngine.totalFramesValue
-        let target = UInt64(fraction * Double(total))
-        halEngine.seek(to: target)
-        AEC_SetCurrentFrame(halEngine.context, target)
+        let clamped = max(0.0, min(1.0, fraction))
+        if isAppleAtmosActive {
+            let dur = atmosEngine.durationSeconds > 0 ? atmosEngine.durationSeconds : (currentTrack?.duration ?? 0.0)
+            atmosEngine.seek(to: clamped * dur)
+        } else if isSpatialActive {
+            let total = spatialEngine.totalFramesValue
+            let target = Int64(clamped * Double(total))
+            _ = spatialEngine.seek(to: target)
+        } else {
+            let total  = halEngine.totalFramesValue
+            let target = UInt64(clamped * Double(total))
+            halEngine.seek(to: target)
+            AEC_SetCurrentFrame(halEngine.context, target)
+        }
     }
 
     // MARK: - Remote Hooks & Power Management
@@ -1257,6 +1525,117 @@ final class PlaybackViewModel: ObservableObject {
             }
         }
         
+        // Route multichannel tracks (> 2 ch) to SpatialAudioEngine; keep stereo HAL path verbatim
+        if enrichedTrack.channels > 2 {
+            await halEngine.releaseForExternalEngine()
+            self.isHogMode = halEngine.isHogMode
+            self.activeReplayGainDB = nil
+            AEC_SetTrackReplayGain(halEngine.context, 1.0)
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    stopSpatialEngineIfNeeded()
+                    isBuffering = false
+                    isPlaying = false
+                }
+                return
+            }
+
+            let spatialTargetSR = enrichedTrack.sampleRate > 0 ? Double(enrichedTrack.sampleRate) : 48_000.0
+            _ = await halEngine.setHardwareSampleRate(spatialTargetSR)
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    stopSpatialEngineIfNeeded()
+                    isBuffering = false
+                    isPlaying = false
+                }
+                return
+            }
+
+            // Optional experimental Apple Atmos AVPlayer route for Atmos JOC tracks
+            if useAppleAtmosDecoder && enrichedTrack.isAtmosJOC {
+                spatialEngine.stop()
+                self.isSpatialActive = false
+                if atmosEngine.loadTrack(filePath: effectivePath, deviceUID: halEngine.currentDeviceUID) {
+                    isBuffering = false
+                    self.isAppleAtmosActive = true
+                    self.activeAudioPlaybackMode = .spatialBinaural
+                    atmosEngine.setVolume(Float(volume))
+                    atmosEngine.setMuted(volume <= 0.0001)
+                    if let resumeFrame = resumeAtFrame, resumeFrame > 0 {
+                        let sr = Double(max(1, sourceSampleRate > 0 ? Int(sourceSampleRate) : enrichedTrack.sampleRate))
+                        atmosEngine.seek(to: Double(resumeFrame) / sr)
+                    }
+                    atmosEngine.play()
+                    self.isPlaying = true
+                    if enrichedTrack.id > 0 {
+                        onTrackPlayed?(enrichedTrack.id)
+                    }
+                    updateNowPlayingInfo()
+                    return
+                } else {
+                    atmosEngine.stop()
+                    self.isAppleAtmosActive = false
+                    NSLog("[ytsplayer] Apple Atmos AVPlayer fallback to SpatialAudioEngine: \(atmosEngine.lastError ?? "unknown")")
+                }
+            } else {
+                atmosEngine.stop()
+                self.isAppleAtmosActive = false
+            }
+
+            spatialEngine.hdmiDiscreteSurroundEnabled = hdmiDiscreteSurroundEnabled
+            let resolvedDeviceID = halEngine.currentDeviceID != AudioObjectID(kAudioObjectUnknown)
+                ? halEngine.currentDeviceID
+                : (CoreAudioController.shared.getDefaultOutputDevice() ?? AudioObjectID(kAudioObjectUnknown))
+            let ok = spatialEngine.loadTrack(
+                filePath: effectivePath,
+                deviceID: resolvedDeviceID,
+                expectedSampleRate: spatialTargetSR
+            )
+            isBuffering = false
+            self.isHogMode = halEngine.isHogMode
+
+            if ok {
+                self.isSpatialActive = true
+                self.activeAudioPlaybackMode = spatialEngine.activePlaybackMode
+                if spatialEngine.currentSampleRate > 0 { self.currentSampleRate = spatialEngine.currentSampleRate }
+                if spatialEngine.currentBitDepth > 0 { self.currentBitDepth = spatialEngine.currentBitDepth }
+
+                spatialEngine.setVolume(Float(volume))
+                spatialEngine.setMuted(volume <= 0.0001)
+
+                if let resumeFrame = resumeAtFrame, resumeFrame > 0 {
+                    var targetFrame = resumeFrame
+                    let actualSR = spatialEngine.currentSampleRate
+                    if sourceSampleRate > 0 && actualSR > 0 && sourceSampleRate != UInt32(actualSR) {
+                        targetFrame = UInt64((Double(resumeFrame) / Double(sourceSampleRate)) * Double(actualSR))
+                    }
+                    let total = UInt64(max(0, spatialEngine.totalFramesValue))
+                    let clampedFrame = total > 0 ? min(targetFrame, total - 1) : targetFrame
+                    if clampedFrame > 0 {
+                        _ = spatialEngine.seek(to: Int64(clampedFrame))
+                    }
+                }
+
+                spatialEngine.play()
+                self.isPlaying = spatialEngine.isPlaying
+                if enrichedTrack.id > 0 {
+                    onTrackPlayed?(enrichedTrack.id)
+                }
+            } else {
+                spatialEngine.stop()
+                self.isSpatialActive = false
+                self.activeAudioPlaybackMode = .stereoBitPerfect
+                self.isPlaying = false
+                self.isHogMode = halEngine.isHogMode
+                errorMessage = spatialEngine.lastLoadError ?? "Failed to start multichannel spatial playback."
+            }
+            updateNowPlayingInfo()
+            return
+        }
+
+        // Stereo track (<= 2 ch): tear down spatial engine and run bit-perfect HAL path verbatim
+        stopSpatialEngineIfNeeded()
+
         // Apply ReplayGain based on settings (consistent "off" default across app & Signal Path)
         let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
         var gainScalar: Float = 1.0
@@ -1349,6 +1728,11 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func enrichTrackMetadataIfNeeded(_ track: TrackViewModel, filePath: String) async -> TrackViewModel {
+        let ext = (filePath as NSString).pathExtension.lowercased()
+        let isDolbyOrMP4 = ["mp4", "ac3", "eac3", "ec3"].contains(ext)
+        let needsSpatialProbe = (isDolbyOrMP4 && (track.channels == 0 || track.codecName == nil))
+            || (ext == "m4a" && track.channels == 0)
+            || (track.channels > 2 && (track.codecName == nil || track.channelLayout == nil))
         let isFallback = track.sampleRate == 0
             || track.bitDepth == 0
             || track.duration <= 0
@@ -1356,9 +1740,10 @@ final class PlaybackViewModel: ObservableObject {
             || track.artistName == "Unknown Artist"
             || track.albumTitle == "Finder"
             || track.albumTitle == "Unknown Album"
+            || needsSpatialProbe
         guard isFallback else { return track }
 
-        if track.id > 0, let db = self.db, let dbTrack = try? db.fetchTrack(byPath: filePath) {
+        if track.id > 0, !needsSpatialProbe, let db = self.db, let dbTrack = try? db.fetchTrack(byPath: filePath) {
             return dbTrack
         }
 
@@ -1371,6 +1756,10 @@ final class PlaybackViewModel: ObservableObject {
             var sampleRate = track.sampleRate
             var bitDepth = track.bitDepth
             var channels = track.channels
+            var bitrate = track.bitrate
+            var codecName = track.codecName
+            var channelLayout = track.channelLayout
+            var isAtmosJOC = track.isAtmosJOC
             var trackNumber = track.trackNumber
             var discNumber = track.discNumber
             var genre = track.genre
@@ -1434,6 +1823,35 @@ final class PlaybackViewModel: ObservableObject {
                    let dataPtr = meta.artworkData, meta.artworkSize > 0 {
                     let data = Data(bytes: dataPtr, count: meta.artworkSize)
                     artworkPath = ImageDownsampler.downsampleAndCache(artworkData: data, cacheDirectory: cacheDir)
+                }
+            }
+
+            // Probe Dolby/MP4/multichannel files using MultichannelMediaProber
+            if needsSpatialProbe || isDolbyOrMP4 || channels == 0 || channels > 2 || ext == "m4a" {
+                let probed = await MultichannelMediaProber.probe(url)
+                if probed.channelCount > 0 && (channels == 0 || needsSpatialProbe || probed.channelCount > 2) {
+                    channels = probed.channelCount
+                }
+                if let probedCodec = probed.codecName, !probedCodec.isEmpty {
+                    codecName = probedCodec
+                }
+                if let probedLayout = probed.channelLayoutLabel, !probedLayout.isEmpty {
+                    channelLayout = probedLayout
+                }
+                if probed.isAtmosJOC {
+                    isAtmosJOC = true
+                }
+                if probed.sampleRate > 0 && (sampleRate == 0 || probed.channelCount > 2) {
+                    sampleRate = probed.sampleRate
+                }
+                if probed.bitDepth > 0 && (bitDepth == 0 || probed.channelCount > 2) {
+                    bitDepth = probed.bitDepth
+                }
+                if let probedBitrate = probed.bitrate, probedBitrate > 0 && ((bitrate ?? 0) == 0 || probed.channelCount > 2) {
+                    bitrate = probedBitrate
+                }
+                if probed.duration > 0 && duration <= 0 {
+                    duration = probed.duration
                 }
             }
 
@@ -1541,7 +1959,7 @@ final class PlaybackViewModel: ObservableObject {
                 albumArtworkPath: artworkPath,
                 lyrics: lyrics,
                 fileSize: track.fileSize,
-                bitrate: track.bitrate,
+                bitrate: bitrate,
                 channels: channels,
                 playCount: track.playCount,
                 isFavorite: track.isFavorite,
@@ -1550,7 +1968,10 @@ final class PlaybackViewModel: ObservableObject {
                 comment: comment,
                 publisher: publisher,
                 isrc: isrc,
-                bpm: bpm
+                bpm: bpm,
+                codecName: codecName,
+                channelLayout: channelLayout,
+                isAtmosJOC: isAtmosJOC
             )
         }.value
 
@@ -1565,7 +1986,66 @@ final class PlaybackViewModel: ObservableObject {
             .sink { [weak self] _ in self?.syncFromEngine() }
     }
 
+    private func handleTrackCompletion() {
+        isPlaying = false
+        if repeatMode == .one,
+           let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
+            let targetIndex = queue.indices.contains(queueIndex) ? queueIndex : 0
+            startLoadingTrack(track, at: targetIndex, context: currentContext)
+        } else {
+            skipNext()
+        }
+    }
+
     func syncFromEngine() {
+        if isAppleAtmosActive {
+            let currentSec = atmosEngine.currentTimeSeconds
+            let dur = atmosEngine.durationSeconds > 0 ? atmosEngine.durationSeconds : (currentTrack?.duration ?? 0.0)
+            let enginePlaying = atmosEngine.isPlaying
+            if isPlaying != enginePlaying {
+                isPlaying = enginePlaying
+            }
+            if dur > 0 && !isScrubbing {
+                let newProgress = min(1.0, max(0.0, currentSec / dur))
+                if playbackProgress != newProgress {
+                    playbackProgress = newProgress
+                }
+            }
+            let newCurrent = formatTime(currentSec)
+            if currentTimeString != newCurrent { currentTimeString = newCurrent }
+            let newTotal = formatTime(dur)
+            if totalTimeString != newTotal { totalTimeString = newTotal }
+            if isBuffering { isBuffering = false }
+            return
+        }
+
+        if isSpatialActive {
+            let enginePlaying = spatialEngine.isPlaying
+            let currentFrame = activeCurrentFrameValue
+            let totalFrames = activeTotalFramesValue
+            let sampleRate = max(1, activeSampleRateValue)
+
+            if isPlaying != enginePlaying {
+                isPlaying = enginePlaying
+            }
+            let mode = spatialEngine.activePlaybackMode
+            if activeAudioPlaybackMode != mode {
+                activeAudioPlaybackMode = mode
+            }
+            if totalFrames > 0 && !isScrubbing {
+                let newProgress = min(1.0, Double(currentFrame) / Double(totalFrames))
+                if playbackProgress != newProgress {
+                    playbackProgress = newProgress
+                }
+            }
+            let newCurrent = formatTime(Double(currentFrame) / Double(sampleRate))
+            if currentTimeString != newCurrent { currentTimeString = newCurrent }
+            let newTotal = formatTime(Double(totalFrames) / Double(sampleRate))
+            if totalTimeString != newTotal { totalTimeString = newTotal }
+            if isBuffering { isBuffering = false }
+            return
+        }
+
         let enginePlaying = halEngine.isPlayingValue
         let currentFrame  = halEngine.currentFrameValue
         let totalFrames   = halEngine.totalFramesValue
@@ -1573,14 +2053,7 @@ final class PlaybackViewModel: ObservableObject {
 
         // Auto-advance queue on track end
         if isPlaying && totalFrames > 0 && currentFrame >= totalFrames {
-            isPlaying = false
-            if repeatMode == .one,
-               let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
-                let targetIndex = queue.indices.contains(queueIndex) ? queueIndex : 0
-                startLoadingTrack(track, at: targetIndex, context: currentContext)
-            } else {
-                skipNext()
-            }
+            handleTrackCompletion()
             return
         }
 
@@ -1653,7 +2126,29 @@ final class PlaybackViewModel: ObservableObject {
                 let previousSampleRate = (userInfo?["previousSampleRate"] as? UInt32) ?? UInt32(max(0, self.currentSampleRate))
 
                 self.isHogMode = self.halEngine.isHogMode
+                let incomingUID = self.halEngine.currentDeviceUID
+                if self.perOutputEQLockEnabled && !self.lastEQDeviceUID.isEmpty && self.lastEQDeviceUID != incomingUID {
+                    self.saveCurrentOutputEQProfileIfNeeded(
+                        deviceUIDOverride: self.lastEQDeviceUID,
+                        deviceNameOverride: self.lastEQDeviceName
+                    )
+                }
+                self.applyOutputEQProfileIfAvailable(for: incomingUID)
+                self.lastEQDeviceUID = incomingUID
+                self.lastEQDeviceName = self.currentDeviceName
                 self.syncVolumeModeState()
+                if self.isAppleAtmosActive {
+                    self.atmosEngine.updateOutputDeviceUID(incomingUID)
+                    self.updateNowPlayingInfo()
+                    return
+                }
+                if self.isSpatialActive {
+                    self.spatialEngine.updateOutputDevice(self.halEngine.currentDeviceID)
+                    self.activeAudioPlaybackMode = self.spatialEngine.activePlaybackMode
+                    self.isPlaying = self.spatialEngine.isPlaying
+                    self.updateNowPlayingInfo()
+                    return
+                }
                 let shouldResume = wasPlaying || self.isPlaying || self.isBuffering
                 
                 if shouldResume, let track = self.currentTrack {
@@ -1802,7 +2297,8 @@ final class PlaybackViewModel: ObservableObject {
                 }
             }
         }
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = halEngine.currentFrameValue > 0 ? (Double(halEngine.currentFrameValue) / Double(max(1, currentSampleRate))) : 0.0
+        let elapsedFrames = activeCurrentFrameValue
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedFrames > 0 ? (Double(elapsedFrames) / Double(max(1, activeSampleRateValue))) : 0.0
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         updateWidget()

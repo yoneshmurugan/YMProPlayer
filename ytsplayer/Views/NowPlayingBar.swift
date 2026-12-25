@@ -18,6 +18,7 @@ struct NowPlayingBar: View {
     @State private var isArtworkHovered = false
     @State private var isQueuePresented = false
     @State private var isDSPPresented = false
+    @State private var isSpatialPresented = false
     @State private var isFormatSignalPathPresented = false
     @State private var isModeSignalPathPresented = false
     @State private var isEQModalPresented = false
@@ -32,25 +33,16 @@ struct NowPlayingBar: View {
             // ── LEFT: Artwork + Track Info ────────────────────────────────
             HStack(spacing: 12) {
                 Button(action: { onArtworkTap?() }) {
-                    ZStack(alignment: .bottomTrailing) {
+                    ZStack {
                         artworkView
                             .frame(width: 56, height: 56)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .shadow(color: .black.opacity(0.3), radius: 5, y: 2)
-                        
-                        if (vm.currentTrack?.bitDepth ?? 0) >= 24 {
-                            if let nsImage = NSImage(named: "hires.png") {
-                                Image(nsImage: nsImage)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(height: 16)
-                                    .padding(4)
-                            }
-                        }
 
                         if isArtworkHovered && vm.currentTrack != nil {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.black.opacity(0.45))
+                                .fill(Color.black.opacity(0.48))
+                                .frame(width: 56, height: 56)
                                 .overlay(
                                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                                         .font(.system(size: 16, weight: .semibold))
@@ -59,6 +51,23 @@ struct NowPlayingBar: View {
                                 .transition(.opacity)
                         }
                     }
+                    .frame(width: 56, height: 56)
+                    .overlay(alignment: .bottomTrailing) {
+                        if !isArtworkHovered, let track = vm.currentTrack {
+                            if MultichannelBadgeHelper.isMultichannel(track) {
+                                DolbyMarkChip(height: 11)
+                                    .padding(4)
+                            } else if track.bitDepth >= 24, let nsImage = NSImage(named: "hires.png") {
+                                Image(nsImage: nsImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(height: 15)
+                                    .padding(4)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
@@ -83,22 +92,44 @@ struct NowPlayingBar: View {
                             .minimumScaleFactor(0.8)
                     }
                     
-                    // Badges (Moved from center to under artist) — clickable to inspect Signal Path
+                    // Minimal format indicator — clickable to inspect full Signal Path
                     if vm.currentSampleRate > 0 {
                         Button(action: { isFormatSignalPathPresented.toggle() }) {
-                            HStack(spacing: 4) {
-                                if vm.currentBitDepth >= 24 {
-                                    badge(text: "Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
-                                }
-                                let ext = (vm.currentTrack?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
-                                if !ext.isEmpty { badge(text: ext) }
-                                let kHz = vm.currentSampleRate / 1000
-                                let rateStr = "\(kHz)kHz"
-                                badge(text: rateStr)
-                                if vm.currentBitDepth > 0 {
-                                    badge(text: "\(vm.currentBitDepth)-bit")
+                            HStack(spacing: 5) {
+                                if let track = vm.currentTrack, MultichannelBadgeHelper.isMultichannel(track) {
+                                    // Sleek minimal Dolby/Spatial badge only (full rate/codec details live in Signal Path popover)
+                                    DolbyDoubleDLogo()
+                                        .fill(Color.primary.opacity(0.88))
+                                        .frame(width: 18, height: 9)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.primary.opacity(0.10)))
+                                        .overlay(Capsule().stroke(Color.primary.opacity(0.22), lineWidth: 0.7))
+                                    if track.isAtmosJOC {
+                                        Text("Atmos")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Color.primary.opacity(0.85))
+                                    } else if let layout = MultichannelBadgeHelper.channelBadgeText(for: track),
+                                              MultichannelBadgeHelper.codecBadgeText(for: track.codecName) == nil {
+                                        Text(layout)
+                                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Color.primary.opacity(0.75))
+                                    }
+                                } else {
+                                    if vm.currentBitDepth >= 24 {
+                                        badge(text: "Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                                    }
+                                    let ext = (vm.currentTrack?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
+                                    if !ext.isEmpty { badge(text: ext) }
+                                    let kHz = vm.currentSampleRate / 1000
+                                    badge(text: "\(kHz)kHz")
+                                    if vm.currentBitDepth > 0 {
+                                        badge(text: "\(vm.currentBitDepth)-bit")
+                                    }
                                 }
                             }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: true)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -278,29 +309,84 @@ struct NowPlayingBar: View {
                     .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
                 }
                 
-                if vm.isHogMode || vm.isBitPerfect {
-                    Button(action: { isModeSignalPathPresented.toggle() }) {
-                        HStack(spacing: 6) {
-                            if vm.isHogMode {
-                                modePill(title: "Hog Mode", color: .orange)
+                let showSpatialButton = vm.isMultichannelTrack
+                let showHogPill = vm.isHogMode && !vm.isSpatialActive
+                let showBitPerfectPill = vm.isBitPerfect && !vm.isSpatialActive && vm.activeAudioPlaybackMode == .stereoBitPerfect
+                if showSpatialButton || showHogPill || showBitPerfectPill {
+                    HStack(spacing: 6) {
+                        if showSpatialButton {
+                            Button(action: { isSpatialPresented.toggle() }) {
+                                let spatialColor: Color = vm.isAppleAtmosActive
+                                    ? MultichannelBadgeHelper.atmosGold
+                                    : (vm.isDiscreteSurroundActive
+                                        ? .green
+                                        : (vm.spatialMode == .off ? .cyan : Color(red: 0.56, green: 0.78, blue: 1.0)))
+                                let spatialTitle: String = {
+                                    if vm.isAppleAtmosActive {
+                                        return "Atmos · AV"
+                                    }
+                                    if vm.isDiscreteSurroundActive {
+                                        return "Discrete \(vm.spatialChannelLayoutLabel ?? "LPCM")"
+                                    }
+                                    switch vm.spatialMode {
+                                    case .off: return "Downmix"
+                                    case .default: return "Spatial"
+                                    case .movie: return "Spatial · Movie"
+                                    case .dryStudio: return "Spatial · Dry"
+                                    }
+                                }()
+                                HStack(spacing: 4) {
+                                    Image(systemName: vm.spatialMode == .off ? "speaker.wave.2.fill" : "headphones")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(spatialColor.opacity(0.95))
+                                    Text(spatialTitle)
+                                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(spatialColor.opacity(0.95))
+                                }
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: true)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(spatialColor.opacity(0.14)))
+                                .overlay(Capsule().stroke(spatialColor.opacity(0.45), lineWidth: 0.8))
+                                .shadow(color: spatialColor.opacity(0.45), radius: 5, x: 0, y: 0)
+                                .contentShape(Capsule())
                             }
-                            if vm.isBitPerfect {
-                                modePill(title: "Bit-Perfect", color: themeManager.accentColor.color)
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .help("Spatial Audio & Downmix Controls")
+                            .popover(isPresented: $isSpatialPresented, arrowEdge: .top) {
+                                SpatialAudioPopoverView(vm: vm)
                             }
                         }
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .help("Inspect Live Signal Path & Output Settings")
-                    .popover(isPresented: $isModeSignalPathPresented, arrowEdge: .top) {
-                        SignalPathPopoverView(
-                            playbackVM: vm,
-                            onOpenEqualizer: { isEQModalPresented = true }
-                        )
+
+                        if showHogPill || showBitPerfectPill {
+                            Button(action: { isModeSignalPathPresented.toggle() }) {
+                                HStack(spacing: 6) {
+                                    if showHogPill {
+                                        modePill(title: "Hog Mode", color: .orange)
+                                    }
+                                    if showBitPerfectPill {
+                                        modePill(title: "Bit-Perfect", color: themeManager.accentColor.color)
+                                    }
+                                }
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .help("Inspect Live Signal Path & Output Settings")
+                            .popover(isPresented: $isModeSignalPathPresented, arrowEdge: .top) {
+                                SignalPathPopoverView(
+                                    playbackVM: vm,
+                                    onOpenEqualizer: { isEQModalPresented = true }
+                                )
+                            }
+                        }
                     }
                     .animation(.easeInOut(duration: 0.2), value: vm.isHogMode)
                     .animation(.easeInOut(duration: 0.2), value: vm.isBitPerfect)
+                    .animation(.easeInOut(duration: 0.2), value: vm.isSpatialActive)
+                    .animation(.easeInOut(duration: 0.2), value: vm.spatialMode)
                 }
             }
             .frame(minWidth: 280, maxWidth: 360, alignment: .trailing)
@@ -540,6 +626,271 @@ final class WaveformGenerator: ObservableObject {
                 self.peaks = normalized
             }
         }
+    }
+}
+
+// MARK: - Multichannel Badge Helper
+
+enum MultichannelBadgeHelper {
+    struct Badge: Identifiable, Equatable {
+        let text: String
+        let accent: Color
+        var id: String { text }
+    }
+
+    static let atmosGold = Color(red: 0.9, green: 0.75, blue: 0.2)
+    static let dolbyIndigo = Color(red: 0.68, green: 0.54, blue: 1.0)
+    static let channelCyan = Color(red: 0.36, green: 0.80, blue: 0.98)
+
+    static func codecBadgeText(for codecName: String?) -> String? {
+        switch codecName?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "AC-3": return "DD"
+        case "E-AC-3": return "DD+"
+        default: return nil
+        }
+    }
+
+    static func channelBadgeText(for track: TrackViewModel) -> String? {
+        guard track.channels > 2 else { return nil }
+        if let layout = track.channelLayout?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !layout.isEmpty {
+            return layout
+        }
+        return MultichannelMediaProber.channelLayoutLabel(layoutTag: nil, channelCount: track.channels)
+            ?? "\(track.channels)ch"
+    }
+
+    static func isMultichannel(_ track: TrackViewModel) -> Bool {
+        track.channels > 2 || track.isAtmosJOC || codecBadgeText(for: track.codecName) != nil
+    }
+
+    static func badges(for track: TrackViewModel) -> [Badge] {
+        var result: [Badge] = []
+        if let ch = channelBadgeText(for: track) {
+            result.append(Badge(text: ch, accent: channelCyan))
+        }
+        if let codec = codecBadgeText(for: track.codecName) {
+            result.append(Badge(text: codec, accent: dolbyIndigo))
+        }
+        if track.isAtmosJOC {
+            result.append(Badge(text: "ATMOS", accent: atmosGold))
+        }
+        return result
+    }
+}
+
+struct CompactTrackBadgePill: View {
+    let text: String
+    let accent: Color
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+            .textCase(.uppercase)
+            .tracking(0.4)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .foregroundStyle(accent.opacity(0.95))
+            .background(Capsule().fill(accent.opacity(0.12)))
+            .overlay(Capsule().stroke(accent.opacity(0.42), lineWidth: 0.75))
+    }
+}
+
+// MARK: - Vector Double-D Badge Logo (Zero Image Decoding, Resolution-Independent)
+
+/// Clean facing-semicircle vector mark rendered natively by SwiftUI.
+struct DolbyDoubleDLogo: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let r = rect.height * 0.5
+        let cy = rect.midY
+        // Left D: flat vertical outer edge on minX, curved arc facing right
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addArc(
+            center: CGPoint(x: rect.minX, y: cy),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        path.closeSubpath()
+
+        // Right D: flat vertical outer edge on maxX, curved arc facing left
+        path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addArc(
+            center: CGPoint(x: rect.maxX, y: cy),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(90),
+            clockwise: true
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Minimal inline Double-D icon for track lists and compact rows.
+struct DolbyInlineIcon: View {
+    var height: CGFloat = 8.5
+    var color: Color = .primary.opacity(0.65)
+
+    var body: some View {
+        DolbyDoubleDLogo()
+            .fill(color)
+            .frame(width: height * 2.15, height: height)
+            .accessibilityLabel("Dolby / Multichannel")
+    }
+}
+
+/// Frosted dark chip used over album/artwork corners so the vector mark stays crisp on any cover.
+struct DolbyMarkChip: View {
+    var height: CGFloat = 14
+
+    var body: some View {
+        let iconH = height * 0.62
+        DolbyDoubleDLogo()
+            .fill(Color.white.opacity(0.95))
+            .frame(width: iconH * 2.15, height: iconH)
+            .padding(.horizontal, height * 0.42)
+            .frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: height * 0.28, style: .continuous)
+                    .fill(Color.black.opacity(0.62))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: height * 0.28, style: .continuous)
+                    .stroke(Color.white.opacity(0.20), lineWidth: 0.5)
+            )
+            .accessibilityLabel("Dolby / Spatial Audio")
+    }
+}
+
+/// Shared format badge overlay for album cards & album detail covers (Hi-Res, Dolby, or both).
+struct AlbumCornerFormatBadges: View {
+    let isHiRes: Bool
+    let hasDolby: Bool
+    var badgeHeight: CGFloat = 18
+
+    private static let hiResBadgeImage = NSImage(named: "hires.png")
+
+    var body: some View {
+        if isHiRes || hasDolby {
+            HStack(spacing: 4) {
+                if hasDolby {
+                    DolbyMarkChip(height: badgeHeight)
+                }
+                if isHiRes, let nsImage = Self.hiResBadgeImage {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(height: badgeHeight)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Spatial Audio Popover View
+
+struct SpatialAudioPopoverView: View {
+    @ObservedObject var vm: PlaybackViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 6) {
+                DolbyInlineIcon(height: 11, color: .primary.opacity(0.9))
+                Text("Spatial Audio")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                Spacer()
+                if vm.currentTrack?.isAtmosJOC == true {
+                    CompactTrackBadgePill(text: "ATMOS", accent: MultichannelBadgeHelper.atmosGold)
+                } else if let layout = vm.spatialChannelLayoutLabel {
+                    CompactTrackBadgePill(text: layout, accent: MultichannelBadgeHelper.channelCyan)
+                }
+            }
+
+            // Auto-detected Output Label
+            HStack(spacing: 6) {
+                Image(systemName: vm.spatialOutputTypeLabel.localizedCaseInsensitiveContains("Speaker") ? "hifispeaker.fill" : "headphones")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.cyan)
+                Text(vm.spatialOutputTypeLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary.opacity(0.9))
+                Spacer()
+                if vm.spatialLatencySeconds > 0 {
+                    Text(String(format: "%.1f ms", vm.spatialLatencySeconds * 1000.0))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            if vm.isDiscreteSurroundActive {
+                CompactTrackBadgePill(
+                    text: "Discrete HDMI · \(vm.spatialChannelLayoutLabel ?? "5.1") LPCM",
+                    accent: .green
+                )
+            } else if vm.isAppleAtmosActive {
+                CompactTrackBadgePill(
+                    text: "Apple Atmos (AVPlayer)",
+                    accent: MultichannelBadgeHelper.atmosGold
+                )
+            }
+
+            if vm.currentTrack?.isAtmosJOC == true {
+                Toggle("Apple Atmos (Experimental)", isOn: $vm.useAppleAtmosDecoder)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+            }
+
+            // Mode Picker
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Renderer Mode")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.secondary)
+                Picker("", selection: $vm.spatialMode) {
+                    ForEach(SpatialAudioMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.radioGroup)
+            }
+
+            // Gain Trim Toggle
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Gain Trim")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.secondary)
+                Picker("", selection: $vm.spatialGainTrim) {
+                    ForEach(SpatialGainTrim.allCases, id: \.self) { trim in
+                        Text(trim.displayName).tag(trim)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            Divider().opacity(0.35)
+
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.cyan)
+                Text("EQ, Crossfeed, ReplayGain, and Bit-Perfect are bypassed for multichannel playback.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
     }
 }
 

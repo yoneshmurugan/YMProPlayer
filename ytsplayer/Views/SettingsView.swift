@@ -19,6 +19,9 @@ struct SettingsView: View {
     @AppStorage("allowDownsampling") private var allowDownsampling = false
     @AppStorage("isGaplessEnabled") private var isGaplessEnabled = false
     @AppStorage("isBitPerfect") private var isBitPerfect = false
+    @AppStorage("sampleRatePreRollMs") private var sampleRatePreRollMs = 0
+    @AppStorage("hdmiDiscreteSurroundEnabled") private var hdmiDiscreteSurroundEnabled = true
+    @AppStorage("useAppleAtmosDecoder") private var useAppleAtmosDecoder = false
     @State private var hogModeEnabled = false
     @AppStorage("replayGainMode") private var replayGainMode = "off"
     @AppStorage("autoFetchArtistMetadata") private var autoFetchArtistMetadata = true
@@ -108,6 +111,10 @@ struct SettingsView: View {
             hogModeEnabled  = playbackVM.isHogMode
             if isBitPerfect != playbackVM.isBitPerfect {
                 isBitPerfect = playbackVM.isBitPerfect
+            }
+            let normalizedPreRoll = CoreAudioHALEngine.normalizeSampleRatePreRollMs(sampleRatePreRollMs)
+            if sampleRatePreRollMs != normalizedPreRoll {
+                sampleRatePreRollMs = normalizedPreRoll
             }
             availableRates  = halEngine.availableSampleRates()
             
@@ -361,6 +368,22 @@ struct SettingsView: View {
                     }
                 }
                 
+                Picker(selection: $sampleRatePreRollMs) {
+                    Text("Off (0 ms)").tag(0)
+                    Text("100 ms").tag(100)
+                    Text("250 ms").tag(250)
+                    Text("500 ms").tag(500)
+                    Text("1000 ms").tag(1000)
+                } label: {
+                    HStack {
+                        Text("DAC Sample-Rate Pre-Roll")
+                        InfoButton(
+                            title: "DAC Sample-Rate Pre-Roll",
+                            description: "After switching your DAC's hardware sample rate, waits the selected duration while outputting silence before starting playback.\n\nHelpful for slow USB DAC analog relays that mute or clip the first beat after a rate change."
+                        )
+                    }
+                }
+
                 Picker(selection: $replayGainMode) {
                     Text("Off").tag("off")
                     Text("Track Gain").tag("track")
@@ -373,6 +396,38 @@ struct SettingsView: View {
                             description: "Uses embedded REPLAYGAIN_TRACK_GAIN or REPLAYGAIN_ALBUM_GAIN tags (if present in the file's metadata) to normalize playback volume evenly across tracks or albums.\n\nNote: If a file does not contain these tags, it will play at its original volume."
                         )
                     }
+                }
+            }
+
+            Section("Multichannel & Spatial") {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(isOn: $hdmiDiscreteSurroundEnabled) {
+                        HStack {
+                            Text("Discrete HDMI 5.1/7.1 LPCM")
+                            InfoButton(
+                                title: "Discrete HDMI 5.1/7.1 LPCM",
+                                description: "Sends untouched discrete 5.1 or 7.1 planar PCM channels directly to AV receivers and multichannel interfaces over HDMI, DisplayPort, or Thunderbolt instead of binaural spatial rendering."
+                            )
+                        }
+                    }
+                    Text("Applies on >2ch output devices; stereo outputs fall back to Spatial / downmix.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(isOn: $useAppleAtmosDecoder) {
+                        HStack {
+                            Text("Apple Atmos Decoder (Experimental)")
+                            InfoButton(
+                                title: "Apple Atmos Decoder (Experimental)",
+                                description: "Uses macOS's system AVPlayer Dolby Atmos route for Atmos JOC / E-AC-3 tracks instead of the default multichannel spatial decoder."
+                            )
+                        }
+                    }
+                    Text("Uses macOS system AVPlayer Atmos route for Atmos JOC tracks.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -778,6 +833,21 @@ struct AudioTabDSPControls: View {
             if isBitPerfect != playbackVM.isBitPerfect {
                 isBitPerfect = playbackVM.isBitPerfect
             }
+        }
+
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle(isOn: $playbackVM.perOutputEQLockEnabled) {
+                HStack {
+                    Text("Per-Output Auto-EQ Lock")
+                    InfoButton(
+                        title: "Per-Output Auto-EQ Lock",
+                        description: "Automatically remembers and restores your EQ preset, 10-band gains, preamp, and crossfeed settings independently for each audio output device."
+                    )
+                }
+            }
+            Text("Saves and recalls EQ & crossfeed profiles per output device (active: \(playbackVM.currentDeviceName)).")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
         }
     }
 }

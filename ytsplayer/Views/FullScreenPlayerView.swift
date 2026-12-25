@@ -160,13 +160,18 @@ struct FullScreenPlayerContent: View {
                         .overlay(Image(systemName: "music.note").font(.system(size: 60)).foregroundColor(.primary.opacity(0.25)))
                 }
 
-                if (track?.bitDepth ?? 0) >= 24,
-                   let nsImage = NSImage(named: "hires.png") {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(height: 32)
-                        .padding(12)
+                if let track {
+                    if MultichannelBadgeHelper.isMultichannel(track) {
+                        DolbyMarkChip(height: 22)
+                            .padding(12)
+                    } else if track.bitDepth >= 24,
+                              let nsImage = NSImage(named: "hires.png") {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(height: 32)
+                            .padding(12)
+                    }
                 }
             }
         }
@@ -190,20 +195,33 @@ struct FullScreenPlayerContent: View {
             .clipShape(Capsule())
         } else if sampleRate > 0 {
             HStack(spacing: 8) {
-                let ext = (track?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
-                if !ext.isEmpty {
-                    specBadge(ext)
-                }
-                
-                specBadge("\(bitDepth)-bit")
-                
-                let kHz = sampleRate / 1000
-                let rem = sampleRate % 1000
-                let rateStr = rem == 0 ? "\(kHz)kHz" : "\(kHz).\(rem / 100)kHz"
-                specBadge(rateStr)
-                
-                if bitDepth >= 24 {
-                    specBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                if let track, MultichannelBadgeHelper.isMultichannel(track) {
+                    DolbyDoubleDLogo()
+                        .fill(Color.white.opacity(0.92))
+                        .frame(width: 24, height: 11)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.7))
+                    if track.isAtmosJOC {
+                        specBadge("Atmos", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                    } else if let layout = MultichannelBadgeHelper.channelBadgeText(for: track),
+                              MultichannelBadgeHelper.codecBadgeText(for: track.codecName) == nil {
+                        specBadge(layout)
+                    }
+                } else {
+                    let ext = (track?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
+                    if !ext.isEmpty {
+                        specBadge(ext)
+                    }
+                    specBadge("\(bitDepth)-bit")
+                    let kHz = sampleRate / 1000
+                    let rem = sampleRate % 1000
+                    let rateStr = rem == 0 ? "\(kHz)kHz" : "\(kHz).\(rem / 100)kHz"
+                    specBadge(rateStr)
+                    if bitDepth >= 24 {
+                        specBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                    }
                 }
             }
         }

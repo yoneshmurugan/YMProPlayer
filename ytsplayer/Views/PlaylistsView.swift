@@ -84,6 +84,7 @@ enum PlaylistExportImportUI {
 struct PlaylistsView: View {
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showNewSmartPlaylistSheet = false
     @State private var editingSmartPlaylist: PlaylistViewModel? = nil
@@ -110,7 +111,11 @@ struct PlaylistsView: View {
                     Text("Playlists")
                         .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .foregroundStyle(
-                            LinearGradient(colors: [.white, .gray], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            LinearGradient(
+                                colors: ThemePalette.headerGradientColors(for: colorScheme),
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
                     Spacer()
 
@@ -119,7 +124,11 @@ struct PlaylistsView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(Color.primary.opacity(0.12)))
+                            .background(Capsule().fill(Color.primary.opacity(colorScheme == .light ? 0.08 : 0.12)))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.primary.opacity(colorScheme == .light ? 0.12 : 0.08), lineWidth: 0.75)
+                            )
                             .foregroundColor(.primary)
                     }
                     .buttonStyle(.plain)
@@ -129,8 +138,8 @@ struct PlaylistsView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(Color.indigo.opacity(0.75)))
-                            .foregroundColor(.primary)
+                            .background(Capsule().fill(Color.indigo.opacity(colorScheme == .light ? 0.92 : 0.75)))
+                            .foregroundColor(.white)
                     }
                     .buttonStyle(.plain)
 
@@ -142,10 +151,10 @@ struct PlaylistsView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(Capsule().fill(Color.purple))
-                            .foregroundColor(.primary)
+                            .foregroundColor(.white)
                     }
                     .buttonStyle(.plain)
-                    .shadow(color: .purple.opacity(0.3), radius: 8, y: 4)
+                    .shadow(color: .purple.opacity(colorScheme == .light ? 0.25 : 0.3), radius: 8, y: 4)
                 }
 
                 // Smart Playlists Section
@@ -253,13 +262,13 @@ struct PlaylistsView: View {
                         VStack(spacing: 14) {
                             Image(systemName: "music.note.list")
                                 .font(.system(size: 48))
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                             Text("No playlists yet")
-                                .font(.title3)
-                                .foregroundColor(.secondary)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(colorScheme == .light ? Color.primary.opacity(0.82) : .secondary)
                             Text("Create one, or drop .m3u / .m3u8 / .pls files here to import.")
                                 .font(.system(size: 12))
-                                .foregroundColor(.secondary.opacity(0.8))
+                                .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, minHeight: 260)
                     } else {
@@ -415,6 +424,7 @@ struct PlaylistsView: View {
 
 struct PlaylistCard: View {
     let playlist: PlaylistViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
 
     private func formatTotalDuration(_ duration: Double) -> String {
@@ -429,7 +439,7 @@ struct PlaylistCard: View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
                 Rectangle()
-                    .fill(Color.gray.opacity(0.1))
+                    .fill(Color.gray.opacity(colorScheme == .light ? 0.14 : 0.1))
                     .aspectRatio(1, contentMode: .fill)
 
                 if let path = playlist.firstArtworkCachePath, let nsImage = NSImage(contentsOfFile: path) {
@@ -440,24 +450,34 @@ struct PlaylistCard: View {
                 } else {
                     Image(systemName: "music.note.list")
                         .font(.system(size: 40))
-                        .foregroundColor(.gray.opacity(0.3))
+                        .foregroundStyle(.secondary.opacity(colorScheme == .light ? 0.6 : 0.45))
                 }
 
                 if isHovered {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.4))
+                        .fill(Color.black.opacity(0.38))
                         .transition(.opacity)
 
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 48))
-                        .foregroundColor(.primary)
-                        .shadow(radius: 10)
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.35), radius: 10)
                         .scaleEffect(isHovered ? 1.0 : 0.8)
                         .animation(.spring(response: 0.3, dampingFraction: 0.6), value: isHovered)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: Color.primary.opacity(isHovered ? 0.5 : 0.2), radius: isHovered ? 12 : 8, y: isHovered ? 8 : 4)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(ThemePalette.surfaceBorder(for: colorScheme), lineWidth: colorScheme == .light ? 0.75 : 0)
+            )
+            .shadow(
+                color: colorScheme == .light
+                    ? Color.black.opacity(isHovered ? 0.20 : 0.10)
+                    : Color.primary.opacity(isHovered ? 0.5 : 0.2),
+                radius: isHovered ? 12 : 8,
+                y: isHovered ? 8 : 4
+            )
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .animation(.easeOut(duration: 0.2), value: isHovered)
 
@@ -469,7 +489,7 @@ struct PlaylistCard: View {
 
                 Text("\(playlist.trackCount) tracks • \(formatTotalDuration(playlist.totalDuration))")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.primary.opacity(0.5))
+                    .foregroundStyle(colorScheme == .light ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.primary.opacity(0.5)))
             }
             .padding(.horizontal, 4)
         }
@@ -485,18 +505,25 @@ struct SmartPlaylistCard: View {
     let color: Color
     var subtitle: String = "Smart Playlist"
     var isCustom: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
-                LinearGradient(colors: [color.opacity(0.6), color.opacity(0.2)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .aspectRatio(1, contentMode: .fill)
+                LinearGradient(
+                    colors: colorScheme == .light
+                        ? [color.opacity(0.30), color.opacity(0.12)]
+                        : [color.opacity(0.6), color.opacity(0.2)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .aspectRatio(1, contentMode: .fill)
 
                 Image(systemName: systemImage)
                     .font(.system(size: 48))
                     .foregroundColor(color)
-                    .shadow(color: color.opacity(0.5), radius: 10, y: 5)
+                    .shadow(color: color.opacity(colorScheme == .light ? 0.28 : 0.5), radius: 10, y: 5)
 
                 if isCustom {
                     VStack {
@@ -504,6 +531,7 @@ struct SmartPlaylistCard: View {
                             Spacer()
                             Label("RULES", systemImage: "slider.horizontal.3")
                                 .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.primary)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(.ultraThinMaterial, in: Capsule())
@@ -515,17 +543,29 @@ struct SmartPlaylistCard: View {
 
                 if isHovered {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.2))
+                        .fill(Color.black.opacity(0.28))
                         .transition(.opacity)
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 48))
-                        .foregroundColor(.primary)
-                        .shadow(radius: 10)
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.35), radius: 10)
                         .scaleEffect(isHovered ? 1.0 : 0.8)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: color.opacity(isHovered ? 0.4 : 0.15), radius: isHovered ? 12 : 8, y: isHovered ? 8 : 4)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(color.opacity(colorScheme == .light ? 0.22 : 0), lineWidth: 0.75)
+            )
+            .shadow(
+                color: color.opacity(
+                    colorScheme == .light
+                        ? (isHovered ? 0.30 : 0.14)
+                        : (isHovered ? 0.4 : 0.15)
+                ),
+                radius: isHovered ? 12 : 8,
+                y: isHovered ? 8 : 4
+            )
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .animation(.easeOut(duration: 0.2), value: isHovered)
 
@@ -537,7 +577,7 @@ struct SmartPlaylistCard: View {
 
                 Text(subtitle)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.primary.opacity(0.5))
+                    .foregroundStyle(colorScheme == .light ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.primary.opacity(0.5)))
                     .lineLimit(1)
             }
             .padding(.horizontal, 4)

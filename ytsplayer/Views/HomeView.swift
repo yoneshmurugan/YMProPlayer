@@ -427,23 +427,39 @@ private struct ContinueListeningHeroCard: View {
     @ViewBuilder
     private var formatBadges: some View {
         if let track = activeTrack {
-            let ext = (track.filePath as NSString).pathExtension.uppercased()
-            let sr = playbackVM.currentSampleRate > 0 ? playbackVM.currentSampleRate : track.sampleRate
-            let bd = playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : track.bitDepth
-            let isHiRes = bd >= 24 || sr >= 96000
+            if MultichannelBadgeHelper.isMultichannel(track) {
+                DolbyDoubleDLogo()
+                    .fill(Color.primary.opacity(0.88))
+                    .frame(width: 20, height: 9.5)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 0.5))
+                if track.isAtmosJOC {
+                    heroBadge("Atmos", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                }
+            } else {
+                let ext = (track.filePath as NSString).pathExtension.uppercased()
+                let sr = playbackVM.currentSampleRate > 0 ? playbackVM.currentSampleRate : track.sampleRate
+                let bd = playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : track.bitDepth
+                let isHiRes = bd >= 24 || sr >= 96000
 
-            if isHiRes {
-                heroBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
-            }
-            if !ext.isEmpty {
-                heroBadge(ext)
-            }
-            if sr > 0 && bd > 0 {
-                heroBadge("\(bd)-bit · \(sr / 1000)kHz")
-            } else if sr > 0 {
-                heroBadge("\(sr / 1000)kHz")
+                if isHiRes {
+                    heroBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
+                }
+                if !ext.isEmpty {
+                    heroBadge(ext)
+                }
+                if sr > 0 && bd > 0 {
+                    heroBadge("\(bd)-bit · \(sr / 1000)kHz")
+                } else if sr > 0 {
+                    heroBadge("\(sr / 1000)kHz")
+                }
             }
         } else if let album = fallbackAlbum {
+            if album.hasDolby {
+                DolbyMarkChip(height: 16)
+            }
             if album.isHiRes {
                 heroBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
             }
@@ -832,10 +848,15 @@ struct RecentTrackCell: View, Equatable {
 
             // Text
             VStack(alignment: .leading, spacing: 4) {
-                Text(track.title)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(track.title)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if MultichannelBadgeHelper.isMultichannel(track) {
+                        DolbyInlineIcon(height: 8, color: .primary.opacity(0.65))
+                    }
+                }
                 Text(track.artistName ?? "Unknown Artist")
                     .font(.system(size: 12))
                     .foregroundStyle(.primary.opacity(0.5))

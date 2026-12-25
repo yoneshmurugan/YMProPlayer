@@ -211,6 +211,14 @@ final class RemoteControlServer: ObservableObject {
         schedulePINExpiryRefresh()
     }
 
+    func setSpatialModeFromRemote(_ mode: SpatialAudioMode) {
+        playbackVM.spatialMode = mode
+    }
+
+    func setSpatialGainTrimFromRemote(_ trim: SpatialGainTrim) {
+        playbackVM.spatialGainTrim = trim
+    }
+
     func refreshNetworkInfo() {
         let addresses = RemoteSecurityManager.activeIPv4Addresses()
         let primary = addresses.first
@@ -507,6 +515,21 @@ final class RemoteControlServer: ObservableObject {
         playbackVM.$activeReplayGainDB
             .sink { _ in trigger() }
             .store(in: &cancellables)
+        playbackVM.$isSpatialActive
+            .sink { _ in trigger() }
+            .store(in: &cancellables)
+        playbackVM.$isAppleAtmosActive
+            .sink { _ in trigger() }
+            .store(in: &cancellables)
+        playbackVM.$activeAudioPlaybackMode
+            .sink { _ in trigger() }
+            .store(in: &cancellables)
+        playbackVM.$spatialMode
+            .sink { _ in trigger() }
+            .store(in: &cancellables)
+        playbackVM.$spatialGainTrim
+            .sink { _ in trigger() }
+            .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: .audioDeviceDidChange)
             .receive(on: DispatchQueue.main)
@@ -618,11 +641,9 @@ final class RemoteControlServer: ObservableObject {
     }
 
     private func currentPlaybackTiming() -> (elapsedSeconds: Double, durationSeconds: Double, progress: Double) {
-        let halEngine = playbackVM.halEngine
-        let engineSampleRate = Int(halEngine.context.pointee.sampleRate)
-        let activeSampleRate = Double(max(1, engineSampleRate > 0 ? engineSampleRate : playbackVM.currentSampleRate))
-        let totalFrames = halEngine.totalFramesValue
-        let currentFrame = halEngine.currentFrameValue
+        let activeSampleRate = Double(max(1, playbackVM.activeSampleRateValue))
+        let totalFrames = playbackVM.activeTotalFramesValue
+        let currentFrame = playbackVM.activeCurrentFrameValue
 
         if totalFrames > 0 {
             let duration = RemoteStateSnapshot.nonNegativeFinite(Double(totalFrames) / activeSampleRate)
@@ -837,6 +858,16 @@ private enum RemoteLibraryAPI {
         let queuedCount: Int
     }
 
+    private struct SpatialModeSuccessPayload: Encodable {
+        let ok: Bool
+        let spatialMode: String
+    }
+
+    private struct SpatialGainTrimSuccessPayload: Encodable {
+        let ok: Bool
+        let spatialGainTrim: String
+    }
+
     static func isSupportedRoute(_ path: String) -> Bool {
         switch path {
         case "/api/library/home",
@@ -846,7 +877,9 @@ private enum RemoteLibraryAPI {
              "/api/library/tracks",
              "/api/library/search",
              "/api/library/play",
-             "/api/queue":
+             "/api/queue",
+             "/api/spatial/mode",
+             "/api/spatial/gain-trim":
             return true
         default:
             return path.hasPrefix("/api/library/albums/")
@@ -864,6 +897,14 @@ private enum RemoteLibraryAPI {
 
         if path == "/api/queue" {
             return await handleQueuePage(request, server: server)
+        }
+
+        if path == "/api/spatial/mode" {
+            return await handleSpatialMode(request, server: server)
+        }
+
+        if path == "/api/spatial/gain-trim" {
+            return await handleSpatialGainTrim(request, server: server)
         }
 
         guard let db else {
@@ -1217,6 +1258,64 @@ private enum RemoteLibraryAPI {
                 return .jsonError(status: 500, code: "database_error", message: "Search query failed.")
             }
         }.value
+    }
+
+    private static func handleSpatialMode(
+        _ request: RemoteHTTPRequest,
+        server: RemoteControlServer?
+    ) async -> HTTPAPIResult {
+        guard let payload = try? JSONDecoder().decode(RemoteSpatialModeRequest.self, from: request.body),
+              let mode = SpatialAudioMode(rawValue: payload.mode) else {
+            return .jsonError(
+                status: 400,
+                code: "bad_request",
+                message: "Expected JSON {\"mode\":\"off\"|\"default\"|\"movie\"|\"dryStudio\"}.",
+                allowKeepAlive: false
+            )
+        }
+        let applied: Bool = await MainActor.run {
+            guard let server else { return false }
+            server.setSpatialModeFromRemote(mode)
+            return true
+        }
+        guard applied else {
+            return .jsonError(
+                status: 503,
+                code: "server_unavailable",
+                message: "Remote control server is unavailable.",
+                allowKeepAlive: false
+            )
+        }
+        return .json(SpatialModeSuccessPayload(ok: true, spatialMode: mode.rawValue), allowKeepAlive: false)
+    }
+
+    private static func handleSpatialGainTrim(
+        _ request: RemoteHTTPRequest,
+        server: RemoteControlServer?
+    ) async -> HTTPAPIResult {
+        guard let payload = try? JSONDecoder().decode(RemoteSpatialGainTrimRequest.self, from: request.body),
+              let trim = SpatialGainTrim(rawValue: payload.gainTrim) else {
+            return .jsonError(
+                status: 400,
+                code: "bad_request",
+                message: "Expected JSON {\"gainTrim\":\"unity\"|\"plus6dB\"}.",
+                allowKeepAlive: false
+            )
+        }
+        let applied: Bool = await MainActor.run {
+            guard let server else { return false }
+            server.setSpatialGainTrimFromRemote(trim)
+            return true
+        }
+        guard applied else {
+            return .jsonError(
+                status: 503,
+                code: "server_unavailable",
+                message: "Remote control server is unavailable.",
+                allowKeepAlive: false
+            )
+        }
+        return .json(SpatialGainTrimSuccessPayload(ok: true, spatialGainTrim: trim.rawValue), allowKeepAlive: false)
     }
 
     private static func handleQueuePage(
@@ -2870,7 +2969,7 @@ private final class RemoteTransport: @unchecked Sendable {
     private func handleAPIRequestLocked(_ request: RemoteHTTPRequest, on context: ConnectionContext) {
         let includeBody = request.method != "HEAD"
 
-        if request.path == "/api/library/play" {
+        if request.path == "/api/library/play" || request.path == "/api/spatial/mode" || request.path == "/api/spatial/gain-trim" {
             guard request.method == "POST" else {
                 sendMethodNotAllowed(on: context, allowed: "POST")
                 return

@@ -59,6 +59,9 @@ struct TrackRecord: Codable, FetchableRecord, PersistableRecord {
     var publisher: String?
     var isrc: String?
     var bpm: Int?
+    var codecName: String? = nil
+    var channelLayout: String? = nil
+    var isAtmosJOC: Bool = false
 }
 
 // MARK: - Rich DTO for UI display
@@ -88,6 +91,9 @@ struct TrackViewModel: Identifiable, Equatable {
     var publisher: String?
     var isrc: String?
     var bpm: Int?
+    var codecName: String? = nil
+    var channelLayout: String? = nil
+    var isAtmosJOC: Bool = false
     
     // Computed properties for Table sorting (Optionals are not Comparable in Swift)
     var sortArtist: String { artistName ?? "" }
@@ -107,6 +113,7 @@ struct AlbumViewModel: Identifiable, Equatable {
     let artworkCachePath: String?
     let trackCount: Int
     let isHiRes: Bool
+    var hasDolby: Bool = false
 }
 
 struct ArtistViewModel: Identifiable, Equatable, Sendable {
@@ -558,6 +565,14 @@ enum AppDatabase {
             }
         }
 
+        m.registerMigration("v11_spatial_audio_metadata") { db in
+            try db.alter(table: "tracks") { t in
+                t.add(column: "codecName", .text)
+                t.add(column: "channelLayout", .text)
+                t.add(column: "isAtmosJOC", .boolean).notNull().defaults(to: false)
+            }
+        }
+
 
         return m
     }
@@ -673,7 +688,8 @@ extension DatabasePool {
                    COALESCE(NULLIF(MAX(albums.albumArtist), ''), MAX(artists.name)) AS artistName,
                    MAX(albums.year) AS year, MAX(albums.artworkCachePath) AS artworkCachePath,
                    COUNT(tracks.id) AS trackCount,
-                   MAX(tracks.bitDepth) AS maxBitDepth
+                   MAX(tracks.bitDepth) AS maxBitDepth,
+                   MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
             FROM albums
             \(joinType) tracks ON tracks.albumId = albums.id
             LEFT JOIN artists ON artists.id = albums.artistId
@@ -694,6 +710,7 @@ extension DatabasePool {
 
     private func mapAlbumRow(_ r: Row) -> AlbumViewModel {
         let maxBitDepth: Int = r["maxBitDepth"] ?? 0
+        let hasDolbyInt: Int = r["hasDolby"] ?? 0
         return AlbumViewModel(
             id:               r["id"],
             title:            r["title"],
@@ -701,7 +718,8 @@ extension DatabasePool {
             year:             r["year"],
             artworkCachePath: r["artworkCachePath"],
             trackCount:       r["trackCount"] ?? 0,
-            isHiRes:          maxBitDepth >= 24
+            isHiRes:          maxBitDepth >= 24,
+            hasDolby:         hasDolbyInt > 0
         )
     }
 
@@ -958,7 +976,9 @@ extension DatabasePool {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT albums.*, artists.name AS artistName, 
                        COUNT(tracks.id) AS trackCount,
-                       SUM(tracks.playCount) AS totalPlays
+                       SUM(tracks.playCount) AS totalPlays,
+                       MAX(tracks.bitDepth) AS maxBitDepth,
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
                 LEFT JOIN tracks  ON tracks.albumId = albums.id
@@ -968,14 +988,17 @@ extension DatabasePool {
                 LIMIT ?
             """, arguments: [limit])
             return rows.map {
-                AlbumViewModel(
+                let maxBitDepth: Int = $0["maxBitDepth"] ?? 0
+                let hasDolbyInt: Int = $0["hasDolby"] ?? 0
+                return AlbumViewModel(
                     id:               $0["id"],
                     title:            $0["title"],
                     artistName:       $0["artistName"],
                     year:             $0["year"],
                     artworkCachePath: $0["artworkCachePath"],
                     trackCount:       $0["trackCount"],
-                    isHiRes:          false
+                    isHiRes:          maxBitDepth >= 24,
+                    hasDolby:         hasDolbyInt > 0
                 )
             }
         }
@@ -1003,7 +1026,8 @@ extension DatabasePool {
                 SELECT albums.id, albums.title, artists.name AS artistName,
                        albums.year, albums.artworkCachePath,
                        COUNT(tracks.id) AS trackCount,
-                       MAX(tracks.bitDepth) AS maxBitDepth
+                       MAX(tracks.bitDepth) AS maxBitDepth,
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
                 INNER JOIN tracks ON tracks.albumId = albums.id
@@ -1025,6 +1049,7 @@ extension DatabasePool {
                        albums.year, albums.artworkCachePath,
                        COUNT(tracks.id) AS trackCount,
                        MAX(tracks.bitDepth) AS maxBitDepth,
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby,
                        MAX(tracks.lastPlayedAt) AS latestPlayedAt
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
@@ -1040,6 +1065,7 @@ extension DatabasePool {
 
     private func mapRecentAlbumRow(_ row: Row) -> AlbumViewModel {
         let maxBitDepth: Int = row["maxBitDepth"] ?? 0
+        let hasDolbyInt: Int = row["hasDolby"] ?? 0
         return AlbumViewModel(
             id:              row["id"],
             title:           row["title"],
@@ -1047,7 +1073,8 @@ extension DatabasePool {
             year:            row["year"],
             artworkCachePath: row["artworkCachePath"],
             trackCount:      row["trackCount"],
-            isHiRes:         maxBitDepth >= 24
+            isHiRes:         maxBitDepth >= 24,
+            hasDolby:        hasDolbyInt > 0
         )
     }
     
@@ -1297,7 +1324,9 @@ extension DatabasePool {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT albums.*, artists.name AS artistName, 
                        COUNT(tracks.id) AS trackCount,
-                       SUM(tracks.playCount) AS totalPlays
+                       SUM(tracks.playCount) AS totalPlays,
+                       MAX(tracks.bitDepth) AS maxBitDepth,
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
                 LEFT JOIN tracks  ON tracks.albumId = albums.id
@@ -1305,14 +1334,17 @@ extension DatabasePool {
                 ORDER BY totalPlays DESC
             """)
             return rows.map {
-                AlbumViewModel(
+                let maxBitDepth: Int = $0["maxBitDepth"] ?? 0
+                let hasDolbyInt: Int = $0["hasDolby"] ?? 0
+                return AlbumViewModel(
                     id:               $0["id"],
                     title:            $0["title"],
                     artistName:       $0["artistName"],
                     year:             $0["year"],
                     artworkCachePath: $0["artworkCachePath"],
                     trackCount:       $0["trackCount"],
-                    isHiRes:          false
+                    isHiRes:          maxBitDepth >= 24,
+                    hasDolby:         hasDolbyInt > 0
                 )
             }
         }
@@ -2021,7 +2053,10 @@ extension DatabasePool {
             comment:          r["comment"],
             publisher:        r["publisher"],
             isrc:             r["isrc"],
-            bpm:              r["bpm"]
+            bpm:              r["bpm"],
+            codecName:        r["codecName"],
+            channelLayout:    r["channelLayout"],
+            isAtmosJOC:       r["isAtmosJOC"] ?? false
         )
     }
 

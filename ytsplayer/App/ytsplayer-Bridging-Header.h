@@ -25,4 +25,10 @@
 // ── TagLib Metadata Bridge (C linkage from C++ impl) ──────────────────────
 #include "MetadataBridge.h"
 
+// ── Multichannel & Spatial Audio Engine (C linkage) ───────────────────────
+#include "MultichannelRingBuffer.h"
+#include "SpatialDownmix.h"
+#include "MultichannelFLACDecoder.h"
+#include "SpatialMixerRenderer.h"
+
 #endif /* ytsplayer_Bridging_Header_h */

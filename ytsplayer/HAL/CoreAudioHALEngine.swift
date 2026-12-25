@@ -22,6 +22,31 @@ final class CoreAudioHALEngine {
 
     // ── Volume & Bit-Perfect Mode ──────────────────────────────────────────
 
+    static let sampleRatePreRollDefaultsKey = "sampleRatePreRollMs"
+    static let allowedSampleRatePreRollValues: [Int] = [0, 100, 250, 500, 1000]
+
+    static func normalizeSampleRatePreRollMs(_ value: Int) -> Int {
+        let clamped = max(0, min(2000, value))
+        return allowedSampleRatePreRollValues.min(by: { lhs, rhs in
+            let lhsDist = abs(lhs - clamped)
+            let rhsDist = abs(rhs - clamped)
+            return lhsDist == rhsDist ? lhs < rhs : lhsDist < rhsDist
+        }) ?? 0
+    }
+
+    var sampleRatePreRollMs: Int {
+        get {
+            let stored = UserDefaults.standard.integer(forKey: Self.sampleRatePreRollDefaultsKey)
+            return Self.normalizeSampleRatePreRollMs(stored)
+        }
+        set {
+            UserDefaults.standard.set(
+                Self.normalizeSampleRatePreRollMs(newValue),
+                forKey: Self.sampleRatePreRollDefaultsKey
+            )
+        }
+    }
+
     var isBitPerfect: Bool {
         get { AEC_GetIsBitPerfect(context) }
         set { AEC_SetIsBitPerfect(context, newValue) }
@@ -810,6 +835,26 @@ final class CoreAudioHALEngine {
         }
     }
 
+    /// Stops the IOProc and releases Hog Mode without mutating the user's saved
+    /// `hogModeEnabled` preference so an external engine (e.g. `SpatialOutputAU`)
+    /// can open the device without hitting `kAudioHardwareIllegalOperationError`.
+    func releaseForExternalEngine() async {
+        let hadIOProc = (ioProcID != nil)
+        let wasHogged = isHogMode
+        stopPlayback()
+        _ = releaseHogMode()
+        if wasHogged != isHogMode {
+            NotificationCenter.default.post(
+                name: .hogModeDidChange,
+                object: nil,
+                userInfo: ["isHogMode": isHogMode]
+            )
+        }
+        if hadIOProc || wasHogged {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
+
     func stopAndResetForClearQueue() {
         loadGeneration &+= 1
         isLoadingTrack = false
@@ -934,6 +979,10 @@ final class CoreAudioHALEngine {
                     return false
                 }
             }
+
+            // Capture nominal rate before attempting a switch so DAC pre-roll only runs when rate actually changed
+            let previousRate = currentNominalSampleRate() ?? 0.0
+            var didReassertSampleRate = false
 
             // Try switching sample rate directly BEFORE grabbing transient Hog Mode
             var switched = await setHardwareSampleRate(hardwareRate)
@@ -1071,11 +1120,35 @@ final class CoreAudioHALEngine {
                     cleanupDecoders()
                     return false
                 }
+                didReassertSampleRate = true
             }
 
             // Keep transient Hog Mode until AFTER setupAndStartIOProc() and verification succeed
             if acquiredTransientHog && !userHogEnabled && checkHogMode() {
                 _ = releaseHogMode()
+            }
+
+            // Optional DAC sample-rate pre-roll: keep IOProc outputting silence (isPlaying stays false)
+            // so slow USB DAC analog relays settle before decoding/playback begins.
+            let didSwitchSampleRate = didReassertSampleRate || (previousRate > 0.0 && abs(previousRate - hardwareRate) > 1.0)
+            let preRollMs = sampleRatePreRollMs
+            if didSwitchSampleRate && preRollMs > 0 {
+                NSLog("[ytsplayer] DAC sample-rate pre-roll: waiting \(preRollMs)ms silence after \(previousRate)Hz -> \(hardwareRate)Hz (reasserted: \(didReassertSampleRate))")
+                let sliceNs: UInt64 = 25_000_000
+                let totalNs = UInt64(preRollMs) * 1_000_000
+                var elapsedNs: UInt64 = 0
+                while elapsedNs < totalNs {
+                    let sleepNs = min(sliceNs, totalNs - elapsedNs)
+                    try? await Task.sleep(nanoseconds: sleepNs)
+                    if Task.isCancelled || myGeneration != loadGeneration {
+                        if myGeneration == loadGeneration {
+                            stopPlayback()
+                            cleanupDecoders()
+                        }
+                        return false
+                    }
+                    elapsedNs += sleepNs
+                }
             }
         } else {
             if userHogEnabled && !checkHogMode() {

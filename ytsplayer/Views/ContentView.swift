@@ -39,6 +39,8 @@ struct ContentView: View {
     @State private var isAllPlaylistsDropTargeted = false
     @AppStorage("showNowPlayingInspector") private var showInspector = false
     @State private var isFullScreen: Bool = false
+    @State private var didTriggerSpatialBackfill = false
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var themeManager: ThemeManager
     #if !DIRECT_DISTRIBUTION
     @ObservedObject private var appStoreUpdateChecker = AppStoreUpdateChecker.shared
@@ -181,25 +183,21 @@ struct ContentView: View {
             ZStack {
                 // ── Ambient Vibrant Background ──
                 LinearGradient(
-                    colors: [
-                        Color(red: 0.1, green: 0.05, blue: 0.2),
-                        Color(red: 0.05, green: 0.08, blue: 0.2),
-                        Color(red: 0.02, green: 0.02, blue: 0.05)
-                    ],
+                    colors: ThemePalette.canvasGradientColors(for: colorScheme),
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 
                 // Static positioned circles without GeometryReader to avoid layout loops
                 Circle()
-                    .fill(Color.purple.opacity(0.3))
+                    .fill(ThemePalette.primaryGlowColor(for: colorScheme))
                     .blur(radius: 120)
                     .frame(width: 600, height: 600)
                     .offset(x: -100, y: -100)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 
                 Circle()
-                    .fill(Color.cyan.opacity(0.15))
+                    .fill(ThemePalette.secondaryGlowColor(for: colorScheme))
                     .blur(radius: 150)
                     .frame(width: 700, height: 700)
                     .offset(x: 100, y: 100)
@@ -290,7 +288,6 @@ struct ContentView: View {
         )
         .navigationTitle("YM Pro")
         .frame(minWidth: 1000, minHeight: 650)
-        .preferredColorScheme(.dark)
         .onAppear {
             playbackVM.onTrackPlayed = { id in
                 try? db.incrementPlayCount(forTrackId: id)
@@ -298,6 +295,10 @@ struct ContentView: View {
             }
             playbackVM.onQueueEnded = {
                 handleQueueEnded()
+            }
+            if !didTriggerSpatialBackfill {
+                didTriggerSpatialBackfill = true
+                libraryVM.scanner.startSpatialMetadataBackfillIfNeeded()
             }
             scheduleWhatsNewCheckIfNeeded()
             scheduleAppStoreUpdateCheckIfNeeded()
@@ -494,6 +495,7 @@ private struct SidebarOutputStatusCard: View {
     let playbackVM: PlaybackViewModel
     let halEngine: CoreAudioHALEngine
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isSignalPathPresented = false
     @State private var deviceName: String = ""
     @State private var sampleRate: Int = 0
@@ -517,18 +519,19 @@ private struct SidebarOutputStatusCard: View {
 
     private var activeModePill: (title: String, color: Color) {
         if eqEnabled || crossfeedEnabled {
-            return ("EQ", .blue)
+            return ("EQ", colorScheme == .light ? Color(red: 0.09, green: 0.39, blue: 0.85) : .blue)
         }
+        let bitPerfectColor = ThemePalette.accentHighlightPurple(for: colorScheme)
         if isHogMode && isBitPerfect {
-            return ("Bit-Perfect · Hog", Color(red: 0.78, green: 0.52, blue: 1.0))
+            return ("Bit-Perfect · Hog", bitPerfectColor)
         }
         if isBitPerfect {
-            return ("Bit-Perfect", Color(red: 0.78, green: 0.52, blue: 1.0))
+            return ("Bit-Perfect", bitPerfectColor)
         }
         if isHogMode {
-            return ("Hog", .orange)
+            return ("Hog", colorScheme == .light ? Color(red: 0.78, green: 0.40, blue: 0.0) : .orange)
         }
-        return ("Direct", .cyan)
+        return ("Direct", colorScheme == .light ? Color(red: 0.0, green: 0.48, blue: 0.65) : .cyan)
     }
 
     var body: some View {
@@ -577,10 +580,15 @@ private struct SidebarOutputStatusCard: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(NSColor.controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                colorScheme == .light
+                    ? Color.white.opacity(0.72)
+                    : Color(NSColor.controlBackgroundColor).opacity(0.45),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    .stroke(ThemePalette.surfaceBorder(for: colorScheme), lineWidth: 1)
             )
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
@@ -700,10 +708,19 @@ private struct SidebarPlaylistRow: View {
 private struct SidebarSupportButton: View {
     let accent: Color
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var tipJar = TipJarManager.shared
     @State private var isHovered = false
 
     private var glowPurple: Color {
+        ThemePalette.accentHighlightPurple(for: colorScheme)
+    }
+
+    private var buttonFill: Color {
+        ThemePalette.supportButtonFill(for: colorScheme)
+    }
+
+    private var borderPurple: Color {
         Color(red: 0.70, green: 0.36, blue: 1.0)
     }
 
@@ -717,7 +734,7 @@ private struct SidebarSupportButton: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(glowPurple.opacity(isHovered ? 0.85 : 0.45), lineWidth: 0.8)
+                            .strokeBorder(borderPurple.opacity(isHovered ? 0.85 : 0.45), lineWidth: 0.8)
                     )
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -751,9 +768,13 @@ private struct SidebarSupportButton: View {
                 // scrolling detail views over SplitView vibrancy never trigger multi-pass shadow blurs.
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(red: 0.09, green: 0.06, blue: 0.14))
+                        .fill(buttonFill)
                         .shadow(
-                            color: glowPurple.opacity(isHovered ? 0.62 : 0.44),
+                            color: borderPurple.opacity(
+                                colorScheme == .light
+                                    ? (isHovered ? 0.28 : 0.16)
+                                    : (isHovered ? 0.62 : 0.44)
+                            ),
                             radius: isHovered ? 11 : 8,
                             x: 0,
                             y: 0
@@ -762,11 +783,17 @@ private struct SidebarSupportButton: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [
-                                    glowPurple.opacity(isHovered ? 0.32 : 0.21),
-                                    accent.opacity(isHovered ? 0.18 : 0.09),
-                                    glowPurple.opacity(isHovered ? 0.14 : 0.07)
-                                ],
+                                colors: colorScheme == .light
+                                    ? [
+                                        borderPurple.opacity(isHovered ? 0.18 : 0.11),
+                                        accent.opacity(isHovered ? 0.11 : 0.06),
+                                        borderPurple.opacity(isHovered ? 0.08 : 0.04)
+                                    ]
+                                    : [
+                                        borderPurple.opacity(isHovered ? 0.32 : 0.21),
+                                        accent.opacity(isHovered ? 0.18 : 0.09),
+                                        borderPurple.opacity(isHovered ? 0.14 : 0.07)
+                                    ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
@@ -777,11 +804,17 @@ private struct SidebarSupportButton: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [
-                                glowPurple.opacity(isHovered ? 0.92 : 0.65),
-                                Color(red: 0.82, green: 0.62, blue: 1.0).opacity(isHovered ? 0.65 : 0.38),
-                                glowPurple.opacity(isHovered ? 0.80 : 0.50)
-                            ],
+                            colors: colorScheme == .light
+                                ? [
+                                    borderPurple.opacity(isHovered ? 0.75 : 0.48),
+                                    Color(red: 0.52, green: 0.28, blue: 0.88).opacity(isHovered ? 0.55 : 0.30),
+                                    borderPurple.opacity(isHovered ? 0.65 : 0.38)
+                                ]
+                                : [
+                                    borderPurple.opacity(isHovered ? 0.92 : 0.65),
+                                    Color(red: 0.82, green: 0.62, blue: 1.0).opacity(isHovered ? 0.65 : 0.38),
+                                    borderPurple.opacity(isHovered ? 0.80 : 0.50)
+                                ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
@@ -799,10 +832,12 @@ private struct SidebarSupportButton: View {
 }
 
 private struct SidebarRemoteButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var remoteServer: RemoteControlServer
     let onTap: () -> Void
 
     private static let statusGreen = Color(red: 0x4A / 255.0, green: 0xDE / 255.0, blue: 0x80 / 255.0)
+    private static let statusGreenLight = Color(red: 0.11, green: 0.55, blue: 0.29)
 
     var body: some View {
         Button(action: onTap) {
@@ -820,10 +855,10 @@ private struct SidebarRemoteButton: View {
                 } else if remoteServer.isRunning {
                     Text("ON")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Self.statusGreen)
+                        .foregroundStyle(colorScheme == .light ? Self.statusGreenLight : Self.statusGreen)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(Self.statusGreen.opacity(0.14), in: Capsule())
+                        .background((colorScheme == .light ? Self.statusGreenLight : Self.statusGreen).opacity(0.14), in: Capsule())
                 }
             }
             .contentShape(Rectangle())

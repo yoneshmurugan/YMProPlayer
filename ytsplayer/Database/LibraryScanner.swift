@@ -11,7 +11,9 @@ import CryptoKit
 import AVFoundation
 import CoreMedia
 
-public let supportedAudioExtensions: Set<String> = ["flac", "mp3", "wav", "m4a", "aac", "alac"]
+public let supportedAudioExtensions: Set<String> = [
+    "flac", "mp3", "wav", "m4a", "aac", "alac", "mp4", "ac3", "eac3", "ec3"
+]
 
 private enum EphemeralTrackIDGenerator {
     private static let lock = NSLock()
@@ -39,10 +41,15 @@ final class LibraryScanner: ObservableObject {
     private let db: DatabasePool
     private let cacheDir: URL?
     private var scanTask: Task<Void, Never>?
+    private var spatialBackfillTask: Task<Void, Never>?
     private var activeScanID: UUID?
     private var retainedPlaylistScopedURLs: [URL] = []
 
     private nonisolated static let externalSecurityBookmarksKey = "externalSecurityBookmarks"
+    private nonisolated static let spatialMetadataBackfillKey = "didBackfillSpatialAudioMetadata_v1"
+    private nonisolated static let spatialBackfillExtensions: [String] = [
+        "m4a", "mp4", "ac3", "eac3", "ec3", "flac", "wav", "alac"
+    ]
     private nonisolated static let maxConcurrentExtractions = 5
 
     init(db: DatabasePool) {
@@ -98,8 +105,123 @@ final class LibraryScanner: ObservableObject {
 
     func cancelScan() {
         scanTask?.cancel()
+        spatialBackfillTask?.cancel()
         activeScanID = nil
         isScanning = false
+    }
+
+    // MARK: - One-Time Spatial Metadata Backfill
+
+    /// Starts a lightweight one-time background backfill populating `codecName`,
+    /// `channelLayout`, and `isAtmosJOC` for previously imported tracks without
+    /// modifying play history, favorites, playlists, or track IDs.
+    func startSpatialMetadataBackfillIfNeeded(defaults: UserDefaults = .standard) {
+        guard spatialBackfillTask == nil,
+              !defaults.bool(forKey: Self.spatialMetadataBackfillKey) else {
+            return
+        }
+        spatialBackfillTask = Task(priority: .background) { [weak self] in
+            guard let self else { return }
+            _ = await self.backfillSpatialMetadataIfNeeded(defaults: defaults)
+            self.spatialBackfillTask = nil
+        }
+    }
+
+    /// Idempotently probes existing rows where `codecName IS NULL` across spatial-capable
+    /// containers (`m4a`, `mp4`, `ac3`, `eac3`, `ec3`, `flac`, `wav`, `alac`) and updates
+    /// only spatial metadata columns (plus missing channel count / bitrate).
+    @discardableResult
+    func backfillSpatialMetadataIfNeeded(
+        defaults: UserDefaults = .standard,
+        force: Bool = false
+    ) async -> Int {
+        if !force && defaults.bool(forKey: Self.spatialMetadataBackfillKey) {
+            return 0
+        }
+
+        let db = self.db
+        let updatedCount = await Task.detached(priority: .utility) { () -> Int in
+            let candidates: [(id: Int64, filePath: String)]
+            do {
+                candidates = try await db.read { dbConn in
+                    let likeClauses = Self.spatialBackfillExtensions
+                        .map { "LOWER(filePath) LIKE '%.\($0)'" }
+                        .joined(separator: " OR ")
+                    let rows = try Row.fetchAll(
+                        dbConn,
+                        sql: """
+                            SELECT id, filePath
+                            FROM tracks
+                            WHERE codecName IS NULL
+                              AND (\(likeClauses))
+                            """
+                    )
+                    return rows.compactMap { row -> (Int64, String)? in
+                        guard let id = row["id"] as Int64?,
+                              let path = row["filePath"] as String? else {
+                            return nil
+                        }
+                        return (id, path)
+                    }
+                }
+            } catch {
+                NSLog("[LibraryScanner] Spatial backfill query failed: %@", String(describing: error))
+                return 0
+            }
+
+            let fm = FileManager.default
+            var updated = 0
+
+            for candidate in candidates {
+                if Task.isCancelled { break }
+                guard fm.fileExists(atPath: candidate.filePath) else { continue }
+
+                let probe = await MultichannelMediaProber.probe(URL(fileURLWithPath: candidate.filePath))
+                guard probe.codecName != nil || probe.channelLayoutLabel != nil || probe.isAtmosJOC else {
+                    continue
+                }
+
+                do {
+                    try await db.write { dbConn in
+                        try dbConn.execute(
+                            sql: """
+                                UPDATE tracks
+                                SET codecName = ?,
+                                    channelLayout = ?,
+                                    isAtmosJOC = ?,
+                                    channels = CASE WHEN channels <= 0 AND ? > 0 THEN ? ELSE channels END,
+                                    bitrate = CASE WHEN (bitrate IS NULL OR bitrate <= 0) AND ? > 0 THEN ? ELSE bitrate END
+                                WHERE id = ? AND codecName IS NULL
+                                """,
+                            arguments: [
+                                probe.codecName,
+                                probe.channelLayoutLabel,
+                                probe.isAtmosJOC,
+                                probe.channelCount,
+                                probe.channelCount,
+                                probe.bitrate ?? 0,
+                                probe.bitrate ?? 0,
+                                candidate.id
+                            ]
+                        )
+                    }
+                    updated += 1
+                } catch {
+                    NSLog("[LibraryScanner] Spatial backfill update failed for %@: %@", candidate.filePath, String(describing: error))
+                }
+            }
+
+            return updated
+        }.value
+
+        if !Task.isCancelled {
+            defaults.set(true, forKey: Self.spatialMetadataBackfillKey)
+        }
+
+        if updatedCount > 0 {
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+        }
+        return updatedCount
     }
 
     // MARK: - Core Scan Logic
@@ -285,7 +407,10 @@ final class LibraryScanner: ObservableObject {
                     comment: trackRec.comment,
                     publisher: trackRec.publisher,
                     isrc: trackRec.isrc,
-                    bpm: trackRec.bpm
+                    bpm: trackRec.bpm,
+                    codecName: trackRec.codecName,
+                    channelLayout: trackRec.channelLayout,
+                    isAtmosJOC: trackRec.isAtmosJOC
                 )
                 result.append(track)
             }
@@ -394,7 +519,19 @@ final class LibraryScanner: ObservableObject {
     // MARK: - Incremental Scan & Stability
 
     private func scanFilesInternal(_ urls: [URL], folders: [URL]) async -> [URL] {
-        let resolvedURLs = await Self.resolveChangedAudioURLs(from: urls)
+        let candidateURLs = await Self.resolveChangedAudioURLs(from: urls)
+        var resolvedURLs: [URL] = []
+        resolvedURLs.reserveCapacity(candidateURLs.count)
+        for candidate in candidateURLs {
+            if Task.isCancelled { break }
+            if candidate.pathExtension.lowercased() == "mp4" {
+                let probe = await MultichannelMediaProber.probe(candidate)
+                if probe.hasVideoTrack || probe.channelCount <= 0 {
+                    continue
+                }
+            }
+            resolvedURLs.append(candidate)
+        }
         guard !resolvedURLs.isEmpty, !Task.isCancelled else { return [] }
 
         let (stableURLs, unstableURLs) = await Self.partitionStableFiles(resolvedURLs)
@@ -661,7 +798,7 @@ final class LibraryScanner: ObservableObject {
     }
 
     private func discoverAudioFiles(in folders: [URL]) async -> [(url: URL, fileSize: Int64?)] {
-        await Task.detached(priority: .utility) {
+        let candidateEntries = await Task.detached(priority: .utility) {
             var results: [(url: URL, fileSize: Int64?)] = []
             var seenPaths = Set<String>()
             let fm = FileManager.default
@@ -690,6 +827,20 @@ final class LibraryScanner: ObservableObject {
             results.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
             return results
         }.value
+
+        var filtered: [(url: URL, fileSize: Int64?)] = []
+        filtered.reserveCapacity(candidateEntries.count)
+        for entry in candidateEntries {
+            if Task.isCancelled { break }
+            if entry.url.pathExtension.lowercased() == "mp4" {
+                let probe = await MultichannelMediaProber.probe(entry.url)
+                if probe.hasVideoTrack || probe.channelCount <= 0 {
+                    continue
+                }
+            }
+            filtered.append(entry)
+        }
+        return filtered
     }
 
     private nonisolated static func resolveChangedAudioURLs(from urls: [URL]) async -> [URL] {
@@ -893,12 +1044,44 @@ final class LibraryScanner: ObservableObject {
 
         var fields = extractTagLibFields(for: url)
         let ext = url.pathExtension.lowercased()
+        let isDolbyOrMP4Container = ["m4a", "mp4", "ac3", "eac3", "ec3"].contains(ext)
 
         let needsAudioProps = !fields.succeeded || fields.sampleRate == 0 || fields.duration <= 0 || fields.channels == 0 || fields.bitDepth == 0
         let needsTags = !fields.succeeded || (ext != "flac" && (fields.title.isEmpty || fields.rawArtist.isEmpty || fields.album.isEmpty || fields.artworkData == nil || fields.lyrics == nil))
 
         if needsAudioProps || needsTags {
             await populateAVFoundationFallbacks(for: url, into: &fields, loadMetadata: needsTags || !fields.succeeded)
+        }
+
+        // Probe Dolby / MP4 / multichannel streams for codec, layout, and Atmos JOC metadata.
+        var codecName: String? = nil
+        var channelLayout: String? = nil
+        var isAtmosJOC = false
+        var probedBitrate: Int? = nil
+
+        if isDolbyOrMP4Container || fields.channels > 2 {
+            let probe = await MultichannelMediaProber.probe(url)
+            if fields.sampleRate == 0 && probe.sampleRate > 0 {
+                fields.sampleRate = probe.sampleRate
+            }
+            if fields.channels == 0 && probe.channelCount > 0 {
+                fields.channels = probe.channelCount
+            }
+            if fields.duration <= 0 && probe.duration > 0 {
+                fields.duration = probe.duration
+            }
+            if fields.bitDepth == 0 && probe.bitDepth > 0 {
+                fields.bitDepth = probe.bitDepth
+            }
+            probedBitrate = probe.bitrate
+            codecName = probe.codecName
+            channelLayout = probe.channelLayoutLabel
+            isAtmosJOC = probe.isAtmosJOC
+        }
+
+        // Skip video-only containers without an audio stream.
+        if ext == "mp4" && fields.channels <= 0 {
+            return nil
         }
 
         // Sidecar .lrc lyrics fallback when embedded lyrics are missing
@@ -931,11 +1114,11 @@ final class LibraryScanner: ObservableObject {
         )
 
         var fileSize: Int64? = nil
-        var bitrate: Int? = nil
+        var bitrate: Int? = probedBitrate
         if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
            let size = attrs[.size] as? Int64 {
             fileSize = size
-            if fields.duration > 0 {
+            if bitrate == nil && fields.duration > 0 {
                 bitrate = Int(Double(size * 8) / fields.duration)
             }
         }
@@ -957,7 +1140,10 @@ final class LibraryScanner: ObservableObject {
             comment: fields.comment.isEmpty ? nil : fields.comment,
             publisher: fields.publisher.isEmpty ? nil : fields.publisher,
             isrc: fields.isrc.isEmpty ? nil : fields.isrc,
-            bpm: fields.bpm
+            bpm: fields.bpm,
+            codecName: codecName,
+            channelLayout: channelLayout,
+            isAtmosJOC: isAtmosJOC
         )
 
         return (artistRecord, albumRecord, trackRecord)

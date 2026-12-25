@@ -47,7 +47,9 @@ button:disabled{cursor:not-allowed;opacity:.5}svg{stroke-linecap:round;stroke-li
 header.top{padding:16px 20px 14px;border-bottom:1px solid var(--ln);gap:12px}.r1,.bg{gap:10px}.wm{display:flex;align-items:baseline;gap:6px}.bnm{font-size:14px;font-weight:700;letter-spacing:-.01em}
 .btg{font:11px var(--mono);color:rgba(216,180,254,.8);letter-spacing:.04em}.ta{gap:8px}.pl{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid transparent}
 .pl.bp{background:var(--p16);border-color:rgba(192,132,252,.45);color:var(--soft)}.pl.ls{background:rgba(6,182,212,.15);border-color:rgba(34,211,238,.4);color:#a5f3fc}
-.pl.dsp{background:rgba(59,130,246,.18);border-color:rgba(96,165,250,.45);color:#bfdbfe}.pl.pdn{background:rgba(245,158,11,.16);border-color:rgba(251,191,36,.42);color:#fde68a}.pl.id{background:var(--w06);border-color:var(--ln);color:var(--mut)}
+.pl.dsp{background:rgba(59,130,246,.18);border-color:rgba(96,165,250,.45);color:#bfdbfe}.pl.sp{background:rgba(56,189,248,.16);border-color:rgba(125,211,252,.45);color:#bae6fd}.pl.pdn{background:rgba(245,158,11,.16);border-color:rgba(251,191,36,.42);color:#fde68a}.pl.id{background:var(--w06);border-color:var(--ln);color:var(--mut)}
+.spb{gap:4px}.sbg.mc{border:1px solid rgba(56,189,248,.42);color:#7dd3fc}.sbg.at{border:1px solid rgba(252,211,77,.48);color:var(--amb)}
+.spcrd{border-radius:16px;padding:12px 14px;gap:10px}.sph{gap:8px}.spon{font:11px var(--mono);color:#7dd3fc}.spseg{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}.spseg.g2{grid-template-columns:repeat(2,1fr)}.spbtn{padding:7px 8px;border-radius:10px;border:1px solid var(--ln);background:var(--w05);color:var(--mut);font-size:11.5px;font-weight:600;transition:.15s}.spbtn:hover{background:var(--w10);color:#fff}.spbtn.on{background:rgba(56,189,248,.18);border-color:rgba(125,211,252,.55);color:#e0f2fe}
 .cb{width:28px;height:28px;background:var(--w06);border:1px solid var(--ln);color:#d4d4d8}.cb:hover{background:rgba(255,255,255,.11)}.cb.rc{color:var(--amb);border-color:rgba(251,191,36,.45);background:rgba(245,158,11,.14)}
 .db{width:100%;gap:8px;padding:8px 12px;border-radius:12px;background:var(--w05);border:1px solid var(--ln);text-align:left}.db:hover{background:rgba(255,255,255,.08)}
 .dl{gap:8px}.dr{gap:6px}.drt{font:12px var(--mono);color:rgba(233,213,255,.9)}.hgc{padding:2px 6px;border-radius:4px;font:700 11px var(--mono);background:rgba(251,191,36,.15);border:1px solid rgba(251,191,36,.35);color:var(--amb)}
@@ -141,7 +143,7 @@ nav#mobileTabBar{padding:0 16px;border-bottom:1px solid var(--ln);display:grid;g
 <main id="mainGrid">
 <div id="primaryCol" class="cl m0">
 <section id="panel-player" class="cl">
-<div class="sbx0 pr fc"><svg class="ssv" viewBox="0 0 260 260"><defs><linearGradient id="grooveGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#c785ff"/><stop offset="65%" stop-color="#9e47ff"/><stop offset="100%" stop-color="#4ade80"/></linearGradient></defs><rect x="7" y="7" width="246" height="246" rx="34" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="2"/><rect id="sleeveProgressArc" x="7" y="7" width="246" height="246" rx="34" fill="none" stroke="url(#grooveGrad)" stroke-width="2.5" stroke-dasharray="926" stroke-dashoffset="926"/></svg><div class="scd pr ov cl"><img id="artworkImg" alt="Album Artwork"/><div class="sbs pr fb"><span id="hiResBadge" class="sbg hr hd">HI-RES</span><span id="artFormatPill" class="sbg fm">IDLE</span></div><div id="artworkFallback" class="pr cl"><div id="fallbackSub" class="fbs">YM Pro</div><div id="fallbackTitle" class="fbt">Ready for Playback</div></div></div></div>
+<div class="sbx0 pr fc"><svg class="ssv" viewBox="0 0 260 260"><defs><linearGradient id="grooveGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#c785ff"/><stop offset="65%" stop-color="#9e47ff"/><stop offset="100%" stop-color="#4ade80"/></linearGradient></defs><rect x="7" y="7" width="246" height="246" rx="34" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="2"/><rect id="sleeveProgressArc" x="7" y="7" width="246" height="246" rx="34" fill="none" stroke="url(#grooveGrad)" stroke-width="2.5" stroke-dasharray="926" stroke-dashoffset="926"/></svg><div class="scd pr ov cl"><img id="artworkImg" alt="Album Artwork"/><div class="sbs pr fb"><div class="spb fx"><span id="hiResBadge" class="sbg hr hd">HI-RES</span><span id="spatialChBadge" class="sbg mc hd">5.1</span><span id="spatialCodecBadge" class="sbg mc hd">DD+</span><span id="atmosBadge" class="sbg at hd">ATMOS</span></div><span id="artFormatPill" class="sbg fm">IDLE</span></div><div id="artworkFallback" class="pr cl"><div id="fallbackSub" class="fbs">YM Pro</div><div id="fallbackTitle" class="fbt">Ready for Playback</div></div></div></div>
 <div class="trw fb"><div class="ttx m0 cl"><h2 id="trackTitle" class="tt tc">Nothing Playing</h2><p id="trackMeta" class="tmt tc">Select a track in YM Pro</p></div><button id="favBtn" type="button" class="fv f0 fc" title="Favorite"><svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button></div>
 <div class="yg wfc cl"><div id="waveformBox" class="fx" title="Tap or scrub waveform"></div><div class="tre fb m12 tn"><span id="timeElapsed" class="el">0:00</span><span id="ratioCaption" class="rt">Standby</span><span id="timeTotal">0:00</span></div></div>
 <div class="yg dk fb">
@@ -173,6 +175,19 @@ nav#mobileTabBar{padding:0 16px;border-bottom:1px solid var(--ln);display:grid;g
 <div class="sgn"><div class="sgl"><div id="spDspIcon" class="sgi b fc"><svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg></div><div class="sga"><i></i><svg width="8" height="6" viewBox="0 0 8 6" fill="currentColor"><path d="M4 6L0 0h8z"/></svg></div></div><div class="sgr cl"><div class="sgh fx"><span class="sgt">DSP</span><span id="spDspBadge" class="sgb">BYPASS</span></div><div id="spDsp" class="sgv">Bypassed (Bit-Transparent)</div><div class="sgd cl"><div><div class="sgk">Equalizer</div><div id="spEq" class="sgm">Off (10-Band 31.5Hz &ndash; 16kHz)</div></div><div><div class="sgk">Crossfeed</div><div id="spCf" class="sgm">Off</div></div><div><div class="sgk">ReplayGain</div><div id="spRg" class="sgm">Off</div></div><div><div class="sgk">Volume Control</div><div id="spVol" class="sgm">Hardware DAC</div></div><div><div class="sgk">Buffers</div><div id="spBuf" class="sgm">Standby</div></div></div></div></div>
 <div class="sgn"><div class="sgl"><div id="spOutIcon" class="sgi c fc"><svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0114.08 0M8.53 16.11a6 6 0 016.95 0M12 20h.01"/></svg></div><div class="sga"><i></i><svg width="8" height="6" viewBox="0 0 8 6" fill="currentColor"><path d="M4 6L0 0h8z"/></svg></div></div><div class="sgr cl"><div class="sgh fx"><span class="sgt">Output</span><span id="spOutBadge" class="sgb c">SHARED HAL</span></div><div id="spOutMode" class="sgv">CoreAudio Shared HAL</div><div id="spOutFmt" class="sgs">Standby</div><div id="spLat" class="sgs hd">Latency: &ndash;</div></div></div>
 <div class="sgn"><div class="sgl"><div class="sgi fc"><svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 010 7.07"/></svg></div></div><div class="sgr la0 cl"><div class="sgh fx"><span class="sgt">Output Device</span><span id="spTrnBadge" class="sgb">CoreAudio</span></div><div id="spEndpointLabel" class="sgv">System Output</div></div></div>
+</div>
+<div id="spatialControlCard" class="yg spcrd cl hd">
+<div class="sph fb"><span class="swn">Spatial Audio</span><span id="spatialOutputText" class="spon tc">Headphones &middot; Generic HRTF</span></div>
+<div class="spseg">
+<button type="button" class="spbtn" data-spm="off">Off</button>
+<button type="button" class="spbtn" data-spm="default">Default</button>
+<button type="button" class="spbtn" data-spm="movie">Movie</button>
+<button type="button" class="spbtn" data-spm="dryStudio">Dry</button>
+</div>
+<div class="spseg g2">
+<button type="button" class="spbtn" data-spg="unity">0 dB</button>
+<button type="button" class="spbtn" data-spg="plus6dB">+6 dB</button>
+</div>
 </div>
 <div class="swg">
 <button id="cardBpBtn" type="button" class="sw fb"><div><div class="swn">Bit-Perfect</div><div class="swd">Direct HAL 1:1</div></div><span id="bpSwitchState" class="sws f0 m12">OFF</span></button>
@@ -246,15 +261,25 @@ function render(s){
   snap=s;const sp=s.signalPath||{},tr=s.currentTrack||null,devs=ar(s.devices)?s.devices:[],q=ar(s.queue)?s.queue:[];
   qEp+=1;qLd=false;qIt=q.slice();qOff=ni(s.queueWindowOffset)&&s.queueWindowOffset>=0?s.queueWindowOffset:0;
   qTot=ni(s.totalQueueCount)?Math.max(s.totalQueueCount,qOff+qIt.length):(qOff+qIt.length);qIdx=ni(s.queueIndex)?s.queueIndex:-1;rConn();
-  const pl=$("statusModePill"),pt=!tr?["pl id","Standby"]:(sp.ratioBadge&&sp.ratioBadge!=="1:1"&&String(sp.qualityTitle||"").toLowerCase().includes("downsampl")?["pl pdn","Downsampled"]:(sp.dspActive?["pl dsp","DSP Active"]:(sp.isBitPerfect?["pl bp","Bit-Perfect"]:["pl ls","Lossless"])));
+  const isMc=!!(s.isMultichannel||sp.isMultichannel),spMode=s.spatialMode||sp.spatialMode||"default",spTrim=s.spatialGainTrim||sp.spatialGainTrim||"unity",spCodec=String(s.codecName||sp.codecName||"").toUpperCase(),spLayout=s.channelLayout||sp.channelLayout||"",isAtmos=!!(s.isAtmosJOC||sp.isAtmosJOC);
+  const pl=$("statusModePill"),pt=!tr?["pl id","Standby"]:(isMc?(spMode==="off"?["pl ls","Downmix"]:["pl sp","Spatial"]):(sp.ratioBadge&&sp.ratioBadge!=="1:1"&&String(sp.qualityTitle||"").toLowerCase().includes("downsampl")?["pl pdn","Downsampled"]:(sp.dspActive?["pl dsp","DSP Active"]:(sp.isBitPerfect?["pl bp","Bit-Perfect"]:["pl ls","Lossless"]))));
   pl.className=pt[0];tx("statusModeText",pt[1]);tx("headerDacName",sp.deviceName||"System Output");
-  if(tr){const r=khz(tr.sampleRateHz),p=[];if(tr.bitDepth>0)p.push(`${tr.bitDepth}-bit`);if(r)p.push(r);tx("headerRateText",p.join(" \u00b7 ")||(tr.formatLabel||"Lossless"));}
+  if(tr){const r=khz(tr.sampleRateHz),p=[];if(isMc&&spLayout)p.push(spLayout);if(tr.bitDepth>0)p.push(`${tr.bitDepth}-bit`);if(r)p.push(r);tx("headerRateText",p.join(" \u00b7 ")||(tr.formatLabel||"Lossless"));}
   else tx("headerRateText",sp.clockRateLabel&&sp.clockRateLabel!=="\u2013"?sp.clockRateLabel:"Standby");
   tg("hogChip","hd",!sp.isHogMode);tx("tab-queue",`Queue (${fN(qTot)})`);tx("queueHeaderLabel",qTot>0?`Up Next \u00b7 ${fN(qTot)}`:"Up Next Queue");
   const img=$("artworkImg"),fb=$("artworkFallback"),u=tr?sArt(tr.artworkURL):"";
   if(u){if(aSrc!==u){aSrc=u;img.classList.remove("ok");fb.classList.remove("hide");img.onload=()=>{if(aSrc===u){img.classList.add("ok");fb.classList.add("hide");}};img.onerror=()=>{if(aSrc===u){img.classList.remove("ok");fb.classList.remove("hide");}};img.src=u;}}
   else{aSrc="";img.removeAttribute("src");img.classList.remove("ok");fb.classList.remove("hide");}
-  tg("hiResBadge","hd",!(tr&&tr.isHiRes));tx("artFormatPill",tr&&tr.formatLabel?tr.formatLabel:"IDLE");
+  tg("hiResBadge","hd",!(tr&&tr.isHiRes));
+  tg("spatialChBadge","hd",!(isMc&&spLayout));if(spLayout)tx("spatialChBadge",spLayout);
+  const cLbl=spCodec==="E-AC-3"?"DD+":(spCodec==="AC-3"?"DD":"");
+  tg("spatialCodecBadge","hd",!cLbl);if(cLbl)tx("spatialCodecBadge",cLbl);
+  tg("atmosBadge","hd",!isAtmos);
+  tg("spatialControlCard","hd",!isMc);
+  tx("spatialOutputText",s.spatialOutputLabel||sp.spatialOutputLabel||"Headphones \u00b7 Generic HRTF");
+  qa("#spatialControlCard [data-spm]").forEach(b=>b.classList.toggle("on",b.dataset.spm===spMode));
+  qa("#spatialControlCard [data-spg]").forEach(b=>b.classList.toggle("on",b.dataset.spg===spTrim));
+  tx("artFormatPill",tr&&tr.formatLabel?tr.formatLabel:"IDLE");
   tx("fallbackSub",tr?(tr.artist||"YM Pro"):"YM Pro");tx("fallbackTitle",tr?(tr.album||tr.title||"Now Playing"):"Ready for Playback");
   tx("trackTitle",tr?(tr.title||UT):"Nothing Playing");tx("trackMeta",tr?([tr.artist,tr.album].filter(Boolean).join(" \u00b7 ")||UA):"Select a track in YM Pro");
   tg("favBtn","on",!!(tr&&tr.isFavorite));$("favBtn").disabled=!tr;peaks(tr?tr.waveformPeaks:null);
@@ -525,8 +550,14 @@ on($("volumeSlider"),"input",e=>{
   dV=true;clearTimeout(vT);const p=clp(Number(e.target.value)||0,0,100);tx("volumeVal",`${p}%`);$("muteIcon").innerHTML=p===0?SM:SV;const n=performance.now();if(n-lVA>=75){lVA=n;send("setVolume",{value:p/100});}
 });
 on($("volumeSlider"),"change",e=>{if(snap&&snap.allowHardwareControl===false)return;const p=clp(Number(e.target.value)||0,0,100);lVA=performance.now();send("setVolume",{value:p/100});vT=setTimeout(()=>{dV=false;},260);});
-ck("cardBpBtn",()=>{if(snap&&snap.signalPath&&snap.signalPath.dspActive){toast("Disabled while EQ or Crossfeed is active");return;}sendHw("setBitPerfect",{enabled:!(snap&&snap.signalPath&&snap.signalPath.isBitPerfect)});});
-ck("cardHogBtn",()=>{if(snap&&snap.signalPath&&snap.signalPath.dspActive){toast("Disabled while EQ or Crossfeed is active");return;}sendHw("setHogMode",{enabled:!(snap&&snap.signalPath&&snap.signalPath.isHogMode)});});
+ck("cardBpBtn",()=>{if(snap&&(snap.isMultichannel||(snap.signalPath&&snap.signalPath.isMultichannel))){toast("Disabled during multichannel spatial playback");return;}if(snap&&snap.signalPath&&snap.signalPath.dspActive){toast("Disabled while EQ or Crossfeed is active");return;}sendHw("setBitPerfect",{enabled:!(snap&&snap.signalPath&&snap.signalPath.isBitPerfect)});});
+ck("cardHogBtn",()=>{if(snap&&(snap.isMultichannel||(snap.signalPath&&snap.signalPath.isMultichannel))){toast("Disabled during multichannel spatial playback");return;}if(snap&&snap.signalPath&&snap.signalPath.dspActive){toast("Disabled while EQ or Crossfeed is active");return;}sendHw("setHogMode",{enabled:!(snap&&snap.signalPath&&snap.signalPath.isHogMode)});});
+ck("spatialControlCard",async e=>{
+  const mb=e.target.closest("[data-spm]");
+  if(mb){try{await api("/api/spatial/mode",{mode:mb.dataset.spm});}catch(err){if(err.name!=="UnauthError")toast(err.message||"Could not update spatial mode");}return;}
+  const gb=e.target.closest("[data-spg]");
+  if(gb){try{await api("/api/spatial/gain-trim",{gainTrim:gb.dataset.spg});}catch(err){if(err.name!=="UnauthError")toast(err.message||"Could not update gain trim");}}
+});
 let scUrl="",scFile=null;
 function cSC(){tg("signalCardBackdrop","hd",true);$("signalCardImg").removeAttribute("src");if(scUrl){try{URL.revokeObjectURL(scUrl);}catch(_){}scUrl="";}scFile=null;}
 ck("shareSignalBtn",async()=>{

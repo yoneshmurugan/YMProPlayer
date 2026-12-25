@@ -547,7 +547,15 @@ struct TracksView: View {
             Text(track.title)
                 .font(.system(size: 13, weight: currentTrackId == track.id ? .semibold : .regular))
                 .foregroundStyle(currentTrackId == track.id ? Color.purple : Color.primary)
-            
+                .lineLimit(1)
+
+            if MultichannelBadgeHelper.isMultichannel(track) {
+                DolbyInlineIcon(
+                    height: 8,
+                    color: currentTrackId == track.id ? Color.purple : Color.primary.opacity(0.6)
+                )
+            }
+
             if track.isFavorite {
                 Image(systemName: "heart.fill")
                     .foregroundColor(.red)
@@ -812,10 +820,18 @@ struct TrackRow: View, Equatable {
 
             // Title
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.system(size: 13, weight: isPlaying ? .semibold : .regular))
-                    .foregroundStyle(isPlaying ? Color.purple : Color.white)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(track.title)
+                        .font(.system(size: 13, weight: isPlaying ? .semibold : .regular))
+                        .foregroundStyle(isPlaying ? Color.purple : Color.white)
+                        .lineLimit(1)
+                    if MultichannelBadgeHelper.isMultichannel(track) {
+                        DolbyInlineIcon(
+                            height: 8,
+                            color: isPlaying ? Color.purple : Color.white.opacity(0.65)
+                        )
+                    }
+                }
             }
             .padding(.leading, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -859,7 +875,8 @@ struct TrackRow: View, Equatable {
             }
             
             if isVisible("Channels") {
-                Text(track.channels == 1 ? "Mono" : (track.channels == 2 ? "Stereo" : "\(track.channels) ch"))
+                let channelText = track.channelLayout ?? (track.channels == 1 ? "Mono" : (track.channels == 2 ? "Stereo" : "\(track.channels) ch"))
+                Text(channelText)
                     .font(.system(size: 12))
                     .foregroundStyle(.primary.opacity(0.45))
                     .frame(width: 70, alignment: .trailing)

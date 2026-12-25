@@ -366,14 +366,16 @@ struct EQModalView: View {
     // MARK: - Right Main Pane: Response Curve + Preamp + 10 Band Sliders
 
     private var eqStudioMainPane: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
+            outputEQLockBar
+
             // Live Response Curve Graph
             EQResponseCurveView(
                 gains: normalizedGains,
                 preampDB: playbackVM.eqPreampDB,
                 isEnabled: playbackVM.eqEnabled
             )
-            .frame(height: 148)
+            .frame(height: 140)
             .padding(12)
             .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
@@ -425,6 +427,48 @@ struct EQModalView: View {
             .padding(.horizontal, 4)
         }
         .padding(18)
+    }
+
+    private var outputEQLockBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: playbackVM.perOutputEQLockEnabled ? "lock.fill" : "lock.open")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(playbackVM.perOutputEQLockEnabled ? Color.accentColor : .secondary)
+
+            Toggle("Lock per output", isOn: $playbackVM.perOutputEQLockEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+
+            Spacer(minLength: 8)
+
+            Text(
+                playbackVM.perOutputEQLockEnabled
+                    ? "Locked to: \(playbackVM.currentDeviceName)"
+                    : "Output: \(playbackVM.currentDeviceName)"
+            )
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundStyle(playbackVM.perOutputEQLockEnabled ? .primary : .secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            playbackVM.perOutputEQLockEnabled
+                ? Color.accentColor.opacity(0.10)
+                : Color.primary.opacity(0.04),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(
+                    playbackVM.perOutputEQLockEnabled
+                        ? Color.accentColor.opacity(0.30)
+                        : Color.primary.opacity(0.08),
+                    lineWidth: 1
+                )
+        )
     }
 
     private var normalizedGains: [Float] {

@@ -219,8 +219,6 @@ struct AlbumCard: View, Equatable {
         lhs.album.id == rhs.album.id && lhs.isSelected == rhs.isSelected
     }
 
-    private static let hiResBadgeImage = NSImage(named: "hires.png")
-
     @State private var isHovered = false
 
     var body: some View {
@@ -231,13 +229,12 @@ struct AlbumCard: View, Equatable {
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(alignment: .topTrailing) {
-                    if album.isHiRes, let nsImage = Self.hiResBadgeImage {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 18)
-                            .padding(10)
-                    }
+                    AlbumCornerFormatBadges(
+                        isHiRes: album.isHiRes,
+                        hasDolby: album.hasDolby,
+                        badgeHeight: 17
+                    )
+                    .padding(10)
                 }
                 .overlay {
                     if isHovered {
@@ -389,8 +386,6 @@ struct AlbumListRow: View, Equatable {
         lhs.album.id == rhs.album.id && lhs.isSelected == rhs.isSelected
     }
 
-    private static let hiResBadgeImage = NSImage(named: "hires.png")
-
     @State private var isHovered = false
 
     var body: some View {
@@ -447,14 +442,13 @@ struct AlbumListRow: View, Equatable {
 
             Spacer()
 
-            // HiRes Badge
-            if album.isHiRes, let nsImage = Self.hiResBadgeImage {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: 16)
-                    .opacity(0.9)
-            }
+            // Format Badges (Dolby, Hi-Res, or both)
+            AlbumCornerFormatBadges(
+                isHiRes: album.isHiRes,
+                hasDolby: album.hasDolby,
+                badgeHeight: 16
+            )
+            .opacity(0.92)
         }
         .padding(12)
         .background(

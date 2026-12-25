@@ -66,6 +66,85 @@ struct SignalPathDetails: Equatable, Sendable {
     let outputFormatLabel: String
     let transportLabel: String
     let deviceName: String
+    let isMultichannel: Bool
+    let spatialMode: String?
+    let spatialGainTrim: String?
+    let codecName: String?
+    let channelLayout: String?
+    let isAtmosJOC: Bool
+    let spatialOutputLabel: String?
+
+    init(
+        qualityTitle: String,
+        qualitySubtitle: String,
+        isHiRes: Bool,
+        isBitPerfect: Bool,
+        isHogMode: Bool,
+        dspActive: Bool,
+        dspEngineActive: Bool,
+        sourceFormat: String,
+        trackDetail: String,
+        gaplessLabel: String,
+        decoderName: String,
+        resamplerLabel: String,
+        halRateSummary: String,
+        ratioBadge: String?,
+        clockRateLabel: String,
+        dspSummary: String,
+        dspFormatLabel: String,
+        equalizerDetail: String,
+        crossfeedDetail: String,
+        replayGainDetail: String,
+        volumeDetail: String,
+        buffersLabel: String,
+        latencyLabel: String,
+        outputModeLabel: String,
+        outputFormatLabel: String,
+        transportLabel: String,
+        deviceName: String,
+        isMultichannel: Bool = false,
+        spatialMode: String? = nil,
+        spatialGainTrim: String? = nil,
+        codecName: String? = nil,
+        channelLayout: String? = nil,
+        isAtmosJOC: Bool = false,
+        spatialOutputLabel: String? = nil
+    ) {
+        self.qualityTitle = qualityTitle
+        self.qualitySubtitle = qualitySubtitle
+        self.isHiRes = isHiRes
+        self.isBitPerfect = isBitPerfect
+        self.isHogMode = isHogMode
+        self.dspActive = dspActive
+        self.dspEngineActive = dspEngineActive
+        self.sourceFormat = sourceFormat
+        self.trackDetail = trackDetail
+        self.gaplessLabel = gaplessLabel
+        self.decoderName = decoderName
+        self.resamplerLabel = resamplerLabel
+        self.halRateSummary = halRateSummary
+        self.ratioBadge = ratioBadge
+        self.clockRateLabel = clockRateLabel
+        self.dspSummary = dspSummary
+        self.dspFormatLabel = dspFormatLabel
+        self.equalizerDetail = equalizerDetail
+        self.crossfeedDetail = crossfeedDetail
+        self.replayGainDetail = replayGainDetail
+        self.volumeDetail = volumeDetail
+        self.buffersLabel = buffersLabel
+        self.latencyLabel = latencyLabel
+        self.outputModeLabel = outputModeLabel
+        self.outputFormatLabel = outputFormatLabel
+        self.transportLabel = transportLabel
+        self.deviceName = deviceName
+        self.isMultichannel = isMultichannel
+        self.spatialMode = spatialMode
+        self.spatialGainTrim = spatialGainTrim
+        self.codecName = codecName
+        self.channelLayout = channelLayout
+        self.isAtmosJOC = isAtmosJOC
+        self.spatialOutputLabel = spatialOutputLabel
+    }
 
     @MainActor
     static func from(
@@ -74,6 +153,115 @@ struct SignalPathDetails: Equatable, Sendable {
         isGaplessEnabled: Bool = (UserDefaults.standard.object(forKey: "isGaplessEnabled") as? Bool) ?? true
     ) -> SignalPathDetails {
         let track = playbackVM.currentTrack
+
+        // Spatial / Multichannel pipeline path
+        if let track, playbackVM.activeAudioPlaybackMode != .stereoBitPerfect {
+            let mode = playbackVM.activeAudioPlaybackMode
+            let ext = (track.filePath as NSString).pathExtension.lowercased()
+            let codecDisplay = track.codecName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false ? track.codecName! : (ext.isEmpty ? "AUDIO" : ext.uppercased())
+            let sourceRateHz = Double(playbackVM.activeSampleRateValue > 0 ? playbackVM.activeSampleRateValue : track.sampleRate)
+            let rateStr = SignalPathFormatting.formatSampleRate(sourceRateHz)
+            let layout = playbackVM.spatialChannelLayoutLabel ?? "\(track.channels) ch"
+            let bitrateStr = SignalPathFormatting.formatBitrate(track.bitrate)
+            let sourceParts = [codecDisplay, rateStr, layout, bitrateStr].compactMap { $0 }.filter { !$0.isEmpty }
+            let sourceLine = sourceParts.joined(separator: " · ")
+
+            let outputRateHz = playbackVM.spatialOutputSampleRate > 0 ? playbackVM.spatialOutputSampleRate : sourceRateHz
+            let outRateStr = SignalPathFormatting.formatSampleRate(outputRateHz)
+            let outTypeLabel = playbackVM.spatialOutputTypeLabel
+            let isAtmosAV = playbackVM.isAppleAtmosActive
+            let isDiscrete = (mode == .discreteSurround)
+            let isSpatial = (mode == .spatialBinaural)
+            let rendererLabel: String
+            if isAtmosAV {
+                rendererLabel = "Apple Atmos (AVPlayer System Route)"
+            } else if isDiscrete {
+                rendererLabel = "Direct Multichannel LPCM Pass-Through"
+            } else if isSpatial {
+                switch playbackVM.spatialMode {
+                case .movie: rendererLabel = "Apple AUSpatialMixer (Movie)"
+                case .dryStudio: rendererLabel = "Apple AUSpatialMixer (Dry Studio · No Reverb)"
+                case .default, .off: rendererLabel = "Apple AUSpatialMixer (Default)"
+                }
+            } else {
+                rendererLabel = "ITU-R BS.775 Downmix"
+            }
+
+            let latencySeconds = playbackVM.spatialLatencySeconds
+            let latencyLabel = latencySeconds > 0
+                ? String(format: "%.1f ms", latencySeconds * 1000.0)
+                : "–"
+
+            let rawDeviceName = playbackVM.currentDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let deviceName = rawDeviceName.isEmpty ? "System Output" : rawDeviceName
+            let telemetry = playbackVM.halEngine.currentOutputTelemetry(
+                sampleRateHz: outputRateHz > 0 ? outputRateHz : 48_000
+            )
+            let gainTrimLabel = playbackVM.spatialGainTrim.displayName
+            let isResampling = !isAtmosAV && abs(sourceRateHz - outputRateHz) > 1.0
+            let rateTransition = "\(rateStr) → \(outRateStr)"
+            let ratioBadge: String = isResampling ? rateTransition : "1:1"
+            let resamplerLine: String = isResampling
+                ? "\(rateTransition) (\(isSpatial ? "AUSpatialMixer" : (isDiscrete ? "AUHAL" : "Linear")))"
+                : "Native 1:1 (\(outRateStr))"
+
+            let qualityTitle = isAtmosAV ? "Apple Atmos (AVPlayer System Route)" : mode.displayName
+            let qualitySubtitle: String = {
+                if isAtmosAV { return "macOS system policy controls height rendering" }
+                if isDiscrete { return "Untouched \(layout) LPCM direct to \(deviceName)" }
+                if isSpatial { return playbackVM.spatialMode == .dryStudio ? "Dry HRTF · No Reverb · \(outTypeLabel)" : "Generic HRTF · \(outTypeLabel)" }
+                return "ITU-R BS.775 2.0 downmix with soft peak limiter"
+            }()
+            let outputChannelLabel = isDiscrete ? "\(layout) LPCM" : "Stereo"
+
+            return SignalPathDetails(
+                qualityTitle: qualityTitle,
+                qualitySubtitle: qualitySubtitle,
+                isHiRes: track.bitDepth >= 24 || track.sampleRate >= 96000,
+                isBitPerfect: false,
+                isHogMode: false,
+                dspActive: isSpatial || isAtmosAV,
+                dspEngineActive: true,
+                sourceFormat: sourceLine,
+                trackDetail: sourceLine,
+                gaplessLabel: track.isAtmosJOC ? "ATMOS JOC · Bed Core Decode" : "Multichannel Stream",
+                decoderName: isAtmosAV
+                    ? "AVPlayer System Atmos Decoder"
+                    : (ext == "flac" ? "libFLAC Multichannel Decoder" : "CoreAudio Multichannel Decoder"),
+                resamplerLabel: resamplerLine,
+                halRateSummary: isResampling ? rateTransition : "Native \(outRateStr)",
+                ratioBadge: ratioBadge,
+                clockRateLabel: outputRateHz > 0 ? String(format: "%.1f kHz", outputRateHz / 1000.0) : "Standby",
+                dspSummary: "\(rendererLabel) · Gain Trim \(gainTrimLabel) · EQ/Crossfeed/ReplayGain: Bypassed (Spatial)",
+                dspFormatLabel: (isSpatial && !isAtmosAV && playbackVM.spatialMode != .dryStudio)
+                    ? "\(rendererLabel) · Generic HRTF"
+                    : rendererLabel,
+                equalizerDetail: "Bypassed (Spatial)",
+                crossfeedDetail: "Bypassed (Spatial)",
+                replayGainDetail: "Bypassed (Spatial)",
+                volumeDetail: isDiscrete
+                    ? "Gain Trim \(gainTrimLabel) · Discrete LPCM"
+                    : (isAtmosAV ? "AVPlayer Master Volume" : "Gain Trim \(gainTrimLabel) · \(isSpatial ? "Generic HRTF" : "Soft Limiter")"),
+                buffersLabel: isAtmosAV ? "AVPlayer System Buffer" : "Planar Float32 Ring · \(outTypeLabel)",
+                latencyLabel: latencyLabel,
+                outputModeLabel: isDiscrete
+                    ? "\(outTypeLabel) · \(layout) Discrete"
+                    : "\(outTypeLabel) · \(outputChannelLabel)",
+                outputFormatLabel: isResampling
+                    ? "\(deviceName) · \(rateTransition) · \(outputChannelLabel)"
+                    : "\(deviceName) · \(outRateStr) · \(outputChannelLabel)",
+                transportLabel: telemetry.transportLabel,
+                deviceName: deviceName,
+                isMultichannel: true,
+                spatialMode: playbackVM.spatialMode.rawValue,
+                spatialGainTrim: playbackVM.spatialGainTrim.rawValue,
+                codecName: track.codecName,
+                channelLayout: layout,
+                isAtmosJOC: track.isAtmosJOC,
+                spatialOutputLabel: outTypeLabel
+            )
+        }
         let activeReplayGain = playbackVM.isBitPerfect ? nil : playbackVM.activeReplayGainDB
         let dspEngineActive = playbackVM.eqEnabled || playbackVM.crossfeedEnabled
         let anyDSPActive = dspEngineActive
@@ -337,6 +525,8 @@ struct SignalPathCardSnapshot {
     let transportLabel: String
     let gaplessLabel: String
     let outputDeviceName: String
+    let isMultichannel: Bool
+    let isAtmosJOC: Bool
 
     init(
         trackTitle: String,
@@ -369,7 +559,9 @@ struct SignalPathCardSnapshot {
         latencyLabel: String = "–",
         transportLabel: String = "CoreAudio HAL",
         gaplessLabel: String = "Gapless Enabled",
-        outputDeviceName: String = "MacBook Pro Speakers"
+        outputDeviceName: String = "MacBook Pro Speakers",
+        isMultichannel: Bool = false,
+        isAtmosJOC: Bool = false
     ) {
         self.trackTitle = trackTitle
         self.artistName = artistName
@@ -402,6 +594,8 @@ struct SignalPathCardSnapshot {
         self.transportLabel = transportLabel
         self.gaplessLabel = gaplessLabel
         self.outputDeviceName = outputDeviceName
+        self.isMultichannel = isMultichannel
+        self.isAtmosJOC = isAtmosJOC
     }
 
     @MainActor
@@ -418,6 +612,11 @@ struct SignalPathCardSnapshot {
         if track == nil {
             statusIcon = "waveform"
             statusColor = .secondary
+        } else if details.isMultichannel {
+            statusIcon = playbackVM.activeAudioPlaybackMode == .spatialBinaural ? "headphones" : "hifispeaker.2.fill"
+            statusColor = playbackVM.activeAudioPlaybackMode == .spatialBinaural
+                ? Color(red: 0.56, green: 0.78, blue: 1.0)
+                : .cyan
         } else if playbackVM.currentDownsampleRatio > 1 {
             statusIcon = "arrow.down.right.circle.fill"
             statusColor = .orange
@@ -432,7 +631,16 @@ struct SignalPathCardSnapshot {
             statusColor = .cyan
         }
 
-        let sourceBadge: String? = track == nil ? nil : (details.isHiRes ? "HI-RES" : "LOSSLESS")
+        let sourceBadge: String?
+        if track == nil {
+            sourceBadge = nil
+        } else if details.isAtmosJOC {
+            sourceBadge = "ATMOS"
+        } else if details.isMultichannel, let layout = details.channelLayout {
+            sourceBadge = layout
+        } else {
+            sourceBadge = details.isHiRes ? "HI-RES" : "LOSSLESS"
+        }
 
         return SignalPathCardSnapshot(
             trackTitle: track?.title ?? "YM Pro Audio Engine",
@@ -465,7 +673,9 @@ struct SignalPathCardSnapshot {
             latencyLabel: details.latencyLabel,
             transportLabel: details.transportLabel,
             gaplessLabel: details.gaplessLabel,
-            outputDeviceName: details.deviceName
+            outputDeviceName: details.deviceName,
+            isMultichannel: details.isMultichannel,
+            isAtmosJOC: details.isAtmosJOC
         )
     }
 }
@@ -663,7 +873,7 @@ struct SignalPathCardView: View {
             cardStageRow(
                 icon: "dot.radiowaves.left.and.right",
                 title: "Output",
-                badge: snapshot.isHogMode ? "EXCLUSIVE" : "SHARED HAL",
+                badge: snapshot.isMultichannel ? "STEREO" : (snapshot.isHogMode ? "EXCLUSIVE" : "SHARED HAL"),
                 accent: outAccent,
                 lines: [
                     "\(snapshot.outputModeLabel) · \(snapshot.outputFormatSummary)",
@@ -767,11 +977,11 @@ struct SignalPathCardView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
-                    Text("DSP")
+                    Text(snapshot.isMultichannel ? "Renderer" : "DSP")
                         .font(.system(size: 11.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
 
-                    cardBadgePill(snapshot.dspActive ? "FLOAT32" : "BYPASS", accent: accent)
+                    cardBadgePill(snapshot.isMultichannel ? (snapshot.dspActive ? "SPATIAL" : "DOWNMIX") : (snapshot.dspActive ? "FLOAT32" : "BYPASS"), accent: accent)
 
                     Text("· \(snapshot.dspFormatLabel)")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -852,7 +1062,7 @@ struct SignalPathCardView: View {
                     Text("YM Pro")
                         .font(.system(size: 11.5, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("Bit-Perfect CoreAudio")
+                    Text(snapshot.isMultichannel ? "Spatial CoreAudio" : "Bit-Perfect CoreAudio")
                         .font(.system(size: 8.5, weight: .medium, design: .rounded))
                         .foregroundStyle(Color.white.opacity(0.55))
                 }

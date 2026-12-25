@@ -211,9 +211,12 @@ import SwiftUI
 struct MenuBarAppView: View {
     @EnvironmentObject var vm: PlaybackViewModel
     @EnvironmentObject var themeManager: ThemeManager
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismiss) private var dismiss
+    @State private var isOpenAppHovered = false
     
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             // Artwork & Info
             HStack(spacing: 12) {
                 if let path = vm.currentTrack?.albumArtworkPath,
@@ -285,9 +288,80 @@ struct MenuBarAppView: View {
                     }
                 }
             }
+
+            VStack(spacing: 10) {
+                Divider()
+                    .opacity(0.45)
+
+                Button(action: openMainWindow) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(themeManager.accentColor.color)
+                        Text("Open YM Pro")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.forward")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(themeManager.accentColor.color.opacity(isOpenAppHovered ? 0.20 : 0.11))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(themeManager.accentColor.color.opacity(isOpenAppHovered ? 0.45 : 0.22), lineWidth: 0.75)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isOpenAppHovered = hovering
+                    }
+                }
+                .help("Open or focus YM Pro (⌘0)")
+            }
         }
         .padding(16)
         .frame(width: 250)
+    }
+
+    private func openMainWindow() {
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
+
+        let mainWindow = NSApp.windows.first { window in
+            guard !(window is NSPanel), window.canBecomeMain else { return false }
+            let identifier = window.identifier?.rawValue ?? ""
+            if identifier.contains("MiniPlayer") || identifier.contains("PlaylistEditor") {
+                return false
+            }
+            if identifier == "main" || identifier.hasPrefix("main-") {
+                return true
+            }
+            return window.title == "YM Pro"
+        }
+
+        if let mainWindow, mainWindow.isVisible || mainWindow.isMiniaturized {
+            if mainWindow.isMiniaturized {
+                mainWindow.deminiaturize(nil)
+            }
+            mainWindow.makeKeyAndOrderFront(nil)
+            mainWindow.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        dismiss()
     }
 
     private func modeIndicator(title: String, color: Color) -> some View {

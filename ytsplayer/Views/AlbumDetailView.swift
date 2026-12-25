@@ -72,15 +72,12 @@ struct AlbumDetailView: View {
                                     )
                                 }
                             
-                            if album.isHiRes {
-                                if let nsImage = NSImage(named: "hires.png") {
-                                    Image(nsImage: nsImage)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(height: 26)
-                                        .padding(8)
-                                }
-                            }
+                            AlbumCornerFormatBadges(
+                                isHiRes: album.isHiRes,
+                                hasDolby: album.hasDolby,
+                                badgeHeight: 24
+                            )
+                            .padding(8)
                         }
 
                         VStack(alignment: .leading, spacing: 6) {

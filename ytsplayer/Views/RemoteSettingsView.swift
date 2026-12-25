@@ -585,24 +585,39 @@ struct RemoteSettingsView: View {
                 Divider()
                     .opacity(0.45)
 
-                Toggle(isOn: Binding(
-                    get: { remoteServer.keepAwakeWhileRemoteActive },
-                    set: { remoteServer.setKeepAwakeWhileRemoteActive($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep Mac mini awake while Remote is active")
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.primary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(isOn: Binding(
+                        get: { remoteServer.keepAwakeWhileRemoteActive },
+                        set: { remoteServer.setKeepAwakeWhileRemoteActive($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Keep Mac mini awake while Remote is active")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.primary)
 
-                        Text("Prevents idle system sleep while the remote server is running so headless Mac setups stay reachable over Wi-Fi.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
+                            Text("Prevents idle system sleep while the remote server is running so headless Mac setups stay reachable over Wi-Fi.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineSpacing(1.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .tint(accent)
+
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 1.5)
+
+                        Text("Prevents idle sleep while the remote is active. Manually sleeping your Mac or closing a MacBook lid pauses the remote until wake.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
                             .lineSpacing(1.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .toggleStyle(.switch)
-                .tint(accent)
             }
             .padding(18)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))

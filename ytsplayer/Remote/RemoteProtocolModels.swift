@@ -31,6 +31,13 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
     let queueIndex: Int
     let totalQueueCount: Int
     let queueWindowOffset: Int
+    let isMultichannel: Bool?
+    let spatialMode: String?
+    let spatialGainTrim: String?
+    let codecName: String?
+    let channelLayout: String?
+    let isAtmosJOC: Bool?
+    let spatialOutputLabel: String?
 
     private enum CodingKeys: String, CodingKey {
         case isPlaying
@@ -52,6 +59,13 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         case queueIndex
         case totalQueueCount
         case queueWindowOffset
+        case isMultichannel
+        case spatialMode
+        case spatialGainTrim
+        case codecName
+        case channelLayout
+        case isAtmosJOC
+        case spatialOutputLabel
     }
 
     init(
@@ -73,7 +87,14 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         queue: [RemoteQueueItemDTO],
         queueIndex: Int,
         totalQueueCount: Int? = nil,
-        queueWindowOffset: Int = 0
+        queueWindowOffset: Int = 0,
+        isMultichannel: Bool? = nil,
+        spatialMode: String? = nil,
+        spatialGainTrim: String? = nil,
+        codecName: String? = nil,
+        channelLayout: String? = nil,
+        isAtmosJOC: Bool? = nil,
+        spatialOutputLabel: String? = nil
     ) {
         self.isPlaying = isPlaying
         self.elapsedSeconds = Self.nonNegativeFinite(elapsedSeconds)
@@ -94,6 +115,13 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         self.queueIndex = queueIndex
         self.totalQueueCount = max(0, totalQueueCount ?? queue.count)
         self.queueWindowOffset = max(0, queueWindowOffset)
+        self.isMultichannel = isMultichannel
+        self.spatialMode = spatialMode
+        self.spatialGainTrim = spatialGainTrim
+        self.codecName = codecName
+        self.channelLayout = channelLayout
+        self.isAtmosJOC = isAtmosJOC
+        self.spatialOutputLabel = spatialOutputLabel
     }
 
     init(from decoder: Decoder) throws {
@@ -121,7 +149,14 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
             queue: decodedQueue,
             queueIndex: try container.decode(Int.self, forKey: .queueIndex),
             totalQueueCount: decodedTotalQueueCount,
-            queueWindowOffset: decodedQueueWindowOffset
+            queueWindowOffset: decodedQueueWindowOffset,
+            isMultichannel: try container.decodeIfPresent(Bool.self, forKey: .isMultichannel),
+            spatialMode: try container.decodeIfPresent(String.self, forKey: .spatialMode),
+            spatialGainTrim: try container.decodeIfPresent(String.self, forKey: .spatialGainTrim),
+            codecName: try container.decodeIfPresent(String.self, forKey: .codecName),
+            channelLayout: try container.decodeIfPresent(String.self, forKey: .channelLayout),
+            isAtmosJOC: try container.decodeIfPresent(Bool.self, forKey: .isAtmosJOC),
+            spatialOutputLabel: try container.decodeIfPresent(String.self, forKey: .spatialOutputLabel)
         )
     }
 
@@ -137,10 +172,9 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         let track = playbackVM.currentTrack
         let halEngine = playbackVM.halEngine
 
-        let engineSampleRate = Int(halEngine.context.pointee.sampleRate)
-        let activeSampleRate = Double(max(1, engineSampleRate > 0 ? engineSampleRate : playbackVM.currentSampleRate))
-        let totalFrames = halEngine.totalFramesValue
-        let currentFrame = halEngine.currentFrameValue
+        let activeSampleRate = Double(max(1, playbackVM.activeSampleRateValue))
+        let totalFrames = playbackVM.activeTotalFramesValue
+        let currentFrame = playbackVM.activeCurrentFrameValue
 
         let durationSeconds: Double
         let elapsedSeconds: Double
@@ -197,7 +231,14 @@ struct RemoteStateSnapshot: Codable, Equatable, Sendable {
             queue: windowedQueue.items,
             queueIndex: windowedQueue.relativeIndex,
             totalQueueCount: playbackVM.queue.count,
-            queueWindowOffset: windowedQueue.offset
+            queueWindowOffset: windowedQueue.offset,
+            isMultichannel: signalPath.isMultichannel,
+            spatialMode: signalPath.spatialMode,
+            spatialGainTrim: signalPath.spatialGainTrim,
+            codecName: signalPath.codecName,
+            channelLayout: signalPath.channelLayout,
+            isAtmosJOC: signalPath.isAtmosJOC,
+            spatialOutputLabel: signalPath.spatialOutputLabel
         )
     }
 
@@ -279,6 +320,13 @@ struct RemoteSignalPathDTO: Codable, Equatable, Sendable {
     let outputModeLabel: String?
     let outputFormatLabel: String?
     let transportLabel: String?
+    let isMultichannel: Bool?
+    let spatialMode: String?
+    let spatialGainTrim: String?
+    let codecName: String?
+    let channelLayout: String?
+    let isAtmosJOC: Bool?
+    let spatialOutputLabel: String?
 
     @MainActor
     static func from(
@@ -286,6 +334,7 @@ struct RemoteSignalPathDTO: Codable, Equatable, Sendable {
         replayGainMode: String = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
     ) -> RemoteSignalPathDTO {
         let info = SignalPathDetails.from(playbackVM: playbackVM, replayGainMode: replayGainMode)
+        let isMc = info.isMultichannel || playbackVM.isMultichannelTrack
         return RemoteSignalPathDTO(
             qualityTitle: info.qualityTitle,
             qualitySubtitle: info.qualitySubtitle,
@@ -312,9 +361,26 @@ struct RemoteSignalPathDTO: Codable, Equatable, Sendable {
             latencyLabel: info.latencyLabel,
             outputModeLabel: info.outputModeLabel,
             outputFormatLabel: info.outputFormatLabel,
-            transportLabel: info.transportLabel
+            transportLabel: info.transportLabel,
+            isMultichannel: isMc,
+            spatialMode: isMc ? playbackVM.spatialMode.rawValue : nil,
+            spatialGainTrim: isMc ? playbackVM.spatialGainTrim.rawValue : nil,
+            codecName: info.codecName ?? playbackVM.currentTrack?.codecName,
+            channelLayout: info.channelLayout ?? playbackVM.spatialChannelLayoutLabel,
+            isAtmosJOC: info.isAtmosJOC || (playbackVM.currentTrack?.isAtmosJOC ?? false),
+            spatialOutputLabel: isMc ? (info.spatialOutputLabel ?? playbackVM.spatialOutputTypeLabel) : nil
         )
     }
+}
+
+/// Client-to-server spatial renderer mode request (`POST /api/spatial/mode`).
+struct RemoteSpatialModeRequest: Codable, Equatable, Sendable {
+    let mode: String
+}
+
+/// Client-to-server spatial gain trim request (`POST /api/spatial/gain-trim`).
+struct RemoteSpatialGainTrimRequest: Codable, Equatable, Sendable {
+    let gainTrim: String
 }
 
 /// CoreAudio output hardware entry safe for remote device switching.
