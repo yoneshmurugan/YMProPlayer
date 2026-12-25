@@ -2,7 +2,9 @@
 // ytsplayerTests
 
 import XCTest
+import AppKit
 import CoreAudio
+import GRDB
 @testable import YM_Pro
 
 final class PlaybackDefaultsTests: XCTestCase {
@@ -1031,6 +1033,314 @@ final class PlaybackDefaultsTests: XCTestCase {
 
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertFalse(vm.isPlaying, "Failed reload on Previous must leave isPlaying false instead of stuck playing")
+    }
+
+    @MainActor
+    func testBitPerfectAndHogAutoDisableEQAndCrossfeedWithoutRollback() {
+        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "perOutputEQLockEnabled"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.setHogMode(false)
+            engine.stopPlayback()
+        }
+
+        // Start with EQ & Crossfeed active
+        vm.eqEnabled = true
+        vm.crossfeedEnabled = true
+        XCTAssertTrue(vm.eqEnabled)
+        XCTAssertTrue(vm.crossfeedEnabled)
+        XCTAssertFalse(vm.isBitPerfect)
+
+        // Enabling Bit-Perfect must auto-disable EQ & Crossfeed without rolling back Bit-Perfect
+        vm.isBitPerfect = true
+        XCTAssertTrue(vm.isBitPerfect)
+        XCTAssertFalse(vm.eqEnabled)
+        XCTAssertFalse(vm.crossfeedEnabled)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: "isBitPerfect"), true)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: "dspEqEnabled"), false)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: "dspCrossfeedEnabled"), false)
+
+        // Explicitly setting EQ / Crossfeed to false must never clobber Bit-Perfect
+        vm.eqEnabled = false
+        vm.crossfeedEnabled = false
+        XCTAssertTrue(vm.isBitPerfect)
+
+        // Enabling EQ turns off Bit-Perfect; enabling Hog Mode then auto-disables EQ & Crossfeed cleanly
+        vm.eqEnabled = true
+        vm.crossfeedEnabled = true
+        XCTAssertFalse(vm.isBitPerfect)
+
+        vm.setHogMode(true)
+        XCTAssertFalse(vm.eqEnabled)
+        XCTAssertFalse(vm.crossfeedEnabled)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: "hogModeEnabled"), true)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: "dspEqEnabled"), false)
+        XCTAssertEqual(UserDefaults.standard.bool(forKey: "dspCrossfeedEnabled"), false)
+
+        if vm.isHogMode {
+            vm.eqEnabled = false
+            vm.crossfeedEnabled = false
+            XCTAssertTrue(vm.isHogMode, "Setting EQ/Crossfeed false must never clobber Hog Mode")
+        }
+    }
+
+    @MainActor
+    func testSidebarPipelineModeLabelAcrossStereoAndMultichannelStates() async throws {
+        for key in ["isBitPerfect", "hogModeEnabled", "dspEqEnabled", "dspCrossfeedEnabled", "perOutputEQLockEnabled", "useAppleAtmosDecoder", "hdmiDiscreteSurroundEnabled"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+
+        let suiteName = "com.ytsplayer.tests.sidebar.\(UUID().uuidString)"
+        let suiteDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        suiteDefaults.removePersistentDomain(forName: suiteName)
+        defer { suiteDefaults.removePersistentDomain(forName: suiteName) }
+
+        let engine = CoreAudioHALEngine()
+        let spatialEngine = SpatialAudioEngine(defaults: suiteDefaults)
+        let vm = PlaybackViewModel(halEngine: engine, spatialEngine: spatialEngine)
+        defer {
+            vm.clearQueueAndStop()
+            vm.setHogMode(false)
+            engine.stopPlayback()
+        }
+
+        // Stereo states
+        vm.isBitPerfect = false
+        vm.setHogMode(false)
+        vm.eqEnabled = false
+        vm.crossfeedEnabled = false
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "Direct")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "gray")
+
+        vm.eqEnabled = true
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "EQ · DSP")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "blue")
+
+        vm.eqEnabled = false
+        vm.crossfeedEnabled = true
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "Crossfeed · DSP")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "blue")
+
+        vm.eqEnabled = true
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "EQ · Crossfeed")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "blue")
+
+        vm.isBitPerfect = true
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "Bit-Perfect")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "purple")
+
+        vm.setHogMode(true)
+        if vm.isHogMode {
+            XCTAssertEqual(vm.sidebarPipelineModeLabel, "Bit-Perfect · Hog")
+            XCTAssertEqual(vm.sidebarPipelineDotColorKey, "orange")
+
+            vm.isBitPerfect = false
+            XCTAssertEqual(vm.sidebarPipelineModeLabel, "Hog Mode")
+            XCTAssertEqual(vm.sidebarPipelineDotColorKey, "orange")
+        }
+
+        // Multichannel states via 6ch WAV fixture
+        let temp6ch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_6ch_sidebar_\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: temp6ch) }
+        try Self.writeSilentWAV(at: temp6ch, sampleRate: 48_000, bitsPerSample: 16, channels: 6, durationSeconds: 0.6)
+
+        vm.useAppleAtmosDecoder = false
+        vm.hdmiDiscreteSurroundEnabled = false
+        vm.spatialMode = .default
+
+        let multiTrack = TrackViewModel(
+            id: 700,
+            filePath: temp6ch.path,
+            title: "6ch Sidebar Check",
+            trackNumber: 1,
+            discNumber: 1,
+            duration: 0.6,
+            sampleRate: 48_000,
+            bitDepth: 16,
+            artistName: "Test Artist",
+            albumTitle: "Test Album",
+            albumArtworkPath: nil,
+            fileSize: 0,
+            bitrate: 768_000,
+            channels: 6,
+            playCount: 0,
+            isFavorite: false,
+            codecName: "E-AC-3",
+            channelLayout: "5.1",
+            isAtmosJOC: true
+        )
+
+        vm.play(track: multiTrack, queue: [multiTrack], startIndex: 0)
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline && !vm.isSpatialActive {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try XCTSkipIf(!vm.isSpatialActive, "SpatialAudioEngine unavailable on current output device")
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "Spatial")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "cyan")
+
+        vm.spatialMode = .off
+        XCTAssertEqual(vm.sidebarPipelineModeLabel, "Downmix")
+        XCTAssertEqual(vm.sidebarPipelineDotColorKey, "cyan")
+    }
+
+    @MainActor
+    func testNavigationGetInfoCopyAndToggleFavoriteWithTempDB() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YMProNavTest_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = Configuration()
+        config.busyMode = .timeout(5.0)
+        let db = try DatabasePool(path: tempDir.appendingPathComponent("nav_test.db").path, configuration: config)
+        try AppDatabase.migrate(db)
+
+        let (artistId, albumId, trackId) = try db.write { conn -> (Int64, Int64, Int64) in
+            try conn.execute(sql: "INSERT INTO artists (name) VALUES ('Daft Punk')")
+            let aId = conn.lastInsertedRowID
+            try conn.execute(sql: "INSERT INTO albums (title, artistId, year) VALUES ('Discovery', ?, 2001)", arguments: [aId])
+            let alId = conn.lastInsertedRowID
+            try conn.execute(
+                sql: """
+                    INSERT INTO tracks (filePath, title, albumId, artistId, trackNumber, discNumber, duration, sampleRate, bitDepth, channels, isFavorite)
+                    VALUES ('/music/one_more_time.flac', 'One More Time', ?, ?, 1, 1, 320.0, 44100, 16, 2, 0)
+                    """,
+                arguments: [alId, aId]
+            )
+            return (aId, alId, conn.lastInsertedRowID)
+        }
+
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine, db: db)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        let scannedTrack = TrackViewModel(
+            id: trackId,
+            filePath: "/music/one_more_time.flac",
+            title: "One More Time",
+            trackNumber: 1,
+            discNumber: 1,
+            duration: 320.0,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            artistName: "Daft Punk",
+            albumTitle: "Discovery",
+            albumArtworkPath: nil,
+            fileSize: 0,
+            bitrate: 900_000,
+            channels: 2,
+            playCount: 0,
+            isFavorite: false
+        )
+
+        // Direct ID lookup
+        vm.navigateToAlbum(for: scannedTrack)
+        XCTAssertEqual(vm.requestedAlbumNavigation?.id, albumId)
+        XCTAssertEqual(vm.requestedAlbumNavigation?.title, "Discovery")
+        vm.requestedAlbumNavigation = nil
+
+        vm.navigateToArtist(for: scannedTrack)
+        XCTAssertEqual(vm.requestedArtistNavigation?.id, artistId)
+        XCTAssertEqual(vm.requestedArtistNavigation?.name, "Daft Punk")
+        vm.requestedArtistNavigation = nil
+
+        // Fallback lookup by title/artist name when id == 0
+        let fallbackTrack = TrackViewModel(
+            id: 0,
+            filePath: "/external/other.flac",
+            title: "One More Time",
+            trackNumber: 1,
+            discNumber: 1,
+            duration: 320.0,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            artistName: "daft punk",
+            albumTitle: "discovery",
+            albumArtworkPath: nil,
+            fileSize: 0,
+            bitrate: 0,
+            channels: 2,
+            playCount: 0,
+            isFavorite: false
+        )
+        vm.navigateToAlbum(for: fallbackTrack)
+        XCTAssertEqual(vm.requestedAlbumNavigation?.id, albumId)
+        vm.requestedAlbumNavigation = nil
+
+        vm.navigateToArtist(for: fallbackTrack)
+        XCTAssertEqual(vm.requestedArtistNavigation?.id, artistId)
+        vm.requestedArtistNavigation = nil
+
+        // Unknown external track safely no-ops
+        let unknownTrack = TrackViewModel(
+            id: 0,
+            filePath: "/external/unknown.flac",
+            title: "Mystery",
+            trackNumber: 1,
+            discNumber: 1,
+            duration: 120.0,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            artistName: "No Such Artist",
+            albumTitle: "No Such Album",
+            albumArtworkPath: nil,
+            fileSize: 0,
+            bitrate: 0,
+            channels: 2,
+            playCount: 0,
+            isFavorite: false
+        )
+        vm.navigateToAlbum(for: unknownTrack)
+        vm.navigateToArtist(for: unknownTrack)
+        XCTAssertNil(vm.requestedAlbumNavigation)
+        XCTAssertNil(vm.requestedArtistNavigation)
+
+        // openGetInfo
+        vm.openGetInfo(for: scannedTrack)
+        XCTAssertEqual(vm.requestedGetInfoTrack?.id, trackId)
+
+        // copyTrackInfo (save & restore pasteboard)
+        let pb = NSPasteboard.general
+        let savedPasteboard = pb.string(forType: .string)
+        defer {
+            pb.clearContents()
+            if let savedPasteboard {
+                pb.setString(savedPasteboard, forType: .string)
+            }
+        }
+        vm.copyTrackInfo(scannedTrack)
+        XCTAssertEqual(pb.string(forType: .string), "One More Time — Daft Punk (Discovery)")
+
+        // toggleFavorite(for:) flips DB + currentTrack + queue + posts .libraryDidUpdate
+        vm.queue = [QueueItem(track: scannedTrack)]
+        vm.currentTrack = scannedTrack
+        var libraryNotifCount = 0
+        let observer = NotificationCenter.default.addObserver(forName: .libraryDidUpdate, object: nil, queue: .main) { _ in
+            libraryNotifCount += 1
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        vm.toggleFavorite(for: scannedTrack)
+        XCTAssertEqual(vm.currentTrack?.isFavorite, true)
+        XCTAssertEqual(vm.queue.first?.track.isFavorite, true)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM tracks WHERE id = ?", arguments: [trackId]) }, true)
+        XCTAssertEqual(libraryNotifCount, 1)
+
+        vm.toggleFavorite(for: scannedTrack)
+        XCTAssertEqual(vm.currentTrack?.isFavorite, false)
+        XCTAssertEqual(vm.queue.first?.track.isFavorite, false)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM tracks WHERE id = ?", arguments: [trackId]) }, false)
+        XCTAssertEqual(libraryNotifCount, 2)
     }
 
     private static func makeTestTracks(

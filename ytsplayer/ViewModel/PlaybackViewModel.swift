@@ -120,8 +120,13 @@ final class PlaybackViewModel: ObservableObject {
     private var retainedExternalScopedURLs: [URL] = []
     
     @Published var currentContext: PlaybackContext = .none
+    @Published var requestedAlbumNavigation: AlbumViewModel? = nil
+    @Published var requestedArtistNavigation: ArtistViewModel? = nil
+    @Published var requestedGetInfoTrack: TrackViewModel? = nil
     var onQueueEnded: (() -> Void)?
     var onTrackPlayed: ((Int64) -> Void)?
+
+    private var isUpdatingBitPerfectOrHog: Bool = false
 
     var isVolumeControlLocked: Bool {
         if isSpatialActive || isAppleAtmosActive { return false }
@@ -134,9 +139,22 @@ final class PlaybackViewModel: ObservableObject {
 
     @Published var isBitPerfect: Bool = UserDefaults.standard.object(forKey: "isBitPerfect") as? Bool ?? false {
         didSet {
+            guard !isUpdatingBitPerfectOrHog else {
+                halEngine.isBitPerfect = isBitPerfect
+                UserDefaults.standard.set(isBitPerfect, forKey: "isBitPerfect")
+                syncVolumeModeState()
+                return
+            }
+            isUpdatingBitPerfectOrHog = true
+            defer { isUpdatingBitPerfectOrHog = false }
+            if isBitPerfect && !isApplyingOutputEQProfile {
+                if eqEnabled { eqEnabled = false }
+                if crossfeedEnabled { crossfeedEnabled = false }
+            }
             halEngine.isBitPerfect = isBitPerfect
             UserDefaults.standard.set(isBitPerfect, forKey: "isBitPerfect")
             syncVolumeModeState()
+            objectWillChange.send()
         }
     }
 
@@ -189,12 +207,20 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     func setHogMode(_ enable: Bool) {
+        let ownsGuard = !isUpdatingBitPerfectOrHog
+        if ownsGuard { isUpdatingBitPerfectOrHog = true }
+        defer { if ownsGuard { isUpdatingBitPerfectOrHog = false } }
+        if enable && !isApplyingOutputEQProfile {
+            if eqEnabled { eqEnabled = false }
+            if crossfeedEnabled { crossfeedEnabled = false }
+        }
         UserDefaults.standard.set(enable, forKey: "hogModeEnabled")
         _ = halEngine.setHogModeSafe(enable)
         self.isHogMode = halEngine.isHogMode
         syncVolumeModeState()
         self.isPlaying = false
         updateNowPlayingInfo()
+        objectWillChange.send()
     }
     
     func adjustHardwareVolume(by delta: Float32) {
@@ -281,7 +307,7 @@ final class PlaybackViewModel: ObservableObject {
         didSet {
             halEngine.eqEnabled = eqEnabled
             UserDefaults.standard.set(eqEnabled, forKey: "dspEqEnabled")
-            if eqEnabled && !isApplyingOutputEQProfile {
+            if eqEnabled && !isApplyingOutputEQProfile && !isUpdatingBitPerfectOrHog {
                 self.isBitPerfect = false
                 if self.isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
                     self.setHogMode(false)
@@ -295,7 +321,7 @@ final class PlaybackViewModel: ObservableObject {
         didSet {
             halEngine.crossfeedEnabled = crossfeedEnabled
             UserDefaults.standard.set(crossfeedEnabled, forKey: "dspCrossfeedEnabled")
-            if crossfeedEnabled && !isApplyingOutputEQProfile {
+            if crossfeedEnabled && !isApplyingOutputEQProfile && !isUpdatingBitPerfectOrHog {
                 self.isBitPerfect = false
                 if self.isHogMode || UserDefaults.standard.bool(forKey: "hogModeEnabled") {
                     self.setHogMode(false)
@@ -447,6 +473,65 @@ final class PlaybackViewModel: ObservableObject {
 
     var isEQDisabledForSpatial: Bool {
         isSpatialActive || isAppleAtmosActive || (currentTrack?.channels ?? 0) > 2
+    }
+
+    var sidebarPipelineModeLabel: String {
+        if isAppleAtmosActive {
+            return "System Spatial"
+        }
+        if isDiscreteSurroundActive {
+            return "Spatial · HDMI"
+        }
+        if isSpatialActive {
+            if spatialMode == .off || activeAudioPlaybackMode == .multichannelDownmix {
+                return "Downmix"
+            }
+            return "Spatial"
+        }
+        if isBitPerfect && isHogMode {
+            return "Bit-Perfect · Hog"
+        }
+        if isBitPerfect {
+            return "Bit-Perfect"
+        }
+        if isHogMode {
+            return "Hog Mode"
+        }
+        if eqEnabled && crossfeedEnabled {
+            return "EQ · Crossfeed"
+        }
+        if eqEnabled {
+            return "EQ · DSP"
+        }
+        if crossfeedEnabled {
+            return "Crossfeed · DSP"
+        }
+        return "Direct"
+    }
+
+    var sidebarPipelineDotColorKey: String {
+        if isAppleAtmosActive {
+            return "purple"
+        }
+        if isDiscreteSurroundActive {
+            return "green"
+        }
+        if isSpatialActive {
+            return "cyan"
+        }
+        if isBitPerfect && isHogMode {
+            return "orange"
+        }
+        if isBitPerfect {
+            return "purple"
+        }
+        if isHogMode {
+            return "orange"
+        }
+        if eqEnabled || crossfeedEnabled {
+            return "blue"
+        }
+        return "gray"
     }
 
     var spatialOutputTypeLabel: String {
@@ -650,6 +735,121 @@ final class PlaybackViewModel: ObservableObject {
                     self.isSyncingHardwareVolume = false
                 }
             }
+    }
+
+    // MARK: - Navigation, Info & Copy Helpers
+
+    func navigateToAlbum(_ album: AlbumViewModel) {
+        requestedAlbumNavigation = album
+    }
+
+    func navigateToArtist(_ artist: ArtistViewModel) {
+        requestedArtistNavigation = artist
+    }
+
+    func navigateToAlbum(for track: TrackViewModel) {
+        guard let db = self.db else { return }
+        let resolvedAlbumId: Int64? = (try? db.read { conn -> Int64? in
+            var albumId: Int64?
+            if track.id > 0 {
+                albumId = try Int64.fetchOne(
+                    conn,
+                    sql: "SELECT albumId FROM tracks WHERE id = ? LIMIT 1",
+                    arguments: [track.id]
+                )
+            } else if !track.filePath.isEmpty {
+                albumId = try Int64.fetchOne(
+                    conn,
+                    sql: "SELECT albumId FROM tracks WHERE filePath = ? LIMIT 1",
+                    arguments: [track.filePath]
+                )
+            }
+            if let albumId, albumId > 0 {
+                return albumId
+            }
+            let title = track.albumTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !title.isEmpty else { return nil }
+            let artist = track.artistName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !artist.isEmpty,
+               let byTitleAndArtist = try Int64.fetchOne(
+                   conn,
+                   sql: """
+                       SELECT albums.id
+                       FROM albums
+                       LEFT JOIN artists ON artists.id = albums.artistId
+                       WHERE albums.title COLLATE NOCASE = ?
+                         AND artists.name COLLATE NOCASE = ?
+                       LIMIT 1
+                       """,
+                   arguments: [title, artist]
+               ) {
+                return byTitleAndArtist
+            }
+            return try Int64.fetchOne(
+                conn,
+                sql: "SELECT id FROM albums WHERE title COLLATE NOCASE = ? LIMIT 1",
+                arguments: [title]
+            )
+        }) ?? nil
+        guard let albumId = resolvedAlbumId,
+              albumId > 0,
+              let album = try? db.fetchAlbum(byId: albumId) else {
+            return
+        }
+        requestedAlbumNavigation = album
+    }
+
+    func navigateToArtist(for track: TrackViewModel) {
+        guard let db = self.db else { return }
+        let resolvedArtistId: Int64? = (try? db.read { conn -> Int64? in
+            var artistId: Int64?
+            if track.id > 0 {
+                artistId = try Int64.fetchOne(
+                    conn,
+                    sql: "SELECT artistId FROM tracks WHERE id = ? LIMIT 1",
+                    arguments: [track.id]
+                )
+            } else if !track.filePath.isEmpty {
+                artistId = try Int64.fetchOne(
+                    conn,
+                    sql: "SELECT artistId FROM tracks WHERE filePath = ? LIMIT 1",
+                    arguments: [track.filePath]
+                )
+            }
+            if let artistId, artistId > 0 {
+                return artistId
+            }
+            let artist = track.artistName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !artist.isEmpty else { return nil }
+            return try Int64.fetchOne(
+                conn,
+                sql: "SELECT id FROM artists WHERE name COLLATE NOCASE = ? LIMIT 1",
+                arguments: [artist]
+            )
+        }) ?? nil
+        guard let artistId = resolvedArtistId,
+              artistId > 0,
+              let artist = try? db.fetchArtist(byId: artistId) else {
+            return
+        }
+        requestedArtistNavigation = artist
+    }
+
+    func openGetInfo(for track: TrackViewModel) {
+        requestedGetInfoTrack = track
+    }
+
+    func copyTrackInfo(_ track: TrackViewModel) {
+        let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = track.artistName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let album = track.albumTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var text = artist.isEmpty ? title : "\(title) — \(artist)"
+        if !album.isEmpty {
+            text += " (\(album))"
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     // MARK: - Finder Helpers
@@ -1002,17 +1202,17 @@ final class PlaybackViewModel: ObservableObject {
         }
     }
 
-    @MainActor
-    func setCurrentTrackFavorite(_ isFavorite: Bool) {
-        guard var track = currentTrack else { return }
-        let targetId = track.id
-        let targetPath = track.filePath
-        track.isFavorite = isFavorite
-        currentTrack = track
+    private func updateTrackFavoriteState(trackId: Int64, filePath: String, isFavorite: Bool) {
+        if let active = currentTrack,
+           ((trackId > 0 && active.id == trackId) || (!filePath.isEmpty && active.filePath == filePath)) {
+            var updated = active
+            updated.isFavorite = isFavorite
+            currentTrack = updated
+        }
 
         for index in queue.indices {
             let itemTrack = queue[index].track
-            if (targetId > 0 && itemTrack.id == targetId) || itemTrack.filePath == targetPath {
+            if (trackId > 0 && itemTrack.id == trackId) || (!filePath.isEmpty && itemTrack.filePath == filePath) {
                 var updated = itemTrack
                 updated.isFavorite = isFavorite
                 queue[index] = QueueItem(id: queue[index].id, track: updated)
@@ -1020,7 +1220,7 @@ final class PlaybackViewModel: ObservableObject {
         }
         for index in unshuffledQueue.indices {
             let itemTrack = unshuffledQueue[index].track
-            if (targetId > 0 && itemTrack.id == targetId) || itemTrack.filePath == targetPath {
+            if (trackId > 0 && itemTrack.id == trackId) || (!filePath.isEmpty && itemTrack.filePath == filePath) {
                 var updated = itemTrack
                 updated.isFavorite = isFavorite
                 unshuffledQueue[index] = QueueItem(id: unshuffledQueue[index].id, track: updated)
@@ -1029,15 +1229,41 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     @MainActor
+    func setCurrentTrackFavorite(_ isFavorite: Bool) {
+        guard let track = currentTrack else { return }
+        updateTrackFavoriteState(trackId: track.id, filePath: track.filePath, isFavorite: isFavorite)
+    }
+
+    @MainActor
+    func toggleFavorite(for track: TrackViewModel) {
+        if track.id > 0 {
+            guard let db = self.db,
+                  let newState = try? db.toggleFavorite(forTrackId: track.id) else {
+                return
+            }
+            updateTrackFavoriteState(trackId: track.id, filePath: track.filePath, isFavorite: newState)
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+        } else {
+            let currentState: Bool = {
+                if let active = currentTrack, !track.filePath.isEmpty, active.filePath == track.filePath {
+                    return active.isFavorite
+                }
+                return track.isFavorite
+            }()
+            updateTrackFavoriteState(trackId: track.id, filePath: track.filePath, isFavorite: !currentState)
+        }
+    }
+
+    @MainActor
     func toggleCurrentTrackFavorite(using playlistManager: PlaylistManager) {
         guard let track = currentTrack else { return }
         if track.id > 0 {
             if let newState = try? playlistManager.toggleFavorite(forTrackId: track.id) {
-                setCurrentTrackFavorite(newState)
+                updateTrackFavoriteState(trackId: track.id, filePath: track.filePath, isFavorite: newState)
                 NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
             }
         } else {
-            setCurrentTrackFavorite(!track.isFavorite)
+            updateTrackFavoriteState(trackId: track.id, filePath: track.filePath, isFavorite: !track.isFavorite)
         }
     }
 

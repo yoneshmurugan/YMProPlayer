@@ -85,6 +85,22 @@ enum LibraryFinderHelper {
         }
     }
 
+    static func firstArtist(forAlbumId albumId: Int64) -> ArtistViewModel? {
+        let artistId: Int64? = try? AppDatabase.shared.read { db in
+            if let id = try Int64.fetchOne(db, sql: "SELECT artistId FROM albums WHERE id = ?", arguments: [albumId]) {
+                return id
+            }
+            return try Int64.fetchOne(db, sql: """
+                SELECT tracks.artistId
+                FROM tracks
+                WHERE tracks.albumId = ? AND tracks.artistId IS NOT NULL
+                LIMIT 1
+            """, arguments: [albumId])
+        }
+        guard let artistId else { return nil }
+        return try? AppDatabase.shared.fetchArtist(byId: artistId)
+    }
+
     static func trackPaths(forTrackIds trackIds: [Int64]) -> [String] {
         guard !trackIds.isEmpty else { return [] }
         let placeholders = Array(repeating: "?", count: trackIds.count).joined(separator: ", ")
@@ -449,6 +465,122 @@ struct AlbumCard: View, Equatable {
     }
 }
 
+// MARK: - Shared Apple Music–Style Track Context Menu
+
+struct TrackAppleContextMenuItems: View {
+    let track: TrackViewModel
+    let playbackVM: PlaybackViewModel
+    var onPlayNext: (() -> Void)? = nil
+    var onEnqueue: (() -> Void)? = nil
+    var onToggleFavorite: (() -> Void)? = nil
+    var playlistTrackIds: [Int64]? = nil
+    var finderPaths: [String]? = nil
+
+    @EnvironmentObject var playlistManager: PlaylistManager
+    @Environment(\.openWindow) var openWindow
+
+    var body: some View {
+        let targetIds = playlistTrackIds ?? [track.id]
+        let targetPaths = finderPaths ?? [track.filePath]
+        let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+
+        Button {
+            if let onPlayNext {
+                onPlayNext()
+            } else {
+                playbackVM.playNext(track)
+            }
+        } label: {
+            Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+
+        Button {
+            if let onEnqueue {
+                onEnqueue()
+            } else {
+                playbackVM.enqueue(track)
+            }
+        } label: {
+            Label("Add to Queue", systemImage: "text.append")
+        }
+
+        Menu {
+            Button {
+                if let id = playlistManager.createPlaylist(name: "New Playlist") {
+                    playlistManager.addTracks(to: id, trackIds: targetIds)
+                    openWindow(id: "PlaylistEditor", value: id)
+                }
+            } label: {
+                Label("New Playlist…", systemImage: "plus")
+            }
+            Divider()
+            if editablePlaylists.isEmpty {
+                Button("No Playlists") {}
+                    .disabled(true)
+            } else {
+                ForEach(editablePlaylists) { playlist in
+                    Button(playlist.name) {
+                        playlistManager.addTracks(to: playlist.id, trackIds: targetIds)
+                    }
+                }
+            }
+        } label: {
+            Label("Add to Playlist", systemImage: "text.badge.plus")
+        }
+
+        Divider()
+
+        Button {
+            if let onToggleFavorite {
+                onToggleFavorite()
+            } else {
+                playbackVM.toggleFavorite(for: track)
+            }
+        } label: {
+            Label(
+                track.isFavorite ? "Undo Favorite" : "Favorite",
+                systemImage: track.isFavorite ? "heart.slash" : "heart"
+            )
+        }
+
+        Button {
+            playbackVM.openGetInfo(for: track)
+        } label: {
+            Label("Get Info", systemImage: "info.circle")
+        }
+
+        Button {
+            playbackVM.navigateToAlbum(for: track)
+        } label: {
+            Label("Go to Album", systemImage: "square.stack")
+        }
+
+        Button {
+            playbackVM.navigateToArtist(for: track)
+        } label: {
+            Label("Go to Artist", systemImage: "person")
+        }
+
+        Divider()
+
+        Button {
+            playbackVM.copyTrackInfo(track)
+        } label: {
+            Label("Copy Info", systemImage: "doc.on.doc")
+        }
+
+        Button {
+            if targetPaths.count == 1, let single = targetPaths.first {
+                PlaybackViewModel.showInFinder(path: single)
+            } else if !targetPaths.isEmpty {
+                PlaybackViewModel.showInFinder(paths: targetPaths)
+            }
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
+    }
+}
+
 // MARK: - Album Context Menu
 
 struct AlbumContextMenu: View {
@@ -460,39 +592,74 @@ struct AlbumContextMenu: View {
     @Environment(\.openWindow) var openWindow
     
     var body: some View {
-        Button("Play Next") {
+        let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+        Button {
+            let tracks = libraryVM.fetchTracks(for: album)
+            if let first = tracks.first {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: .album(albumId: album.id))
+            }
+        } label: {
+            Label("Play", systemImage: "play.fill")
+        }
+        Button {
+            let tracks = libraryVM.fetchTracks(for: album)
+            playbackVM.playShuffled(tracks: tracks)
+        } label: {
+            Label("Shuffle Play", systemImage: "shuffle")
+        }
+        Divider()
+        Button {
             let tracks = libraryVM.fetchTracks(for: album)
             for track in tracks.reversed() {
                 playbackVM.playNext(track)
             }
+        } label: {
+            Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
-        Button("Add to Queue") {
+        Button {
             let tracks = libraryVM.fetchTracks(for: album)
             for track in tracks {
                 playbackVM.enqueue(track)
             }
+        } label: {
+            Label("Add to Queue", systemImage: "text.append")
         }
         Divider()
-        Menu("Add to Playlist") {
-            Button("New Playlist...") {
+        Menu {
+            Button {
                 if let id = playlistManager.createPlaylist(name: "New Playlist") {
                     let tracks = libraryVM.fetchTracks(for: album)
                     playlistManager.addTracks(to: id, trackIds: tracks.map { $0.id })
                     openWindow(id: "PlaylistEditor", value: id)
                 }
+            } label: {
+                Label("New Playlist…", systemImage: "plus")
             }
-            if !playlistManager.playlists.isEmpty {
-                Divider()
-                ForEach(playlistManager.playlists) { playlist in
+            Divider()
+            if editablePlaylists.isEmpty {
+                Button("No Playlists") {}
+                    .disabled(true)
+            } else {
+                ForEach(editablePlaylists) { playlist in
                     Button(playlist.name) {
                         let tracks = libraryVM.fetchTracks(for: album)
                         playlistManager.addTracks(to: playlist.id, trackIds: tracks.map { $0.id })
-                        openWindow(id: "PlaylistEditor", value: playlist.id)
                     }
                 }
             }
+        } label: {
+            Label("Add to Playlist", systemImage: "text.badge.plus")
         }
         Divider()
+        Button {
+            if let artist = LibraryFinderHelper.firstArtist(forAlbumId: album.id) {
+                playbackVM.navigateToArtist(artist)
+            } else if let first = libraryVM.fetchTracks(for: album).first {
+                playbackVM.navigateToArtist(for: first)
+            }
+        } label: {
+            Label("Go to Artist", systemImage: "person")
+        }
         Button {
             LibraryFinderHelper.revealFirstTrack(forAlbumId: album.id)
         } label: {

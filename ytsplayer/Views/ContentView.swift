@@ -211,6 +211,7 @@ struct ContentView: View {
                     }
             }
             .drawingGroup()
+            .allowsHitTesting(false)
             .ignoresSafeArea(.container, edges: .top)
         )
         .overlay(
@@ -498,17 +499,16 @@ private struct SidebarOutputStatusCard: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isSignalPathPresented = false
-    @State private var deviceName: String = ""
     @State private var sampleRate: Int = 0
     @State private var bitDepth: Int = 0
     @State private var hardwareSampleRate: Double = 0
-    @State private var isBitPerfect: Bool = false
-    @State private var isHogMode: Bool = false
     @State private var eqEnabled: Bool = false
     @State private var crossfeedEnabled: Bool = false
     @State private var isSpatialActive: Bool = false
     @State private var isAppleAtmosActive: Bool = false
     @State private var currentTrackChannels: Int = 0
+    @State private var pipelineModeLabel: String = "Direct"
+    @State private var pipelineDotColorKey: String = "gray"
 
     private var isEQDisabledForSpatial: Bool {
         isSpatialActive || isAppleAtmosActive || currentTrackChannels > 2
@@ -529,35 +529,40 @@ private struct SidebarOutputStatusCard: View {
         return rateStr
     }
 
-    private var activeModePill: (title: String, color: Color) {
-        if isEQBypassedBySpatial {
-            return ("EQ Bypassed", .secondary)
+    private var pipelineDotColor: Color {
+        switch pipelineDotColorKey {
+        case "purple":
+            return ThemePalette.accentHighlightPurple(for: colorScheme)
+        case "green":
+            return colorScheme == .light
+                ? Color(red: 0.11, green: 0.55, blue: 0.29)
+                : Color(red: 0.29, green: 0.87, blue: 0.50)
+        case "cyan":
+            return colorScheme == .light
+                ? Color(red: 0.0, green: 0.48, blue: 0.65)
+                : .cyan
+        case "orange":
+            return colorScheme == .light
+                ? Color(red: 0.78, green: 0.40, blue: 0.0)
+                : .orange
+        case "blue":
+            return colorScheme == .light
+                ? Color(red: 0.09, green: 0.39, blue: 0.85)
+                : .blue
+        default:
+            return .secondary
         }
-        if !isEQDisabledForSpatial && (eqEnabled || crossfeedEnabled) {
-            return ("EQ", colorScheme == .light ? Color(red: 0.09, green: 0.39, blue: 0.85) : .blue)
-        }
-        let bitPerfectColor = ThemePalette.accentHighlightPurple(for: colorScheme)
-        if isHogMode && isBitPerfect {
-            return ("Bit-Perfect · Hog", bitPerfectColor)
-        }
-        if isBitPerfect {
-            return ("Bit-Perfect", bitPerfectColor)
-        }
-        if isHogMode {
-            return ("Hog", colorScheme == .light ? Color(red: 0.78, green: 0.40, blue: 0.0) : .orange)
-        }
-        return ("Direct", colorScheme == .light ? Color(red: 0.0, green: 0.48, blue: 0.65) : .cyan)
     }
 
     var body: some View {
         Button(action: { isSignalPathPresented.toggle() }) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "hifispeaker.2.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(activeModePill.color)
+                    Circle()
+                        .fill(pipelineDotColor)
+                        .frame(width: 7, height: 7)
 
-                    Text(deviceName.isEmpty ? "System Output" : deviceName)
+                    Text(pipelineModeLabel)
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -578,21 +583,18 @@ private struct SidebarOutputStatusCard: View {
 
                     Spacer(minLength: 4)
 
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(activeModePill.color)
-                            .frame(width: 5, height: 5)
-                        Text(activeModePill.title)
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(activeModePill.color)
+                    if isEQBypassedBySpatial {
+                        Text("EQ Bypassed")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
+                            .grayscale(1.0)
+                            .opacity(0.75)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(activeModePill.color.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().stroke(activeModePill.color.opacity(0.35), lineWidth: 0.75))
-                    .grayscale(isEQBypassedBySpatial ? 1.0 : 0.0)
-                    .opacity(isEQBypassedBySpatial ? 0.68 : 1.0)
                 }
             }
             .padding(.horizontal, 10)
@@ -612,44 +614,50 @@ private struct SidebarOutputStatusCard: View {
         }
         .buttonStyle(.plain)
         .focusable(false)
-        .help("Inspect Live Signal Path & Switch Output Device")
+        .help("Active Audio Pipeline — Click to Inspect Signal Path & Switch Output Device")
         .popover(isPresented: $isSignalPathPresented, arrowEdge: .trailing) {
             SignalPathPopoverView(playbackVM: playbackVM)
         }
         .onAppear { syncSnapshot() }
-        .onReceive(playbackVM.$currentSampleRate) { newValue in
-            sampleRate = newValue
-            hardwareSampleRate = playbackVM.currentHardwareSampleRate
-            deviceName = playbackVM.currentDeviceName
-        }
-        .onReceive(playbackVM.$currentBitDepth) { bitDepth = $0 }
-        .onReceive(playbackVM.$isBitPerfect) { isBitPerfect = $0 }
-        .onReceive(playbackVM.$isHogMode) { isHogMode = $0 }
-        .onReceive(playbackVM.$eqEnabled) { eqEnabled = $0 }
-        .onReceive(playbackVM.$crossfeedEnabled) { crossfeedEnabled = $0 }
-        .onReceive(playbackVM.$isSpatialActive) { isSpatialActive = $0 }
-        .onReceive(playbackVM.$isAppleAtmosActive) { isAppleAtmosActive = $0 }
-        .onReceive(playbackVM.$currentTrack) { currentTrackChannels = $0?.channels ?? 0 }
+        .onReceive(playbackVM.$currentSampleRate) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$currentBitDepth) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$isBitPerfect) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$isHogMode) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$eqEnabled) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$crossfeedEnabled) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$isSpatialActive) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$isAppleAtmosActive) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$activeAudioPlaybackMode) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$spatialMode) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$hdmiDiscreteSurroundEnabled) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$useAppleAtmosDecoder) { _ in scheduleSyncSnapshot() }
+        .onReceive(playbackVM.$currentTrack) { _ in scheduleSyncSnapshot() }
         .onReceive(NotificationCenter.default.publisher(for: .audioDeviceDidChange)) { _ in
-            syncSnapshot()
+            scheduleSyncSnapshot()
         }
         .onReceive(NotificationCenter.default.publisher(for: .hogModeDidChange)) { _ in
-            isHogMode = playbackVM.isHogMode
+            scheduleSyncSnapshot()
+        }
+    }
+
+    private func scheduleSyncSnapshot() {
+        // Defer one tick so @Published willSet publications have committed before reading computed labels.
+        DispatchQueue.main.async {
+            syncSnapshot()
         }
     }
 
     private func syncSnapshot() {
-        deviceName = playbackVM.currentDeviceName
         sampleRate = playbackVM.currentSampleRate
         bitDepth = playbackVM.currentBitDepth
         hardwareSampleRate = halEngine.currentHardwareSampleRate
-        isBitPerfect = playbackVM.isBitPerfect
-        isHogMode = playbackVM.isHogMode
         eqEnabled = playbackVM.eqEnabled
         crossfeedEnabled = playbackVM.crossfeedEnabled
         isSpatialActive = playbackVM.isSpatialActive
         isAppleAtmosActive = playbackVM.isAppleAtmosActive
         currentTrackChannels = playbackVM.currentTrack?.channels ?? 0
+        pipelineModeLabel = playbackVM.sidebarPipelineModeLabel
+        pipelineDotColorKey = playbackVM.sidebarPipelineDotColorKey
     }
 }
 

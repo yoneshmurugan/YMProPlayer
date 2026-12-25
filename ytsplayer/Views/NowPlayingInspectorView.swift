@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 struct NowPlayingInspectorView: View {
     @ObservedObject var vm: PlaybackViewModel
+    @EnvironmentObject private var playlistManager: PlaylistManager
     var onArtworkTap: (() -> Void)? = nil
 
     @State private var draggedItem: QueueItem?
@@ -65,31 +66,32 @@ struct NowPlayingInspectorView: View {
         .padding([.horizontal, .bottom], 20)
         .padding(.top, vm.inspectorTab == .lyrics ? 20 : 32)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .clipped()
+        .contentShape(Rectangle())
         .background(
-            GeometryReader { geo in
-                ZStack {
-                    if let url = artworkURL, vm.currentTrack != nil {
-                        CachedAsyncImage(url: url) {
-                            Color.clear
+            Color.clear
+                .ignoresSafeArea(.container, edges: .top)
+                .overlay {
+                    ZStack {
+                        if let url = artworkURL, vm.currentTrack != nil {
+                            CachedAsyncImage(url: url) {
+                                Color.clear
+                            }
+                            .scaledToFill()
+                            .blur(radius: 60, opaque: true)
+                            .saturation(1.5)
+                            .opacity(0.8)
+                        } else {
+                            fallbackArtwork
+                                .blur(radius: 60, opaque: true)
                         }
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .blur(radius: 80, opaque: true)
-                        .saturation(1.5)
-                        .opacity(0.8)
-                    } else {
-                        fallbackArtwork
-                            .blur(radius: 80, opaque: true)
-                    }
 
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
+                        Rectangle()
+                            .fill(.ultraThinMaterial)
+                    }
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
-                .clipShape(Rectangle())
-            }
-            .ignoresSafeArea(.container, edges: .top)
+                .clipped()
+                .allowsHitTesting(false)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -167,7 +169,7 @@ struct NowPlayingInspectorView: View {
             .buttonStyle(.plain)
             .focusable(false)
             .contextMenu {
-                showInFinderMenuItems(for: track.filePath)
+                inspectorTrackMenuItems(for: track, includeQueueActions: false, onRemove: nil)
             }
 
             // Track Info
@@ -179,26 +181,32 @@ struct NowPlayingInspectorView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .lineLimit(3)
 
-                Text(track.artistName ?? "Unknown Artist")
-                    .font(.system(size: 15, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(2)
+                InspectorLinkText(
+                    text: track.artistName ?? "Unknown Artist",
+                    font: .system(size: 15, weight: .medium, design: .rounded),
+                    baseColor: .secondary,
+                    alignment: .center,
+                    lineLimit: 2
+                ) {
+                    vm.navigateToArtist(for: track)
+                }
 
-                if let album = track.albumTitle {
-                    Text(album)
-                        .font(.system(size: 13, weight: .regular, design: .rounded))
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineLimit(2)
+                if let album = track.albumTitle, !album.isEmpty {
+                    InspectorLinkText(
+                        text: album,
+                        font: .system(size: 13, weight: .regular, design: .rounded),
+                        baseColor: .secondary.opacity(0.8),
+                        alignment: .center,
+                        lineLimit: 2
+                    ) {
+                        vm.navigateToAlbum(for: track)
+                    }
                 }
             }
             .padding(.horizontal, 4)
             .contentShape(Rectangle())
             .contextMenu {
-                showInFinderMenuItems(for: track.filePath)
+                inspectorTrackMenuItems(for: track, includeQueueActions: false, onRemove: nil)
             }
         }
     }
@@ -229,16 +237,26 @@ struct NowPlayingInspectorView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                Text(track.artistName ?? "Unknown Artist")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                InspectorLinkText(
+                    text: track.artistName ?? "Unknown Artist",
+                    font: .system(size: 12, weight: .medium, design: .rounded),
+                    baseColor: .secondary,
+                    alignment: .leading,
+                    lineLimit: 1
+                ) {
+                    vm.navigateToArtist(for: track)
+                }
 
                 if let album = track.albumTitle, !album.isEmpty {
-                    Text(album)
-                        .font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    InspectorLinkText(
+                        text: album,
+                        font: .system(size: 11, design: .rounded),
+                        baseColor: .secondary.opacity(0.75),
+                        alignment: .leading,
+                        lineLimit: 1
+                    ) {
+                        vm.navigateToAlbum(for: track)
+                    }
                 }
             }
 
@@ -246,7 +264,7 @@ struct NowPlayingInspectorView: View {
         }
         .contentShape(Rectangle())
         .contextMenu {
-            showInFinderMenuItems(for: track.filePath)
+            inspectorTrackMenuItems(for: track, includeQueueActions: false, onRemove: nil)
         }
     }
 
@@ -524,6 +542,8 @@ struct NowPlayingInspectorView: View {
                                 InspectorQueueRow(
                                     track: upcomingTrack,
                                     index: index + 1,
+                                    playbackVM: vm,
+                                    playlistManager: playlistManager,
                                     onSelect: {
                                         vm.play(track: upcomingTrack, queue: vm.queue.map { $0.track }, startIndex: startIndex + index, context: vm.currentContext)
                                     },
@@ -563,14 +583,18 @@ struct NowPlayingInspectorView: View {
     // MARK: - Helpers
 
     @ViewBuilder
-    private func showInFinderMenuItems(for path: String) -> some View {
-        if !path.isEmpty {
-            Button {
-                PlaybackViewModel.showInFinder(path: path)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
-        }
+    private func inspectorTrackMenuItems(
+        for track: TrackViewModel,
+        includeQueueActions: Bool,
+        onRemove: (() -> Void)?
+    ) -> some View {
+        InspectorTrackContextMenuItems(
+            track: track,
+            playbackVM: vm,
+            playlistManager: playlistManager,
+            includeQueueActions: includeQueueActions,
+            onRemove: onRemove
+        )
     }
 
     private var fallbackArtwork: some View {
@@ -587,9 +611,136 @@ struct NowPlayingInspectorView: View {
     }
 }
 
+private struct InspectorLinkText: View {
+    let text: String
+    let font: Font
+    let baseColor: Color
+    let alignment: TextAlignment
+    let lineLimit: Int
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(text)
+                .font(font)
+                .foregroundStyle(isHovered ? Color.accentColor : baseColor)
+                .underline(isHovered)
+                .multilineTextAlignment(alignment)
+                .lineLimit(lineLimit)
+                .fixedSize(horizontal: false, vertical: alignment == .center)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help("Open \(text)")
+    }
+}
+
+private struct InspectorTrackContextMenuItems: View {
+    let track: TrackViewModel
+    let playbackVM: PlaybackViewModel
+    @ObservedObject var playlistManager: PlaylistManager
+    let includeQueueActions: Bool
+    let onRemove: (() -> Void)?
+
+    private var editablePlaylists: [PlaylistViewModel] {
+        playlistManager.playlists.filter { !$0.isSmart }
+    }
+
+    var body: some View {
+        if includeQueueActions {
+            Button {
+                playbackVM.playNext(track)
+            } label: {
+                Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+
+            Button {
+                playbackVM.enqueue(track)
+            } label: {
+                Label("Add to Queue", systemImage: "text.append")
+            }
+        }
+
+        Menu {
+            if editablePlaylists.isEmpty {
+                Button("No Playlists") {}
+                    .disabled(true)
+            } else {
+                ForEach(editablePlaylists) { playlist in
+                    Button(playlist.name) {
+                        playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
+                    }
+                }
+            }
+        } label: {
+            Label("Add to Playlist", systemImage: "text.badge.plus")
+        }
+        .disabled(track.id <= 0)
+
+        Divider()
+
+        Button {
+            playbackVM.toggleFavorite(for: track)
+        } label: {
+            Label(
+                track.isFavorite ? "Undo Favorite" : "Favorite",
+                systemImage: track.isFavorite ? "heart.slash" : "heart"
+            )
+        }
+        .disabled(track.id <= 0)
+
+        Button {
+            playbackVM.openGetInfo(for: track)
+        } label: {
+            Label("Get Info", systemImage: "info.circle")
+        }
+
+        Button {
+            playbackVM.navigateToAlbum(for: track)
+        } label: {
+            Label("Go to Album", systemImage: "rectangle.stack")
+        }
+        .disabled((track.albumTitle?.isEmpty ?? true) && track.id <= 0)
+
+        Button {
+            playbackVM.navigateToArtist(for: track)
+        } label: {
+            Label("Go to Artist", systemImage: "music.mic")
+        }
+        .disabled((track.artistName?.isEmpty ?? true) && track.id <= 0)
+
+        Divider()
+
+        Button {
+            playbackVM.copyTrackInfo(track)
+        } label: {
+            Label("Copy Info", systemImage: "doc.on.doc")
+        }
+
+        if !track.filePath.isEmpty {
+            Button {
+                PlaybackViewModel.showInFinder(path: track.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        }
+
+        if let onRemove {
+            Divider()
+            Button("Remove from Queue", role: .destructive, action: onRemove)
+        }
+    }
+}
+
 struct InspectorQueueRow: View {
     let track: TrackViewModel
     let index: Int
+    let playbackVM: PlaybackViewModel
+    @ObservedObject var playlistManager: PlaylistManager
     var onSelect: () -> Void = {}
     var onRemove: (() -> Void)? = nil
     var onDragStarted: (() -> NSItemProvider)? = nil
@@ -660,19 +811,13 @@ struct InspectorQueueRow: View {
             }
         }
         .contextMenu {
-            if !track.filePath.isEmpty {
-                Button {
-                    PlaybackViewModel.showInFinder(path: track.filePath)
-                } label: {
-                    Label("Show in Finder", systemImage: "folder")
-                }
-            }
-            if let onRemove {
-                if !track.filePath.isEmpty {
-                    Divider()
-                }
-                Button("Remove from Queue", role: .destructive, action: onRemove)
-            }
+            InspectorTrackContextMenuItems(
+                track: track,
+                playbackVM: playbackVM,
+                playlistManager: playlistManager,
+                includeQueueActions: true,
+                onRemove: onRemove
+            )
         }
     }
 

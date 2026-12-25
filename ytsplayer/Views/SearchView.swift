@@ -226,37 +226,10 @@ struct SearchView: View {
                                     )
                                 }
                                 .contextMenu {
-                                    Button("Play Next") {
-                                        playbackVM.playNext(track)
-                                    }
-                                    Button("Add to Queue") {
-                                        playbackVM.enqueue(track)
-                                    }
-                                    Divider()
-                                    Menu("Add to Playlist") {
-                                        Button("New Playlist...") {
-                                            if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                                                playlistManager.addTracks(to: id, trackIds: [track.id])
-                                                openWindow(id: "PlaylistEditor", value: id)
-                                            }
-                                        }
-                                        let manualPlaylists = playlistManager.playlists.filter { !$0.isSmart }
-                                        if !manualPlaylists.isEmpty {
-                                            Divider()
-                                            ForEach(manualPlaylists) { playlist in
-                                                Button(playlist.name) {
-                                                    playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
-                                                    openWindow(id: "PlaylistEditor", value: playlist.id)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Divider()
-                                    Button {
-                                        PlaybackViewModel.showInFinder(path: track.filePath)
-                                    } label: {
-                                        Label("Show in Finder", systemImage: "folder")
-                                    }
+                                    TrackAppleContextMenuItems(
+                                        track: track,
+                                        playbackVM: playbackVM
+                                    )
                                 }
                             }
                         }

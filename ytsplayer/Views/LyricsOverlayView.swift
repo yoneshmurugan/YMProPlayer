@@ -291,14 +291,14 @@ struct LyricsOverlayView: View {
         let artist = mdArtist
         let album = mdAlbum
         let albumArtist = mdAlbumArtist
-        let year = Int32(mdYear) ?? 0
-        let trackNumber = Int32(mdTrackNumber) ?? 0
+        let year = max(0, Int32(mdYear) ?? 0)
+        let trackNumber = max(0, Int32(mdTrackNumber) ?? 0)
         let genre = mdGenre
         let composer = mdComposer
         let comment = mdComment
         let publisher = mdPublisher
         let isrc = mdIsrc
-        let bpm = UInt32(mdBpm) ?? 0
+        let bpm = UInt32(max(0, Int(mdBpm) ?? 0))
         let trackId = track.id
         let newArtworkData = mdArtworkData
         
@@ -848,5 +848,528 @@ struct SyncedLyricsScrollView: View {
                 endPoint: .bottom
             )
         )
+    }
+}
+
+struct TrackInfoSheetView: View {
+    let track: TrackViewModel
+    let database: DatabasePool
+    let playbackVM: PlaybackViewModel
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    @State private var isEditing = false
+    @State private var mdTitle = ""
+    @State private var mdArtist = ""
+    @State private var mdAlbum = ""
+    @State private var mdAlbumArtist = ""
+    @State private var mdYear = ""
+    @State private var mdTrackNumber = ""
+    @State private var mdGenre = ""
+    @State private var mdComposer = ""
+    @State private var mdComment = ""
+    @State private var mdPublisher = ""
+    @State private var mdIsrc = ""
+    @State private var mdBpm = ""
+    @State private var mdArtworkData: Data? = nil
+    @State private var showFileImporter = false
+    @State private var isSaving = false
+    @State private var saveStatusMessage: String? = nil
+    @State private var saveSucceeded = false
+
+    private var isFLACFile: Bool {
+        (track.filePath as NSString).pathExtension.lowercased() == "flac"
+    }
+
+    private var formattedDuration: String {
+        let total = max(0, Int(track.duration.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private var formattedSampleRate: String {
+        guard track.sampleRate > 0 else { return "—" }
+        let kHz = Double(track.sampleRate) / 1000.0
+        return abs(kHz - kHz.rounded()) < 0.01 ? "\(Int(kHz.rounded())) kHz" : String(format: "%.1f kHz", kHz)
+    }
+
+    private var formattedFileSize: String {
+        guard let size = track.fileSize, size > 0 else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+
+    private var formatLabel: String {
+        let ext = (track.filePath as NSString).pathExtension.uppercased()
+        if let codec = track.codecName, !codec.isEmpty {
+            return ext.isEmpty ? codec : "\(ext) · \(codec)"
+        }
+        return ext.isEmpty ? "Unknown" : ext
+    }
+
+    private var channelLabel: String {
+        if track.isAtmosJOC {
+            return track.channelLayout.map { "\($0) · Atmos" } ?? "Dolby Atmos"
+        }
+        if let layout = track.channelLayout, !layout.isEmpty {
+            return layout
+        }
+        switch track.channels {
+        case 1: return "Mono"
+        case 2: return "Stereo"
+        case let n where n > 2: return "\(n) ch"
+        default: return "—"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 14) {
+                Button {
+                    if isEditing && isFLACFile {
+                        showFileImporter = true
+                    }
+                } label: {
+                    ZStack {
+                        if let data = mdArtworkData, let img = NSImage(data: data) {
+                            Image(nsImage: img)
+                                .resizable()
+                                .scaledToFill()
+                        } else if let filename = track.albumArtworkPath,
+                                  let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                            CachedAsyncImage(url: cacheDir.appendingPathComponent(filename)) {
+                                artworkFallback
+                            }
+                            .scaledToFill()
+                        } else {
+                            artworkFallback
+                        }
+
+                        if isEditing && isFLACFile {
+                            Color.black.opacity(0.35)
+                            Image(systemName: "camera.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 76, height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!(isEditing && isFLACFile))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mdTitle.isEmpty ? track.title : mdTitle)
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .lineLimit(2)
+
+                    Text(mdArtist.isEmpty ? (track.artistName ?? "Unknown Artist") : mdArtist)
+                        .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    if let album = track.albumTitle, !album.isEmpty {
+                        Text(mdAlbum.isEmpty ? album : mdAlbum)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if isFLACFile {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isEditing.toggle()
+                            saveStatusMessage = nil
+                        }
+                    } label: {
+                        Text(isEditing ? "Done" : "Edit")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close")
+            }
+            .padding(18)
+
+            Divider().opacity(0.4)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Technical Specs Grid
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Audio Specs")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(.secondary)
+
+                        LazyVGrid(
+                            columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                            alignment: .leading,
+                            spacing: 10
+                        ) {
+                            specCell("Format", value: formatLabel)
+                            specCell("Sample Rate", value: formattedSampleRate)
+                            specCell("Bit Depth", value: track.bitDepth > 0 ? "\(track.bitDepth)-bit" : "—")
+                            specCell("Channels", value: channelLabel)
+                            specCell("Bitrate", value: track.bitrate.map { "\($0) kbps" } ?? "—")
+                            specCell("File Size", value: formattedFileSize)
+                            specCell("Duration", value: formattedDuration)
+                            specCell("Play Count", value: "\(track.playCount)")
+                            specCell("Favorite", value: track.isFavorite ? "Yes" : "No")
+                        }
+                        .padding(12)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                    }
+
+                    // File Path + Actions
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("File Location")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(.secondary)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(track.filePath)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .lineLimit(3)
+                                .truncationMode(.middle)
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    PlaybackViewModel.showInFinder(path: track.filePath)
+                                } label: {
+                                    Label("Show in Finder", systemImage: "folder")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button {
+                                    playbackVM.copyTrackInfo(track)
+                                } label: {
+                                    Label("Copy Info", systemImage: "doc.on.doc")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Spacer()
+                            }
+                        }
+                        .padding(12)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                    }
+
+                    // Metadata Fields
+                    sheetSection("Track Details") {
+                        sheetField("Title", text: $mdTitle)
+                        sheetField("Artist", text: $mdArtist)
+                        sheetField("Album", text: $mdAlbum)
+                        sheetField("Album Artist", text: $mdAlbumArtist)
+                    }
+                    .disabled(!isEditing)
+
+                    sheetSection("Additional Info") {
+                        sheetField("Track #", text: $mdTrackNumber)
+                        sheetField("Year", text: $mdYear)
+                        sheetField("Genre", text: $mdGenre)
+                        sheetField("Composer", text: $mdComposer)
+                        sheetField("BPM", text: $mdBpm)
+                        sheetField("Publisher", text: $mdPublisher)
+                        sheetField("ISRC", text: $mdIsrc)
+                        sheetField("Comment", text: $mdComment)
+                    }
+                    .disabled(!isEditing)
+
+                    if let saveStatusMessage {
+                        Text(saveStatusMessage)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(saveSucceeded ? Color.green : Color.orange)
+                    }
+                }
+                .padding(18)
+            }
+
+            if isEditing && isFLACFile {
+                Divider().opacity(0.4)
+                HStack {
+                    Spacer()
+                    Button("Cancel") {
+                        loadMetadata()
+                        isEditing = false
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        saveMetadata()
+                    } label: {
+                        if isSaving {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Save Metadata")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(themeManager.accentColor.color)
+                    .controlSize(.small)
+                    .disabled(isSaving)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+            }
+        }
+        .frame(width: 560, height: 640)
+        .background(.ultraThinMaterial)
+        .onAppear { loadMetadata() }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: false
+        ) { result in
+            do {
+                guard let selectedFile = try result.get().first else { return }
+                if selectedFile.startAccessingSecurityScopedResource() {
+                    defer { selectedFile.stopAccessingSecurityScopedResource() }
+                    mdArtworkData = try Data(contentsOf: selectedFile)
+                }
+            } catch {
+                saveSucceeded = false
+                saveStatusMessage = "Could not read image file."
+            }
+        }
+    }
+
+    private var artworkFallback: some View {
+        ZStack {
+            Color.primary.opacity(0.08)
+            Image(systemName: "music.note")
+                .font(.system(size: 26))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func specCell(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundStyle(.tertiary)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+    }
+
+    private func sheetSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                content()
+            }
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+    }
+
+    private func sheetField(_ label: String, text: Binding<String>) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(label)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 96, alignment: .leading)
+                TextField(label, text: text)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Divider().opacity(0.35).padding(.leading, 118)
+        }
+    }
+
+    private func loadMetadata() {
+        mdTitle = track.title
+        mdArtist = track.artistName ?? ""
+        mdAlbum = track.albumTitle ?? ""
+        mdArtworkData = nil
+
+        var resolvedAlbum: AlbumRecord? = nil
+        if track.id > 0 {
+            resolvedAlbum = try? database.read { db in
+                if let rec = try TrackRecord.filter(Column("id") == track.id).fetchOne(db),
+                   let albumId = rec.albumId {
+                    return try AlbumRecord.filter(Column("id") == albumId).fetchOne(db)
+                }
+                return nil
+            }
+        }
+        if resolvedAlbum == nil, let albumTitle = track.albumTitle {
+            resolvedAlbum = try? database.read { db in
+                if let artistName = track.artistName,
+                   let artistRec = try ArtistRecord.filter(Column("name") == artistName).fetchOne(db),
+                   let album = try AlbumRecord.filter(Column("title") == albumTitle && Column("artistId") == artistRec.id).fetchOne(db) {
+                    return album
+                }
+                return try AlbumRecord.filter(Column("title") == albumTitle).fetchOne(db)
+            }
+        }
+
+        mdAlbumArtist = resolvedAlbum?.albumArtist ?? ""
+        mdYear = resolvedAlbum?.year.map { String($0) } ?? ""
+        mdTrackNumber = track.trackNumber.map { String($0) } ?? ""
+        mdGenre = track.genre ?? ""
+        mdComposer = track.composer ?? ""
+        mdComment = track.comment ?? ""
+        mdPublisher = track.publisher ?? ""
+        mdIsrc = track.isrc ?? ""
+        mdBpm = track.bpm.map { String($0) } ?? ""
+    }
+
+    private func saveMetadata() {
+        guard isFLACFile else {
+            saveSucceeded = false
+            saveStatusMessage = "Metadata editing is currently supported for FLAC files."
+            return
+        }
+
+        isSaving = true
+        saveStatusMessage = nil
+
+        let path = track.filePath
+        let title = mdTitle
+        let artist = mdArtist
+        let album = mdAlbum
+        let albumArtist = mdAlbumArtist
+        let year = max(0, Int32(mdYear) ?? 0)
+        let trackNumber = max(0, Int32(mdTrackNumber) ?? 0)
+        let genre = mdGenre
+        let composer = mdComposer
+        let comment = mdComment
+        let publisher = mdPublisher
+        let isrc = mdIsrc
+        let bpm = UInt32(max(0, Int(mdBpm) ?? 0))
+        let trackId = track.id
+        let newArtworkData = mdArtworkData
+
+        Task.detached(priority: .userInitiated) {
+            let success = UpdateFLACMetadata(
+                path,
+                title.isEmpty ? nil : title,
+                artist.isEmpty ? nil : artist,
+                album.isEmpty ? nil : album,
+                albumArtist.isEmpty ? nil : albumArtist,
+                UInt32(year),
+                UInt32(trackNumber),
+                0,
+                genre.isEmpty ? nil : genre,
+                composer.isEmpty ? nil : composer,
+                comment.isEmpty ? nil : comment,
+                publisher.isEmpty ? nil : publisher,
+                isrc.isEmpty ? nil : isrc,
+                bpm
+            )
+
+            var newArtworkFilename: String? = nil
+            if success, let artworkData = newArtworkData {
+                artworkData.withUnsafeBytes { ptr in
+                    if let baseAddress = ptr.baseAddress {
+                        _ = UpdateFLACArtwork(path, baseAddress, artworkData.count, "image/jpeg")
+                    }
+                }
+                if let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                    newArtworkFilename = ImageDownsampler.downsampleAndCache(
+                        artworkData: artworkData,
+                        cacheDirectory: cacheDir
+                    )
+                }
+            }
+
+            var dbUpdateSucceeded = false
+            var refreshedTrack: TrackViewModel? = nil
+            if success {
+                if trackId > 0 {
+                    do {
+                        try self.database.updateTrackMetadata(
+                            trackId: trackId,
+                            title: title,
+                            artist: artist,
+                            album: album,
+                            albumArtist: albumArtist,
+                            year: Int(year),
+                            trackNumber: Int(trackNumber),
+                            genre: genre.isEmpty ? nil : genre,
+                            composer: composer.isEmpty ? nil : composer,
+                            comment: comment.isEmpty ? nil : comment,
+                            publisher: publisher.isEmpty ? nil : publisher,
+                            isrc: isrc.isEmpty ? nil : isrc,
+                            bpm: bpm > 0 ? Int(bpm) : nil,
+                            artworkCachePath: newArtworkFilename
+                        )
+                        dbUpdateSucceeded = true
+                        refreshedTrack = try self.database.fetchTrack(byId: trackId)
+                    } catch {
+                        dbUpdateSucceeded = false
+                    }
+                } else {
+                    dbUpdateSucceeded = true
+                }
+            }
+
+            await MainActor.run {
+                self.isSaving = false
+                if success && dbUpdateSucceeded {
+                    if let refreshed = refreshedTrack {
+                        if self.playbackVM.currentTrack?.id == trackId {
+                            self.playbackVM.currentTrack = refreshed
+                        }
+                        for idx in self.playbackVM.queue.indices where self.playbackVM.queue[idx].track.id == trackId {
+                            self.playbackVM.queue[idx] = QueueItem(track: refreshed)
+                        }
+                        if refreshed.albumArtworkPath != nil {
+                            self.mdArtworkData = nil
+                        }
+                    }
+                    NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+                    self.saveSucceeded = true
+                    self.saveStatusMessage = "Saved Successfully!"
+                    self.isEditing = false
+                } else {
+                    self.saveSucceeded = false
+                    self.saveStatusMessage = "Could not save metadata to file."
+                }
+            }
+        }
     }
 }

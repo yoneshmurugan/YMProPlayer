@@ -113,6 +113,7 @@ struct HomeView: View {
                                     ForEach(Array(displayedQuickPicks.enumerated()), id: \.element.id) { index, track in
                                         RecentTrackCell(
                                             track: track,
+                                            playbackVM: playbackVM,
                                             onPlayNext: { playbackVM.playNext(track) },
                                             onEnqueue: { playbackVM.enqueue(track) }
                                         )
@@ -160,6 +161,7 @@ struct HomeView: View {
                                     let track = libraryVM.mostPlayedTracks[index]
                                     RecentTrackCell(
                                         track: track,
+                                        playbackVM: playbackVM,
                                         onPlayNext: { playbackVM.playNext(track) },
                                         onEnqueue: { playbackVM.enqueue(track) }
                                     )
@@ -234,9 +236,12 @@ struct HomeView: View {
 
     private var quickPicksHeader: some View {
         HStack(spacing: 10) {
-            Text("Quick Picks")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(.primary)
+            SectionHeaderChevronButton(
+                title: "Quick Picks",
+                accentColor: themeManager.accentColor.color
+            ) {
+                onNavigateToTab?(.tracks)
+            }
 
             Spacer()
 
@@ -260,10 +265,6 @@ struct HomeView: View {
             .focusable(false)
             .disabled(isReloadingQuickPicks)
             .help("Get new Quick Picks")
-
-            Button("See all") { onNavigateToTab?(.tracks) }
-                .font(.system(size: 14))
-                .foregroundStyle(themeManager.accentColor.color)
         }
         .padding(.horizontal, 20)
     }
@@ -449,19 +450,50 @@ struct HomeView: View {
 
     private func sectionHeader(title: String, action: (() -> Void)? = nil) -> some View {
         HStack {
-            Text(title)
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(.primary)
-            Spacer()
             if let action = action {
-                Button("See all") { action() }
-                    .font(.system(size: 14))
-                    .foregroundStyle(themeManager.accentColor.color)
+                SectionHeaderChevronButton(
+                    title: title,
+                    accentColor: themeManager.accentColor.color,
+                    action: action
+                )
+            } else {
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.primary)
             }
+            Spacer()
         }
         .padding(.horizontal, 20)
     }
 
+}
+
+private struct SectionHeaderChevronButton: View {
+    let title: String
+    let accentColor: Color
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.primary.opacity(isHovered ? 0.82 : 1.0))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isHovered ? accentColor : .primary.opacity(0.45))
+                    .offset(x: isHovered ? 2 : 0)
+            }
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { isHovered = $0 }
+        .help("See all \(title)")
+    }
 }
 
 // MARK: - HomeView Quick Picks & Finder Helpers
@@ -595,6 +627,45 @@ private enum HomeViewFinderResolver {
             }
         }
     }
+
+    static func navigateToArtist(for album: AlbumViewModel, playbackVM: PlaybackViewModel) {
+        let albumId = album.id
+        let artistName = album.artistName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let artist = await Task.detached(priority: .userInitiated) { () -> ArtistViewModel? in
+                let db = AppDatabase.shared
+                let artistId: Int64? = try? db.read { db in
+                    if let id = try Int64.fetchOne(db, sql: """
+                        SELECT tracks.artistId
+                        FROM tracks
+                        WHERE tracks.albumId IN (
+                            SELECT a.id FROM albums a
+                            WHERE a.title COLLATE NOCASE = (SELECT title FROM albums WHERE id = ?)
+                        )
+                        AND tracks.artistId IS NOT NULL
+                        LIMIT 1
+                    """, arguments: [albumId]) {
+                        return id
+                    }
+                    if let artistName, !artistName.isEmpty {
+                        return try Int64.fetchOne(db, sql: """
+                            SELECT id FROM artists
+                            WHERE name COLLATE NOCASE = ?
+                            LIMIT 1
+                        """, arguments: [artistName])
+                    }
+                    return nil
+                }
+                guard let artistId else { return nil }
+                return try? db.fetchArtist(byId: artistId)
+            }.value
+            if let artist {
+                await MainActor.run {
+                    playbackVM.navigateToArtist(artist)
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Continue Listening Hero Card
@@ -700,16 +771,57 @@ private struct ContinueListeningHeroCard: View {
             .contextMenu {
                 if let track = activeTrack {
                     Button {
+                        playbackVM.playNext(track)
+                    } label: {
+                        Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    Button {
+                        playbackVM.enqueue(track)
+                    } label: {
+                        Label("Add to Queue", systemImage: "text.append")
+                    }
+                    AddToPlaylistMenu { [track.id] }
+                    Divider()
+                    Button {
+                        playbackVM.toggleFavorite(for: track)
+                    } label: {
+                        Label(
+                            track.isFavorite ? "Undo Favorite" : "Favorite",
+                            systemImage: track.isFavorite ? "heart.slash" : "heart"
+                        )
+                    }
+                    Button {
+                        playbackVM.openGetInfo(for: track)
+                    } label: {
+                        Label("Get Info", systemImage: "info.circle")
+                    }
+                    Button {
+                        playbackVM.navigateToAlbum(for: track)
+                    } label: {
+                        Label("Go to Album", systemImage: "square.stack")
+                    }
+                    Button {
+                        playbackVM.navigateToArtist(for: track)
+                    } label: {
+                        Label("Go to Artist", systemImage: "music.mic")
+                    }
+                    Divider()
+                    Button {
+                        playbackVM.copyTrackInfo(track)
+                    } label: {
+                        Label("Copy Info", systemImage: "doc.on.doc")
+                    }
+                    Button {
                         PlaybackViewModel.showInFinder(path: track.filePath)
                     } label: {
                         Label("Show in Finder", systemImage: "folder")
                     }
                 } else if let album = fallbackAlbum {
-                    Button {
-                        HomeViewFinderResolver.showFirstTrackInFinder(forAlbumId: album.id)
-                    } label: {
-                        Label("Show in Finder", systemImage: "folder")
-                    }
+                    AlbumContextMenuHome(
+                        album: album,
+                        libraryVM: libraryVM,
+                        playbackVM: playbackVM
+                    )
                 }
             }
         }
@@ -1088,6 +1200,11 @@ struct AlbumContextMenuHome: View {
         AddToPlaylistMenu {
             libraryVM.fetchTracks(for: album).map(\.id)
         }
+        Button {
+            HomeViewFinderResolver.navigateToArtist(for: album, playbackVM: playbackVM)
+        } label: {
+            Label("Go to Artist", systemImage: "music.mic")
+        }
         Divider()
         Button {
             HomeViewFinderResolver.showFirstTrackInFinder(forAlbumId: album.id)
@@ -1187,6 +1304,7 @@ private struct AddToPlaylistMenu: View {
 
 struct RecentTrackCell: View, Equatable {
     let track: TrackViewModel
+    var playbackVM: PlaybackViewModel? = nil
     var onPlayNext: (() -> Void)? = nil
     var onEnqueue: (() -> Void)? = nil
 
@@ -1211,10 +1329,12 @@ struct RecentTrackCell: View, Equatable {
 
     init(
         track: TrackViewModel,
+        playbackVM: PlaybackViewModel? = nil,
         onPlayNext: (() -> Void)? = nil,
         onEnqueue: (() -> Void)? = nil
     ) {
         self.track = track
+        self.playbackVM = playbackVM
         self.onPlayNext = onPlayNext
         self.onEnqueue = onEnqueue
         _isFavoriteLocal = State(initialValue: track.isFavorite)
@@ -1282,31 +1402,33 @@ struct RecentTrackCell: View, Equatable {
         }
     }
 
+    private func handleToggleFavorite() {
+        if let playbackVM {
+            var current = track
+            current.isFavorite = isFavoriteLocal
+            playbackVM.toggleFavorite(for: current)
+            isFavoriteLocal.toggle()
+        } else if let isFav = try? playlistManager.toggleFavorite(forTrackId: track.id) {
+            isFavoriteLocal = isFav
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+        }
+    }
+
     /// Builds and displays the contextual track NSMenu only on explicit click so scrolling
     /// over track rows never allocates AppKit NSPopUpButton controls mid-frame.
     private func presentTrackMenu() {
         let menu = NSMenu()
-        menu.addItem(ClosureMenuItem(title: "Play Next") {
+        let playNextItem = ClosureMenuItem(title: "Play Next") {
             onPlayNext?()
-        })
-        menu.addItem(ClosureMenuItem(title: "Add to Queue") {
-            onEnqueue?()
-        })
-        menu.addItem(.separator())
-
-        let favTitle = isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites"
-        let favItem = ClosureMenuItem(title: favTitle) {
-            if let isFav = try? playlistManager.toggleFavorite(forTrackId: track.id) {
-                isFavoriteLocal = isFav
-                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
-            }
         }
-        favItem.image = NSImage(
-            systemSymbolName: isFavoriteLocal ? "heart.slash" : "heart",
-            accessibilityDescription: favTitle
-        )
-        menu.addItem(favItem)
-        menu.addItem(.separator())
+        playNextItem.image = NSImage(systemSymbolName: "text.line.first.and.arrowtriangle.forward", accessibilityDescription: "Play Next")
+        menu.addItem(playNextItem)
+
+        let addToQueueItem = ClosureMenuItem(title: "Add to Queue") {
+            onEnqueue?()
+        }
+        addToQueueItem.image = NSImage(systemSymbolName: "text.append", accessibilityDescription: "Add to Queue")
+        menu.addItem(addToQueueItem)
 
         let openEditor: (Int64) -> Void = { playlistId in
             if let openPlaylistEditor {
@@ -1334,10 +1456,52 @@ struct RecentTrackCell: View, Equatable {
             }
         }
         let addToPlaylistItem = NSMenuItem(title: "Add to Playlist", action: nil, keyEquivalent: "")
+        addToPlaylistItem.image = NSImage(systemSymbolName: "text.badge.plus", accessibilityDescription: "Add to Playlist")
         addToPlaylistItem.submenu = playlistSubmenu
         menu.addItem(addToPlaylistItem)
 
         menu.addItem(.separator())
+
+        let favTitle = isFavoriteLocal ? "Undo Favorite" : "Favorite"
+        let favItem = ClosureMenuItem(title: favTitle) {
+            handleToggleFavorite()
+        }
+        favItem.image = NSImage(
+            systemSymbolName: isFavoriteLocal ? "heart.slash" : "heart",
+            accessibilityDescription: favTitle
+        )
+        menu.addItem(favItem)
+
+        if let playbackVM {
+            let getInfoItem = ClosureMenuItem(title: "Get Info") {
+                playbackVM.openGetInfo(for: track)
+            }
+            getInfoItem.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: "Get Info")
+            menu.addItem(getInfoItem)
+
+            let goToAlbumItem = ClosureMenuItem(title: "Go to Album") {
+                playbackVM.navigateToAlbum(for: track)
+            }
+            goToAlbumItem.image = NSImage(systemSymbolName: "square.stack", accessibilityDescription: "Go to Album")
+            menu.addItem(goToAlbumItem)
+
+            let goToArtistItem = ClosureMenuItem(title: "Go to Artist") {
+                playbackVM.navigateToArtist(for: track)
+            }
+            goToArtistItem.image = NSImage(systemSymbolName: "music.mic", accessibilityDescription: "Go to Artist")
+            menu.addItem(goToArtistItem)
+
+            menu.addItem(.separator())
+
+            let copyInfoItem = ClosureMenuItem(title: "Copy Info") {
+                playbackVM.copyTrackInfo(track)
+            }
+            copyInfoItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy Info")
+            menu.addItem(copyInfoItem)
+        } else {
+            menu.addItem(.separator())
+        }
+
         let showInFinderItem = ClosureMenuItem(title: "Show in Finder") {
             PlaybackViewModel.showInFinder(path: track.filePath)
         }
@@ -1355,27 +1519,51 @@ struct RecentTrackCell: View, Equatable {
 
     @ViewBuilder
     private var trackMenuItems: some View {
-        Button("Play Next") {
+        Button {
             onPlayNext?()
+        } label: {
+            Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
-        Button("Add to Queue") {
+        Button {
             onEnqueue?()
+        } label: {
+            Label("Add to Queue", systemImage: "text.append")
         }
+        AddToPlaylistMenu { [track.id] }
         Divider()
         Button {
-            if let isFav = try? playlistManager.toggleFavorite(forTrackId: track.id) {
-                isFavoriteLocal = isFav
-                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
-            }
+            handleToggleFavorite()
         } label: {
             Label(
-                isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites",
+                isFavoriteLocal ? "Undo Favorite" : "Favorite",
                 systemImage: isFavoriteLocal ? "heart.slash" : "heart"
             )
         }
-        Divider()
-        AddToPlaylistMenu { [track.id] }
-        Divider()
+        if let playbackVM {
+            Button {
+                playbackVM.openGetInfo(for: track)
+            } label: {
+                Label("Get Info", systemImage: "info.circle")
+            }
+            Button {
+                playbackVM.navigateToAlbum(for: track)
+            } label: {
+                Label("Go to Album", systemImage: "square.stack")
+            }
+            Button {
+                playbackVM.navigateToArtist(for: track)
+            } label: {
+                Label("Go to Artist", systemImage: "music.mic")
+            }
+            Divider()
+            Button {
+                playbackVM.copyTrackInfo(track)
+            } label: {
+                Label("Copy Info", systemImage: "doc.on.doc")
+            }
+        } else {
+            Divider()
+        }
         Button {
             PlaybackViewModel.showInFinder(path: track.filePath)
         } label: {

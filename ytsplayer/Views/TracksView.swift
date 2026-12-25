@@ -608,60 +608,90 @@ struct TracksView: View {
                 selectedTracks.removeAll()
             }
         }
-        Button("Toggle Favorite") {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) {
-                for trackId in items {
-                    if let idx = allTracks.firstIndex(where: { $0.id == trackId }) {
+        if items.count == 1,
+           let singleId = items.first,
+           let idx = allTracks.firstIndex(where: { $0.id == singleId }) {
+            let track = allTracks[idx]
+            Divider()
+            TrackAppleContextMenuItems(
+                track: track,
+                playbackVM: playbackVM,
+                onToggleFavorite: {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) {
                         allTracks[idx].isFavorite.toggle()
-                        _ = try? playlistManager.toggleFavorite(forTrackId: trackId)
+                        playbackVM.toggleFavorite(for: track)
+                        libraryVM.cachedTracks = allTracks
                     }
                 }
-                libraryVM.cachedTracks = allTracks // update cache
-            }
-        }
-        Divider()
-        Button {
-            let paths = items.compactMap { id -> String? in
-                allTracks.first(where: { $0.id == id })?.filePath
-            }
-            if paths.count == 1, let single = paths.first {
-                PlaybackViewModel.showInFinder(path: single)
-            } else if !paths.isEmpty {
-                PlaybackViewModel.showInFinder(paths: paths)
-            }
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
-        Divider()
-        Button("Play Next") {
-            for trackId in items {
-                if let track = allTracks.first(where: { $0.id == trackId }) {
-                    playbackVM.playNext(track)
+            )
+        } else {
+            Button("Toggle Favorite") {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) {
+                    for trackId in items {
+                        if let idx = allTracks.firstIndex(where: { $0.id == trackId }) {
+                            let targetTrack = allTracks[idx]
+                            allTracks[idx].isFavorite.toggle()
+                            playbackVM.toggleFavorite(for: targetTrack)
+                        }
+                    }
+                    libraryVM.cachedTracks = allTracks // update cache
                 }
             }
-        }
-        Button("Add to Queue") {
-            for trackId in items {
-                if let track = allTracks.first(where: { $0.id == trackId }) {
-                    playbackVM.enqueue(track)
+            Divider()
+            let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+            Button {
+                for trackId in items {
+                    if let track = allTracks.first(where: { $0.id == trackId }) {
+                        playbackVM.playNext(track)
+                    }
                 }
+            } label: {
+                Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
             }
-        }
-        Divider()
-        Menu("Add to Playlist") {
-            Button("New Playlist...") {
-                if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                    playlistManager.addTracks(to: id, trackIds: Array(items))
-                    openWindow(id: "PlaylistEditor", value: id)
+            Button {
+                for trackId in items {
+                    if let track = allTracks.first(where: { $0.id == trackId }) {
+                        playbackVM.enqueue(track)
+                    }
                 }
+            } label: {
+                Label("Add to Queue", systemImage: "text.append")
             }
-            if !playlistManager.playlists.isEmpty {
+            Menu {
+                Button {
+                    if let id = playlistManager.createPlaylist(name: "New Playlist") {
+                        playlistManager.addTracks(to: id, trackIds: Array(items))
+                        openWindow(id: "PlaylistEditor", value: id)
+                    }
+                } label: {
+                    Label("New Playlist…", systemImage: "plus")
+                }
                 Divider()
-                ForEach(playlistManager.playlists) { playlist in
-                    Button(playlist.name) {
-                        playlistManager.addTracks(to: playlist.id, trackIds: Array(items))
+                if editablePlaylists.isEmpty {
+                    Button("No Playlists") {}
+                        .disabled(true)
+                } else {
+                    ForEach(editablePlaylists) { playlist in
+                        Button(playlist.name) {
+                            playlistManager.addTracks(to: playlist.id, trackIds: Array(items))
+                        }
                     }
                 }
+            } label: {
+                Label("Add to Playlist", systemImage: "text.badge.plus")
+            }
+            Divider()
+            Button {
+                let paths = items.compactMap { id -> String? in
+                    allTracks.first(where: { $0.id == id })?.filePath
+                }
+                if paths.count == 1, let single = paths.first {
+                    PlaybackViewModel.showInFinder(path: single)
+                } else if !paths.isEmpty {
+                    PlaybackViewModel.showInFinder(paths: paths)
+                }
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
             }
         }
     }
@@ -789,6 +819,7 @@ struct TrackRow: View, Equatable {
     let index: Int
     let track: TrackViewModel
     let isPlaying: Bool
+    let playbackVM: PlaybackViewModel
     var isSelected: Bool = false
     var selectedTracks: Set<Int64> = []
     var isVisible: (String) -> Bool = { _ in false }
@@ -975,48 +1006,22 @@ struct TrackRow: View, Equatable {
                 onToggleSelection?()
             }
             Divider()
-            Button("Play Next") {
-                onPlayNext?()
-            }
-            Button("Add to Queue") {
-                onEnqueue?()
-            }
-            Divider()
-            Menu("Add to Playlist") {
-                Button("New Playlist...") {
-                    let tracksToAdd = selectedTracks.contains(track.id) && selectedTracks.count > 1 ? Array(selectedTracks) : [track.id]
-                    if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                        playlistManager.addTracks(to: id, trackIds: tracksToAdd)
-                        openWindow(id: "PlaylistEditor", value: id)
-                    }
-                }
-                
-                if !playlistManager.playlists.isEmpty {
-                    Divider()
-                    ForEach(playlistManager.playlists) { playlist in
-                        Button(playlist.name) {
-                            let tracksToAdd = selectedTracks.contains(track.id) && selectedTracks.count > 1 ? Array(selectedTracks) : [track.id]
-                            playlistManager.addTracks(to: playlist.id, trackIds: tracksToAdd)
-                            openWindow(id: "PlaylistEditor", value: playlist.id)
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button {
-                if selectedTracks.contains(track.id) && selectedTracks.count > 1 {
-                    let paths = LibraryFinderHelper.trackPaths(forTrackIds: Array(selectedTracks))
-                    if paths.count == 1, let single = paths.first {
-                        PlaybackViewModel.showInFinder(path: single)
-                    } else if !paths.isEmpty {
-                        PlaybackViewModel.showInFinder(paths: paths)
-                    }
-                } else {
-                    PlaybackViewModel.showInFinder(path: track.filePath)
-                }
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
+            let activeIds = selectedTracks.contains(track.id) && selectedTracks.count > 1 ? Array(selectedTracks) : [track.id]
+            let activePaths = selectedTracks.contains(track.id) && selectedTracks.count > 1
+                ? LibraryFinderHelper.trackPaths(forTrackIds: activeIds)
+                : [track.filePath]
+            TrackAppleContextMenuItems(
+                track: track,
+                playbackVM: playbackVM,
+                onPlayNext: onPlayNext,
+                onEnqueue: onEnqueue,
+                onToggleFavorite: {
+                    playbackVM.toggleFavorite(for: track)
+                    isFavoriteLocal.toggle()
+                },
+                playlistTrackIds: activeIds,
+                finderPaths: activePaths
+            )
         }
     }
 

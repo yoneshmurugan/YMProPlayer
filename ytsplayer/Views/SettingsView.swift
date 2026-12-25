@@ -745,13 +745,10 @@ struct AudioTabDSPControls: View {
         let dspActive = playbackVM.eqEnabled || playbackVM.crossfeedEnabled
 
         Toggle(isOn: Binding(
-            get: { hogModeEnabled },
+            get: { playbackVM.isHogMode },
             set: { enabled in
-                hogModeEnabled = enabled
                 playbackVM.setHogMode(enabled)
-                DispatchQueue.main.async {
-                    hogModeEnabled = playbackVM.isHogMode
-                }
+                hogModeEnabled = playbackVM.isHogMode
             }
         )) {
             HStack {
@@ -762,22 +759,17 @@ struct AudioTabDSPControls: View {
                 )
             }
         }
-        .disabled(dspActive)
-        .grayscale(dspActive ? 1.0 : 0.0)
-        .opacity(dspActive ? 0.5 : 1.0)
-        .onChange(of: playbackVM.isHogMode) { newValue in
+        .onChange(of: playbackVM.isHogMode) { _, newValue in
             if hogModeEnabled != newValue {
                 hogModeEnabled = newValue
             }
         }
 
         Toggle(isOn: Binding(
-            get: { isBitPerfect },
+            get: { playbackVM.isBitPerfect },
             set: { enabled in
-                isBitPerfect = enabled
-                if playbackVM.isBitPerfect != enabled {
-                    playbackVM.isBitPerfect = enabled
-                }
+                playbackVM.isBitPerfect = enabled
+                isBitPerfect = playbackVM.isBitPerfect
             }
         )) {
             HStack {
@@ -788,10 +780,7 @@ struct AudioTabDSPControls: View {
                 )
             }
         }
-        .disabled(dspActive)
-        .grayscale(dspActive ? 1.0 : 0.0)
-        .opacity(dspActive ? 0.5 : 1.0)
-        .onChange(of: playbackVM.isBitPerfect) { newValue in
+        .onChange(of: playbackVM.isBitPerfect) { _, newValue in
             if isBitPerfect != newValue {
                 isBitPerfect = newValue
             }
@@ -802,6 +791,17 @@ struct AudioTabDSPControls: View {
             }
             if isBitPerfect != playbackVM.isBitPerfect {
                 isBitPerfect = playbackVM.isBitPerfect
+            }
+        }
+
+        if dspActive {
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                Text("EQ or Crossfeed is active — enabling Bit-Perfect or Hog Mode will turn them off.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
         }
 

@@ -186,7 +186,6 @@ struct SignalPathPopoverView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .disabled(dspActive)
                 }
 
                 HStack {
@@ -205,7 +204,6 @@ struct SignalPathPopoverView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .disabled(dspActive)
                 }
 
                 if dspActive || info.isMultichannel {
@@ -214,8 +212,8 @@ struct SignalPathPopoverView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(info.isMultichannel ? .cyan : .blue)
                         Text(info.isMultichannel
-                             ? "Bit-Perfect & Hog Mode are bypassed during multichannel spatial playback."
-                             : "Bit-Perfect & Hog Mode are disabled while EQ or Crossfeed is active.")
+                             ? "Stereo Bit-Perfect & Hog Mode are bypassed during multichannel spatial playback."
+                             : "EQ or Crossfeed is active — enabling Bit-Perfect or Hog Mode will turn them off.")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }

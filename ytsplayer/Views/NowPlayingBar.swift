@@ -1,7 +1,7 @@
 // NowPlayingBar.swift
 // ytsplayer
 //
-// Apple Music macOS-inspired floating glass transport pill bar.
+// Compact Apple Music macOS-inspired single-pill glass transport bar.
 // Reads purely from PlaybackViewModel — zero audio thread interaction.
 
 import SwiftUI
@@ -17,10 +17,7 @@ struct NowPlayingBar: View {
 
     @State private var isFavoriteLocal = false
     @State private var isDSPPresented = false
-    @State private var isSpatialPresented = false
     @State private var isFormatSignalPathPresented = false
-    @State private var isModeSignalPathPresented = false
-    @State private var isVolumePopoverPresented = false
     @State private var isEQModalPresented = false
     @State private var isExternalDropTargeted = false
 
@@ -30,35 +27,40 @@ struct NowPlayingBar: View {
         themeManager.accentColor.color
     }
 
-    private var barHeight: CGFloat { 70 }
-    private var barCornerRadius: CGFloat { 35 }
+    private var barHeight: CGFloat { 58 }
+    private var barCornerRadius: CGFloat { 29 }
 
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
             let isUltraNarrow = width < 540
-            let showInlineVolume = width >= 560
-            let showAlbumName = width >= 820
+            let showHeart = width >= 660
+            let showAlbumName = width >= 780
             let transportSpacing: CGFloat = width >= 720 ? 5 : 2
-            let utilitySpacing: CGFloat = width >= 720 ? 5 : 2
-            let volumeSliderWidth: CGFloat = width >= 900 ? 82 : (width >= 720 ? 64 : 46)
-            let horizontalInset: CGFloat = width >= 720 ? 16 : (isUltraNarrow ? 8 : 10)
-            let clusterSpacing: CGFloat = width >= 720 ? 14 : (isUltraNarrow ? 6 : 8)
-            let rightControlWidth: CGFloat = width >= 720 ? 26 : 24
+            let utilitySpacing: CGFloat = width >= 720 ? 6 : 2
+            let horizontalInset: CGFloat = width >= 720 ? 16 : (isUltraNarrow ? 10 : 12)
+            let clusterSpacing: CGFloat = width >= 720 ? 16 : (isUltraNarrow ? 8 : 10)
+            let controlSize: CGFloat = width >= 720 ? 26 : 24
 
             HStack(spacing: clusterSpacing) {
-                // ── LEFT: Transport Cluster (Shuffle, Prev, Play/Pause, Next, Repeat) ──
-                leftTransportCluster(spacing: transportSpacing, isCompact: width < 720)
-                    .fixedSize(horizontal: true, vertical: false)
+                // ── LEFT: Transport Cluster (icon-only active colors) ──
+                leftTransportCluster(
+                    spacing: transportSpacing,
+                    controlSize: controlSize,
+                    isCompact: width < 720
+                )
+                .fixedSize(horizontal: true, vertical: false)
 
                 Spacer(minLength: 0)
 
-                // ── CENTER: Translucent Track Info / Hover Scrubber Capsule ──
-                NowPlayingCenterCapsule(
+                // ── CENTER: Flat Track Info + Bottom-Strip-Only Scrubber ──
+                NowPlayingCenterStrip(
                     vm: vm,
                     progressState: vm.progressState,
+                    playlistManager: playlistManager,
                     accent: accentColor,
                     isFavoriteLocal: isFavoriteLocal,
+                    showHeart: showHeart,
                     showAlbumName: showAlbumName,
                     isUltraNarrow: isUltraNarrow,
                     availableBarWidth: width,
@@ -67,18 +69,16 @@ struct NowPlayingBar: View {
                     onToggleFavorite: toggleFavorite,
                     onOpenEqualizer: { isEQModalPresented = true }
                 )
-                .frame(minWidth: isUltraNarrow ? 110 : 140, maxWidth: 490)
-                .frame(height: 54)
+                .frame(minWidth: isUltraNarrow ? 120 : 180, maxWidth: 520)
+                .frame(height: barHeight)
                 .layoutPriority(1)
 
                 Spacer(minLength: 0)
 
-                // ── RIGHT: Utility Cluster + Status Pill ──
+                // ── RIGHT: Utility Cluster (Lyrics, Queue, EQ, Mini, Hover Volume) ──
                 rightUtilityCluster(
                     spacing: utilitySpacing,
-                    controlSize: rightControlWidth,
-                    showInlineVolume: showInlineVolume,
-                    volumeSliderWidth: volumeSliderWidth
+                    controlSize: controlSize
                 )
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -86,7 +86,11 @@ struct NowPlayingBar: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(height: barHeight)
-        .liquidGlassPill(cornerRadius: barCornerRadius)
+        .background(
+            Color.clear
+                .liquidGlassPill(cornerRadius: barCornerRadius)
+                .allowsHitTesting(false)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
                 .strokeBorder(accentColor, lineWidth: isExternalDropTargeted ? 2.5 : 0)
@@ -101,12 +105,12 @@ struct NowPlayingBar: View {
         }
         .shadow(
             color: Color.black.opacity(colorScheme == .light ? 0.12 : 0.28),
-            radius: 24,
+            radius: 22,
             x: 0,
             y: 10
         )
         .padding(.horizontal, 20)
-        .padding(.bottom, 22)
+        .padding(.bottom, 18)
         .onAppear {
             isFavoriteLocal = vm.currentTrack?.isFavorite ?? false
         }
@@ -131,13 +135,17 @@ struct NowPlayingBar: View {
 
     // MARK: - Left Transport Cluster
 
-    private func leftTransportCluster(spacing: CGFloat, isCompact: Bool) -> some View {
+    private func leftTransportCluster(
+        spacing: CGFloat,
+        controlSize: CGFloat,
+        isCompact: Bool
+    ) -> some View {
         HStack(spacing: spacing) {
-            toggleIconButton(
+            iconOnlyToggleButton(
                 systemImage: "shuffle",
                 isActive: vm.isShuffled,
                 size: isCompact ? 11.5 : 12.5,
-                frameSize: isCompact ? 24 : 26,
+                frameSize: controlSize,
                 helpText: vm.isShuffled ? "Shuffle: On" : "Shuffle: Off"
             ) {
                 vm.toggleShuffle()
@@ -145,29 +153,29 @@ struct NowPlayingBar: View {
 
             transportButton(
                 systemImage: "backward.fill",
-                size: isCompact ? 13 : 14.5,
-                frameSize: isCompact ? 24 : 26,
+                size: isCompact ? 13 : 14,
+                frameSize: controlSize,
                 helpText: "Previous Track"
             ) {
                 vm.skipPrevious()
             }
 
-            playPauseButton(diameter: isCompact ? 32 : 34)
+            playPauseButton(size: isCompact ? 16 : 17.5, frameSize: isCompact ? 28 : 30)
 
             transportButton(
                 systemImage: "forward.fill",
-                size: isCompact ? 13 : 14.5,
-                frameSize: isCompact ? 24 : 26,
+                size: isCompact ? 13 : 14,
+                frameSize: controlSize,
                 helpText: "Next Track"
             ) {
                 vm.skipNext()
             }
 
-            toggleIconButton(
+            iconOnlyToggleButton(
                 systemImage: vm.repeatMode.systemImage,
                 isActive: vm.repeatMode != .off,
                 size: isCompact ? 11.5 : 12.5,
-                frameSize: isCompact ? 24 : 26,
+                frameSize: controlSize,
                 helpText: vm.repeatMode.helpText
             ) {
                 vm.cycleRepeatMode()
@@ -179,211 +187,80 @@ struct NowPlayingBar: View {
 
     private func rightUtilityCluster(
         spacing: CGFloat,
-        controlSize: CGFloat,
-        showInlineVolume: Bool,
-        volumeSliderWidth: CGFloat
+        controlSize: CGFloat
     ) -> some View {
         let isLyricsActive = showInspector && vm.inspectorTab == .lyrics
         let isQueueActive = showInspector && vm.inspectorTab == .queue
         let isEQDisabled = vm.isEQDisabledForSpatial
         let isEQActive = !isEQDisabled && (vm.eqEnabled || vm.crossfeedEnabled)
 
-        let showSpatialButton = vm.isMultichannelTrack
-        let showHogPill = vm.isHogMode && !vm.isSpatialActive
-        let showBitPerfectPill = vm.isBitPerfect && !vm.isSpatialActive && vm.activeAudioPlaybackMode == .stereoBitPerfect
-        let hasStatusPills = showSpatialButton || showHogPill || showBitPerfectPill
-
-        return VStack(alignment: .trailing, spacing: 3) {
-            HStack(spacing: spacing) {
-                // Lyrics Toggle
-                toggleIconButton(
-                    systemImage: "quote.bubble",
-                    isActive: isLyricsActive,
-                    size: 13,
-                    frameSize: controlSize,
-                    helpText: isLyricsActive ? "Hide Lyrics" : "Lyrics"
-                ) {
-                    toggleInspectorTab(.lyrics)
-                }
-
-                // Queue Toggle
-                toggleIconButton(
-                    systemImage: "list.bullet",
-                    isActive: isQueueActive,
-                    size: 13,
-                    frameSize: controlSize,
-                    helpText: isQueueActive ? "Hide Up Next" : "Up Next"
-                ) {
-                    toggleInspectorTab(.queue)
-                }
-
-                // EQ / DSP Popover Button
-                Button(action: { isDSPPresented.toggle() }) {
-                    Image(systemName: "dial.max")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isEQActive ? accentColor : Color.primary.opacity(0.78))
-                        .frame(width: controlSize, height: controlSize)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(isEQActive ? accentColor.opacity(0.16) : Color.clear)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .disabled(isEQDisabled)
-                .grayscale(isEQDisabled ? 1.0 : 0.0)
-                .opacity(isEQDisabled ? 0.38 : 1.0)
-                .help(
-                    isEQDisabled
-                        ? "EQ is bypassed during multichannel / Spatial Audio playback"
-                        : "DSP Settings (EQ & Crossfeed)"
-                )
-                .popover(isPresented: $isDSPPresented, arrowEdge: .top) {
-                    DSPSettingsView(onOpenStudio: {
-                        isDSPPresented = false
-                        isEQModalPresented = true
-                    })
-                    .environmentObject(vm)
-                }
-
-                // Mini-Player Button
-                Button(action: { openWindow(id: "MiniPlayer") }) {
-                    Image(systemName: "pip.enter")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.primary.opacity(0.78))
-                        .frame(width: controlSize, height: controlSize)
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .help("Open Mini-Player")
-
-                // Volume Control
-                if showInlineVolume {
-                    HStack(spacing: 5) {
-                        Image(systemName: volumeSymbolName)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.primary.opacity(0.65))
-                            .frame(width: 14, alignment: .center)
-
-                        Slider(value: $vm.volume, in: 0...1)
-                            .controlSize(.mini)
-                            .tint(vm.isVolumeControlLocked ? Color.gray : accentColor)
-                            .frame(width: volumeSliderWidth)
-                    }
-                    .padding(.leading, 3)
-                    .disabled(vm.isVolumeControlLocked)
-                    .opacity(vm.isVolumeControlLocked ? 0.35 : 1.0)
-                    .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
-                    .help(vm.isVolumeControlLocked ? "Volume locked during Bit-Perfect output" : "Volume")
-                } else {
-                    Button(action: { isVolumePopoverPresented.toggle() }) {
-                        Image(systemName: volumeSymbolName)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Color.primary.opacity(0.78))
-                            .frame(width: controlSize, height: controlSize)
-                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .disabled(vm.isVolumeControlLocked)
-                    .opacity(vm.isVolumeControlLocked ? 0.35 : 1.0)
-                    .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
-                    .help(vm.isVolumeControlLocked ? "Volume locked during Bit-Perfect output" : "Volume")
-                    .popover(isPresented: $isVolumePopoverPresented, arrowEdge: .top) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "speaker.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                            Slider(value: $vm.volume, in: 0...1)
-                                .tint(accentColor)
-                                .frame(width: 120)
-                            Image(systemName: "speaker.wave.3.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                    }
-                }
+        return HStack(spacing: spacing) {
+            // Lyrics Toggle (icon color only when active)
+            iconOnlyToggleButton(
+                systemImage: "quote.bubble",
+                isActive: isLyricsActive,
+                size: 13.5,
+                frameSize: controlSize,
+                helpText: isLyricsActive ? "Hide Lyrics" : "Lyrics"
+            ) {
+                toggleInspectorTab(.lyrics)
             }
 
-            if hasStatusPills {
-                HStack(spacing: 5) {
-                    if showSpatialButton {
-                        Button(action: { isSpatialPresented.toggle() }) {
-                            let spatialColor: Color = vm.isAppleAtmosActive
-                                ? MultichannelBadgeHelper.atmosGold
-                                : (vm.isDiscreteSurroundActive
-                                    ? .green
-                                    : (vm.spatialMode == .off ? .cyan : Color(red: 0.56, green: 0.78, blue: 1.0)))
-                            let spatialTitle: String = {
-                                if vm.isAppleAtmosActive {
-                                    return "System Spatial"
-                                }
-                                if vm.isDiscreteSurroundActive {
-                                    return "Discrete \(vm.spatialChannelLayoutLabel ?? "LPCM")"
-                                }
-                                switch vm.spatialMode {
-                                case .off: return "Downmix"
-                                case .default: return "Spatial"
-                                case .movie: return "Spatial · Movie"
-                                case .dryStudio: return "Spatial · Dry"
-                                }
-                            }()
-                            HStack(spacing: 4) {
-                                Image(systemName: vm.spatialMode == .off ? "speaker.wave.2.fill" : "headphones")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(spatialColor.opacity(0.95))
-                                Text(spatialTitle)
-                                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(spatialColor.opacity(0.95))
-                            }
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: true)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(spatialColor.opacity(0.14)))
-                            .overlay(Capsule().stroke(spatialColor.opacity(0.45), lineWidth: 0.75))
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .help("Spatial Audio & Downmix Controls")
-                        .popover(isPresented: $isSpatialPresented, arrowEdge: .top) {
-                            SpatialAudioPopoverView(vm: vm)
-                        }
-                    }
-
-                    if showHogPill || showBitPerfectPill {
-                        Button(action: { isModeSignalPathPresented.toggle() }) {
-                            HStack(spacing: 5) {
-                                if showHogPill {
-                                    modePill(title: "Hog Mode", color: .orange)
-                                }
-                                if showBitPerfectPill {
-                                    modePill(title: "Bit-Perfect", color: accentColor)
-                                }
-                            }
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .help("Inspect Live Signal Path & Output Settings")
-                        .popover(isPresented: $isModeSignalPathPresented, arrowEdge: .top) {
-                            SignalPathPopoverView(
-                                playbackVM: vm,
-                                onOpenEqualizer: { isEQModalPresented = true }
-                            )
-                        }
-                    }
-                }
-                .animation(.easeInOut(duration: 0.2), value: vm.isHogMode)
-                .animation(.easeInOut(duration: 0.2), value: vm.isBitPerfect)
-                .animation(.easeInOut(duration: 0.2), value: vm.isSpatialActive)
-                .animation(.easeInOut(duration: 0.2), value: vm.spatialMode)
+            // Queue Toggle (icon color only when active)
+            iconOnlyToggleButton(
+                systemImage: "list.bullet",
+                isActive: isQueueActive,
+                size: 13.5,
+                frameSize: controlSize,
+                helpText: isQueueActive ? "Hide Up Next" : "Up Next"
+            ) {
+                toggleInspectorTab(.queue)
             }
+
+            // EQ / DSP Popover Button
+            Button(action: { isDSPPresented.toggle() }) {
+                Image(systemName: "dial.max")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isEQActive ? accentColor : Color.primary.opacity(0.76))
+                    .frame(width: controlSize, height: controlSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .disabled(isEQDisabled)
+            .grayscale(isEQDisabled ? 1.0 : 0.0)
+            .opacity(isEQDisabled ? 0.38 : 1.0)
+            .help(
+                isEQDisabled
+                    ? "EQ is bypassed during multichannel / Spatial Audio playback"
+                    : "DSP Settings (EQ & Crossfeed)"
+            )
+            .popover(isPresented: $isDSPPresented, arrowEdge: .top) {
+                DSPSettingsView(onOpenStudio: {
+                    isDSPPresented = false
+                    isEQModalPresented = true
+                })
+                .environmentObject(vm)
+            }
+
+            // Mini-Player Button
+            Button(action: { openWindow(id: "MiniPlayer") }) {
+                Image(systemName: "pip.enter")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Color.primary.opacity(0.76))
+                    .frame(width: controlSize, height: controlSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Open Mini-Player")
+
+            // Hover-Expanding Floating Volume Pill Slider
+            VolumeHoverControl(
+                vm: vm,
+                accent: accentColor,
+                controlSize: controlSize
+            )
         }
     }
 
@@ -402,44 +279,27 @@ struct NowPlayingBar: View {
 
     private func toggleFavorite() {
         guard let track = vm.currentTrack else { return }
-        if let newState = try? playlistManager.toggleFavorite(forTrackId: track.id) {
-            isFavoriteLocal = newState
-            vm.setCurrentTrackFavorite(newState)
-            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
-        }
+        vm.toggleFavorite(for: track)
+        isFavoriteLocal = vm.currentTrack?.isFavorite ?? !isFavoriteLocal
     }
 
-    // MARK: - Sub-views
+    // MARK: - Button Builders
 
-    private var volumeSymbolName: String {
-        if vm.volume <= 0.001 {
-            return "speaker.slash.fill"
-        } else if vm.volume < 0.34 {
-            return "speaker.wave.1.fill"
-        } else if vm.volume < 0.67 {
-            return "speaker.wave.2.fill"
-        } else {
-            return "speaker.wave.3.fill"
-        }
-    }
-
-    private func playPauseButton(diameter: CGFloat) -> some View {
+    private func playPauseButton(size: CGFloat, frameSize: CGFloat) -> some View {
         Button(action: { vm.togglePlayPause() }) {
             Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
-                .font(.system(size: diameter * 0.44, weight: .semibold))
+                .font(.system(size: size, weight: .bold))
                 .foregroundStyle(.primary)
                 .offset(x: vm.isPlaying ? 0 : 1)
-                .frame(width: diameter, height: diameter)
-                .background(
-                    Circle().fill(Color.primary.opacity(colorScheme == .light ? 0.08 : 0.14))
-                )
+                .frame(width: frameSize, height: frameSize)
+                .contentShape(Circle())
                 .scaleEffect(vm.isPlaying ? 0.96 : 1.0)
-                .animation(.spring(response: 0.25, dampingFraction: 0.65), value: vm.isPlaying)
+                .animation(.spring(response: 0.22, dampingFraction: 0.65), value: vm.isPlaying)
         }
         .buttonStyle(.plain)
         .focusable(false)
         .disabled(vm.currentTrack == nil)
-        .opacity(vm.currentTrack == nil ? 0.45 : 1.0)
+        .opacity(vm.currentTrack == nil ? 0.42 : 1.0)
         .help(vm.isPlaying ? "Pause" : "Play")
     }
 
@@ -455,16 +315,16 @@ struct NowPlayingBar: View {
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(Color.primary.opacity(0.86))
                 .frame(width: frameSize, height: frameSize)
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)
         .disabled(vm.currentTrack == nil)
-        .opacity(vm.currentTrack == nil ? 0.42 : 1.0)
+        .opacity(vm.currentTrack == nil ? 0.40 : 1.0)
         .help(helpText)
     }
 
-    private func toggleIconButton(
+    private func iconOnlyToggleButton(
         systemImage: String,
         isActive: Bool,
         size: CGFloat,
@@ -474,52 +334,145 @@ struct NowPlayingBar: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: size, weight: .semibold))
+                .font(.system(size: size, weight: isActive ? .bold : .semibold))
                 .foregroundStyle(isActive ? accentColor : Color.primary.opacity(0.72))
                 .frame(width: frameSize, height: frameSize)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isActive ? accentColor.opacity(0.16) : Color.clear)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)
         .help(helpText)
     }
+}
 
-    private func modePill(title: String, color: Color) -> some View {
-        HStack(spacing: 3.5) {
-            Circle()
-                .fill(color)
-                .frame(width: 4.5, height: 4.5)
-                .shadow(color: color.opacity(0.9), radius: 2.5)
-            Text(title)
-                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(color.opacity(0.95))
+// MARK: - Hover-Expanding Volume Pill Slider
+
+private struct VolumeHoverControl: View {
+    @ObservedObject var vm: PlaybackViewModel
+    let accent: Color
+    let controlSize: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isIconHovered = false
+    @State private var isPopoverHovered = false
+    @State private var isDraggingVolume = false
+    @State private var preMuteVolume: Double = 0.7
+
+    private var shouldShowSlider: Bool {
+        !vm.isVolumeControlLocked && (isIconHovered || isPopoverHovered || isDraggingVolume)
+    }
+
+    private var volumeSymbolName: String {
+        if vm.volume <= 0.001 {
+            return "speaker.slash.fill"
+        } else if vm.volume < 0.34 {
+            return "speaker.wave.1.fill"
+        } else if vm.volume < 0.67 {
+            return "speaker.wave.2.fill"
+        } else {
+            return "speaker.wave.3.fill"
         }
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: true)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule().fill(color.opacity(0.14))
-        )
-        .overlay(
-            Capsule().stroke(color.opacity(0.45), lineWidth: 0.75)
-        )
+    }
+
+    var body: some View {
+        Button(action: toggleMute) {
+            Image(systemName: volumeSymbolName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Color.primary.opacity(0.76))
+                .frame(width: controlSize, height: controlSize)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .disabled(vm.isVolumeControlLocked)
+        .grayscale(vm.isVolumeControlLocked ? 1.0 : 0.0)
+        .opacity(vm.isVolumeControlLocked ? 0.35 : 1.0)
+        .help(vm.isVolumeControlLocked ? "Volume locked during Bit-Perfect output" : (vm.volume <= 0.001 ? "Unmute" : "Mute"))
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.16)) {
+                isIconHovered = hovering
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if shouldShowSlider {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "speaker.fill")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        Slider(
+                            value: $vm.volume,
+                            in: 0...1,
+                            onEditingChanged: { editing in
+                                isDraggingVolume = editing
+                            }
+                        )
+                        .controlSize(.mini)
+                        .tint(accent)
+                        .frame(width: 96)
+
+                        Image(systemName: "speaker.wave.3.fill")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .liquidGlassPill(cornerRadius: 16)
+                    .shadow(
+                        color: Color.black.opacity(colorScheme == .light ? 0.14 : 0.32),
+                        radius: 12,
+                        x: 0,
+                        y: 6
+                    )
+
+                    // Invisible hover bridge flush with the top edge of the speaker button (no gap, no click overlap).
+                    Color.clear
+                        .frame(width: 44, height: 12)
+                        .contentShape(Rectangle())
+                }
+                .fixedSize()
+                .offset(x: 6, y: -controlSize)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isPopoverHovered = hovering
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
+                .zIndex(50)
+            }
+        }
+        .onChange(of: vm.isVolumeControlLocked) { _, locked in
+            if locked {
+                isIconHovered = false
+                isPopoverHovered = false
+                isDraggingVolume = false
+            }
+        }
+    }
+
+    private func toggleMute() {
+        guard !vm.isVolumeControlLocked else { return }
+        if vm.volume > 0.001 {
+            preMuteVolume = max(0.05, vm.volume)
+            vm.volume = 0.0
+        } else {
+            vm.volume = max(0.05, preMuteVolume)
+        }
     }
 }
 
-// MARK: - Center Translucent Track Info / Interactive Scrubber Capsule
+// MARK: - Center Flat Track Info + Bottom-Strip-Only Scrubber
 
 /// Isolated child view observing `PlaybackProgressState` so timer ticks only
-/// re-evaluate the center capsule rather than the whole transport bar.
-private struct NowPlayingCenterCapsule: View {
+/// re-evaluate the center strip rather than the whole transport bar.
+private struct NowPlayingCenterStrip: View {
     @ObservedObject var vm: PlaybackViewModel
     @ObservedObject var progressState: PlaybackProgressState
+    @ObservedObject var playlistManager: PlaylistManager
     let accent: Color
     let isFavoriteLocal: Bool
+    let showHeart: Bool
     let showAlbumName: Bool
     let isUltraNarrow: Bool
     let availableBarWidth: CGFloat
@@ -530,19 +483,16 @@ private struct NowPlayingCenterCapsule: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isArtworkHovered = false
-    @State private var isInfoHovered = false
+    @State private var isArtistHovered = false
+    @State private var isAlbumHovered = false
+    @State private var isBottomStripHovered = false
     @State private var isDraggingScrubber = false
     @State private var dragFraction: Double = 0.0
 
-    private var capsuleShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-    }
-
-    private var isScrubberVisible: Bool {
+    private var isScrubberExpanded: Bool {
         vm.currentTrack != nil
             && vm.errorMessage == nil
-            && !isFormatSignalPathPresented
-            && (isInfoHovered || isDraggingScrubber)
+            && (isBottomStripHovered || isDraggingScrubber)
     }
 
     private var displayedProgress: Double {
@@ -578,100 +528,65 @@ private struct NowPlayingCenterCapsule: View {
     }
 
     private var artworkDimension: CGFloat {
-        isUltraNarrow ? 34 : 40
+        isUltraNarrow ? 34 : 38
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            HStack(spacing: isUltraNarrow ? 7 : 9) {
-                // Album Artwork (hover shows centered expand icon; click opens Full-Screen Player)
+            // Main clickable track info strip (no competing inner card, no hover scrubber takeover)
+            HStack(spacing: isUltraNarrow ? 7 : 10) {
                 artworkButton
 
-                // Center Content: Error OR Default Info crossfaded with Interactive Scrubber
                 if let err = vm.errorMessage {
                     errorBanner(err)
                 } else {
-                    ZStack {
-                        // Default Info Layer
-                        defaultInfoContent
-                            .opacity(isScrubberVisible ? 0 : 1)
-                            .allowsHitTesting(!isScrubberVisible)
-
-                        // Hover / Scrubbing Layer
-                        if vm.currentTrack != nil {
-                            interactiveScrubberLayer
-                                .opacity(isScrubberVisible ? 1 : 0)
-                                .allowsHitTesting(isScrubberVisible)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            isInfoHovered = hovering
-                        }
-                    }
+                    trackInfoColumn
                 }
 
-                // Persistent Favorite Heart Button (stays clickable even while hovering info strip)
-                if vm.currentTrack != nil && !isUltraNarrow {
-                    Button(action: onToggleFavorite) {
-                        Image(systemName: isFavoriteLocal ? "heart.fill" : "heart")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(isFavoriteLocal ? Color.red : Color.primary.opacity(0.48))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Circle())
+                if let track = vm.currentTrack {
+                    HStack(spacing: 4) {
+                        if showHeart {
+                            Button(action: onToggleFavorite) {
+                                Image(systemName: isFavoriteLocal ? "heart.fill" : "heart")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(isFavoriteLocal ? Color.red : Color.primary.opacity(0.48))
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .help(isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites")
+                        }
+
+                        Menu {
+                            trackMenuItems(for: track)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color.primary.opacity(0.62))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Circle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("More Actions")
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .help(isFavoriteLocal ? "Remove from Favorites" : "Add to Favorites")
                 }
             }
-            .padding(.leading, isUltraNarrow ? 6 : 7)
-            .padding(.trailing, isUltraNarrow ? 8 : 9)
+            .padding(.top, 4)
+            .padding(.bottom, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .modifier(TrackActionsContextMenu(track: vm.currentTrack) { track in
+                trackMenuItems(for: track)
+            })
 
-            // Flush Subtle Hairline Progress Bar along the bottom edge (default state)
+            // Bottom-strip-ONLY scrubber hit zone (12pt tall flush along bottom edge)
             if vm.currentTrack != nil && vm.errorMessage == nil {
-                GeometryReader { barGeo in
-                    ZStack(alignment: .leading) {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.10))
-                        Rectangle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [accent, accent.opacity(0.78)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: max(0, barGeo.size.width * displayedProgress))
-                    }
-                }
-                .frame(height: 2.5)
-                .opacity(isScrubberVisible ? 0 : 1)
-                .animation(.easeInOut(duration: 0.16), value: isScrubberVisible)
-                .allowsHitTesting(false)
+                bottomScrubberStrip
             }
         }
-        .background(
-            capsuleShape.fill(
-                colorScheme == .light
-                    ? Color.black.opacity(0.045)
-                    : Color.white.opacity(0.06)
-            )
-        )
-        .overlay(
-            capsuleShape.strokeBorder(
-                colorScheme == .light
-                    ? Color.black.opacity(0.09)
-                    : Color.white.opacity(0.13),
-                lineWidth: 0.75
-            )
-        )
-        .clipShape(capsuleShape)
-        .contentShape(capsuleShape)
-        .modifier(TrackShowInFinderContextMenu(track: vm.currentTrack))
         .onChange(of: vm.currentTrack?.id) { _, _ in
             if isDraggingScrubber {
                 isDraggingScrubber = false
@@ -686,24 +601,24 @@ private struct NowPlayingCenterCapsule: View {
             ZStack {
                 artworkView
                     .frame(width: artworkDimension, height: artworkDimension)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .shadow(color: .black.opacity(0.24), radius: 3, y: 1)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
 
                 if isArtworkHovered && vm.currentTrack != nil {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(Color.black.opacity(0.50))
                         .frame(width: artworkDimension, height: artworkDimension)
                         .overlay(
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white)
                         )
                         .transition(.opacity)
                 }
             }
             .frame(width: artworkDimension, height: artworkDimension)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -713,7 +628,9 @@ private struct NowPlayingCenterCapsule: View {
             }
         }
         .help(vm.currentTrack != nil ? "Open Full-Screen Player" : "")
-        .modifier(TrackShowInFinderContextMenu(track: vm.currentTrack))
+        .modifier(TrackActionsContextMenu(track: vm.currentTrack) { track in
+            trackMenuItems(for: track)
+        })
     }
 
     @ViewBuilder
@@ -731,7 +648,7 @@ private struct NowPlayingCenterCapsule: View {
     }
 
     private var placeholderArt: some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
             .fill(
                 LinearGradient(
                     colors: [
@@ -744,15 +661,15 @@ private struct NowPlayingCenterCapsule: View {
             )
             .overlay(
                 Image(systemName: "music.note")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white.opacity(0.65))
             )
     }
 
-    // MARK: - Default Info Layer
+    // MARK: - Track Info Column (clickable Artist & Album + inline codec/Dolby badges)
 
-    private var defaultInfoContent: some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private var trackInfoColumn: some View {
+        VStack(alignment: .leading, spacing: 1.5) {
             if let track = vm.currentTrack {
                 Text(track.title)
                     .font(.system(size: 12.5, weight: .semibold, design: .rounded))
@@ -760,12 +677,8 @@ private struct NowPlayingCenterCapsule: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                HStack(spacing: 6) {
-                    Text(subtitleText(for: track))
-                        .font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                HStack(spacing: 5) {
+                    clickableSubtitle(for: track)
                         .layoutPriority(0)
 
                     if !isUltraNarrow && (vm.currentSampleRate > 0 || MultichannelBadgeHelper.isMultichannel(track)) {
@@ -786,7 +699,6 @@ private struct NowPlayingCenterCapsule: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 2)
         .popover(isPresented: $isFormatSignalPathPresented, arrowEdge: .top) {
             SignalPathPopoverView(
                 playbackVM: vm,
@@ -795,16 +707,49 @@ private struct NowPlayingCenterCapsule: View {
         }
     }
 
-    private func subtitleText(for track: TrackViewModel) -> String {
+    @ViewBuilder
+    private func clickableSubtitle(for track: TrackViewModel) -> some View {
         let artist = track.artistName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let album = track.albumTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if showAlbumName && !artist.isEmpty && !album.isEmpty {
-            return "\(artist) — \(album)"
+
+        HStack(spacing: 0) {
+            if !artist.isEmpty {
+                Button(action: { vm.navigateToArtist(for: track) }) {
+                    Text(artist)
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(isArtistHovered ? accent : Color.secondary)
+                        .underline(isArtistHovered)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { isArtistHovered = $0 }
+                .help("Go to Artist")
+            }
+
+            if showAlbumName && !artist.isEmpty && !album.isEmpty {
+                Text(" — ")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+
+            if (showAlbumName || artist.isEmpty) && !album.isEmpty {
+                Button(action: { vm.navigateToAlbum(for: track) }) {
+                    Text(album)
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(isAlbumHovered ? accent : Color.secondary)
+                        .underline(isAlbumHovered)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { isAlbumHovered = $0 }
+                .help("Go to Album")
+            }
         }
-        if !artist.isEmpty {
-            return artist
-        }
-        return album
     }
 
     @ViewBuilder
@@ -815,9 +760,9 @@ private struct NowPlayingCenterCapsule: View {
 
         Button(action: { isFormatSignalPathPresented.toggle() }) {
             if MultichannelBadgeHelper.isMultichannel(track) {
-                HStack(spacing: 4) {
+                HStack(spacing: 3.5) {
                     dolbyLogoChip
-                    if availableBarWidth >= 660 {
+                    if availableBarWidth >= 700 {
                         dolbyQualifierLabel(for: track)
                     }
                     if !ext.isEmpty {
@@ -830,16 +775,16 @@ private struct NowPlayingCenterCapsule: View {
                 let isHiRes = bitDepth >= 24
 
                 HStack(spacing: 3.5) {
-                    if isHiRes && availableBarWidth >= 740 {
+                    if isHiRes && availableBarWidth >= 860 {
                         compactBadge(text: "Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
                     }
                     if !ext.isEmpty {
                         compactBadge(text: ext, accent: .primary)
                     }
-                    if availableBarWidth >= 620 && !kHzText.isEmpty {
+                    if availableBarWidth >= 680 && !kHzText.isEmpty {
                         compactBadge(text: kHzText, accent: .primary)
                     }
-                    if availableBarWidth >= 680 && bitDepth > 0 {
+                    if availableBarWidth >= 760 && bitDepth > 0 {
                         compactBadge(text: "\(bitDepth)-bit", accent: .primary)
                     }
                 }
@@ -854,9 +799,9 @@ private struct NowPlayingCenterCapsule: View {
     private var dolbyLogoChip: some View {
         DolbyDoubleDLogo()
             .fill(Color.primary.opacity(0.88))
-            .frame(width: 15, height: 7.5)
-            .padding(.horizontal, 4.5)
-            .padding(.vertical, 2.5)
+            .frame(width: 14, height: 7)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
             .background(Capsule().fill(Color.primary.opacity(0.10)))
             .overlay(Capsule().stroke(Color.primary.opacity(0.22), lineWidth: 0.7))
     }
@@ -865,13 +810,13 @@ private struct NowPlayingCenterCapsule: View {
     private func dolbyQualifierLabel(for track: TrackViewModel) -> some View {
         if track.isAtmosJOC {
             Text("Atmos")
-                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(MultichannelBadgeHelper.atmosGold)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: true)
         } else if let layout = MultichannelBadgeHelper.channelBadgeText(for: track) {
             Text(layout)
-                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(MultichannelBadgeHelper.channelCyan.opacity(0.92))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: true)
@@ -898,26 +843,28 @@ private struct NowPlayingCenterCapsule: View {
             )
     }
 
-    // MARK: - Interactive Pill Scrubber Layer (Hover / Scrubbing)
+    // MARK: - Bottom-Strip-Only Hover Scrubber
 
-    private var interactiveScrubberLayer: some View {
-        HStack(spacing: isUltraNarrow ? 4 : 8) {
-            Text(elapsedLabel)
-                .font(.system(size: isUltraNarrow ? 9 : 10, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: isUltraNarrow ? 0 : 28, alignment: .trailing)
+    private var bottomScrubberStrip: some View {
+        HStack(spacing: isUltraNarrow ? 4 : 6) {
+            if isScrubberExpanded {
+                Text(elapsedLabel)
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .transition(.opacity)
+            }
 
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
-                let trackHeight: CGFloat = isDraggingScrubber ? 8 : 6
+                let trackHeight: CGFloat = isDraggingScrubber ? 7 : (isScrubberExpanded ? 5.5 : 2.5)
                 let filledWidth = max(0, min(width, width * displayedProgress))
 
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.primary.opacity(colorScheme == .light ? 0.14 : 0.18))
+                        .fill(Color.primary.opacity(isScrubberExpanded ? 0.16 : 0.10))
                         .frame(height: trackHeight)
 
                     Capsule()
@@ -929,11 +876,14 @@ private struct NowPlayingCenterCapsule: View {
                             )
                         )
                         .frame(width: filledWidth, height: trackHeight)
-                        .shadow(color: accent.opacity(isDraggingScrubber ? 0.55 : 0.28), radius: isDraggingScrubber ? 4 : 2, y: 0)
+                        .shadow(
+                            color: accent.opacity(isDraggingScrubber ? 0.55 : (isScrubberExpanded ? 0.28 : 0.0)),
+                            radius: isDraggingScrubber ? 4 : 2,
+                            y: 0
+                        )
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-                .animation(.spring(response: 0.22, dampingFraction: 0.75), value: isDraggingScrubber)
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { val in
@@ -956,17 +906,101 @@ private struct NowPlayingCenterCapsule: View {
                         }
                 )
             }
-            .frame(height: 28)
+            .frame(height: isScrubberExpanded ? 12 : 10)
 
-            Text(remainingLabel)
-                .font(.system(size: isUltraNarrow ? 9 : 10, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: isUltraNarrow ? 0 : 32, alignment: .leading)
+            if isScrubberExpanded {
+                Text(remainingLabel)
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .transition(.opacity)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, isScrubberExpanded ? 6 : 0)
+        .frame(height: isScrubberExpanded ? 14 : 11)
+        .contentShape(Rectangle())
+        .background {
+            if isScrubberExpanded {
+                Capsule()
+                    .fill(colorScheme == .light ? Color.white.opacity(0.72) : Color.black.opacity(0.45))
+                    .transition(.opacity)
+            }
+        }
+        .padding(.bottom, isScrubberExpanded ? 1 : 0.5)
+        .animation(.easeInOut(duration: 0.14), value: isScrubberExpanded)
+        .animation(.spring(response: 0.2, dampingFraction: 0.78), value: isDraggingScrubber)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isBottomStripHovered = hovering
+            }
+        }
+    }
+
+    // MARK: - Shared Context / Ellipsis Menu Items (Apple Music style)
+
+    @ViewBuilder
+    private func trackMenuItems(for track: TrackViewModel) -> some View {
+        let regularPlaylists = playlistManager.playlists.filter { !$0.isSmart }
+
+        Menu {
+            if regularPlaylists.isEmpty {
+                Button("No Playlists") {}
+                    .disabled(true)
+            } else {
+                ForEach(regularPlaylists) { playlist in
+                    Button(playlist.name) {
+                        playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
+                    }
+                }
+            }
+        } label: {
+            Label("Add to Playlist", systemImage: "text.badge.plus")
+        }
+
+        Divider()
+
+        Button {
+            vm.toggleFavorite(for: track)
+        } label: {
+            Label(
+                track.isFavorite ? "Undo Favorite" : "Favorite",
+                systemImage: track.isFavorite ? "heart.slash" : "heart"
+            )
+        }
+
+        Button {
+            vm.openGetInfo(for: track)
+        } label: {
+            Label("Get Info", systemImage: "info.circle")
+        }
+
+        Button {
+            vm.navigateToAlbum(for: track)
+        } label: {
+            Label("Go to Album", systemImage: "square.stack")
+        }
+
+        Button {
+            vm.navigateToArtist(for: track)
+        } label: {
+            Label("Go to Artist", systemImage: "music.mic")
+        }
+
+        Divider()
+
+        Button {
+            vm.copyTrackInfo(track)
+        } label: {
+            Label("Copy Info", systemImage: "doc.on.doc")
+        }
+
+        Button {
+            PlaybackViewModel.showInFinder(path: track.filePath)
+        } label: {
+            Label("Show in Finder", systemImage: "folder")
+        }
     }
 
     // MARK: - Error Banner
@@ -983,7 +1017,7 @@ private struct NowPlayingCenterCapsule: View {
                 .truncationMode(.tail)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
         .background(Color.red.opacity(0.84), in: Capsule())
         .help(message)
@@ -1026,18 +1060,15 @@ private struct NowPlayingCenterCapsule: View {
     }
 }
 
-private struct TrackShowInFinderContextMenu: ViewModifier {
+private struct TrackActionsContextMenu<MenuContent: View>: ViewModifier {
     let track: TrackViewModel?
+    @ViewBuilder let menuContent: (TrackViewModel) -> MenuContent
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if let track {
             content.contextMenu {
-                Button {
-                    PlaybackViewModel.showInFinder(path: track.filePath)
-                } label: {
-                    Label("Show in Finder", systemImage: "folder")
-                }
+                menuContent(track)
             }
         } else {
             content
@@ -1211,7 +1242,7 @@ struct AlbumCornerFormatBadges: View {
 // MARK: - Shared Spatial Audio Controls Section
 
 /// Reusable master Spatial Audio toggle + collapsible configuration dropdown.
-/// Shared across Settings → Audio, SignalPathPopoverView, and NowPlayingBar's Spatial popover.
+/// Shared across Settings → Audio, SignalPathPopoverView, and SpatialAudioPopoverView.
 struct SpatialAudioControlsSection: View {
     @ObservedObject var vm: PlaybackViewModel
     var isCompact: Bool = false
@@ -1399,7 +1430,6 @@ struct SpatialAudioPopoverView: View {
                 }
             }
 
-            // Auto-detected Output Label
             HStack(spacing: 6) {
                 Image(systemName: vm.spatialOutputTypeLabel.localizedCaseInsensitiveContains("Speaker") ? "hifispeaker.fill" : "headphones")
                     .font(.system(size: 11))
@@ -1475,7 +1505,6 @@ struct DSPSettingsView: View {
 
             Divider().opacity(0.4)
 
-            // Master EQ Quick Toggle + Active Preset Summary
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(isOn: $playbackVM.eqEnabled) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1490,7 +1519,6 @@ struct DSPSettingsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
-                // Compact 10-band mini sparkline preview
                 HStack(alignment: .center, spacing: 6) {
                     HStack(spacing: 4) {
                         ForEach(0..<10, id: \.self) { index in
@@ -1521,7 +1549,6 @@ struct DSPSettingsView: View {
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            // Crossfeed Quick Toggle
             Toggle(isOn: $playbackVM.crossfeedEnabled) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Bauer Crossfeed")

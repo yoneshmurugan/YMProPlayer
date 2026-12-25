@@ -154,6 +154,7 @@ struct AlbumDetailView: View {
                 AlbumTrackRow(
                     track: track,
                     isPlaying: playbackVM.currentTrack?.id == track.id && playbackVM.isPlaying,
+                    playbackVM: playbackVM,
                     onPlayNext: { playbackVM.playNext(track) },
                     onEnqueue: { playbackVM.enqueue(track) },
                     allTracks: tracks,
@@ -230,36 +231,68 @@ struct AlbumDetailContextMenu: View {
     @Environment(\.openWindow) var openWindow
     
     var body: some View {
-        Button("Play Next") {
+        let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
+        Button {
+            if let first = tracks.first {
+                playbackVM.play(track: first, queue: tracks, startIndex: 0, context: .album(albumId: album.id))
+            }
+        } label: {
+            Label("Play", systemImage: "play.fill")
+        }
+        Button {
+            playbackVM.playShuffled(tracks: tracks)
+        } label: {
+            Label("Shuffle Play", systemImage: "shuffle")
+        }
+        Divider()
+        Button {
             for track in tracks.reversed() {
                 playbackVM.playNext(track)
             }
+        } label: {
+            Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
-        Button("Add to Queue") {
+        Button {
             for track in tracks {
                 playbackVM.enqueue(track)
             }
+        } label: {
+            Label("Add to Queue", systemImage: "text.append")
         }
         Divider()
-        Menu("Add to Playlist") {
-            Button("New Playlist...") {
+        Menu {
+            Button {
                 if let id = playlistManager.createPlaylist(name: "New Playlist") {
                     playlistManager.addTracks(to: id, trackIds: tracks.map { $0.id })
                     openWindow(id: "PlaylistEditor", value: id)
                 }
+            } label: {
+                Label("New Playlist…", systemImage: "plus")
             }
-            let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
-            if !editablePlaylists.isEmpty {
-                Divider()
+            Divider()
+            if editablePlaylists.isEmpty {
+                Button("No Playlists") {}
+                    .disabled(true)
+            } else {
                 ForEach(editablePlaylists) { playlist in
                     Button(playlist.name) {
                         playlistManager.addTracks(to: playlist.id, trackIds: tracks.map { $0.id })
-                        openWindow(id: "PlaylistEditor", value: playlist.id)
                     }
                 }
             }
+        } label: {
+            Label("Add to Playlist", systemImage: "text.badge.plus")
         }
         Divider()
+        Button {
+            if let artist = LibraryFinderHelper.firstArtist(forAlbumId: album.id) {
+                playbackVM.navigateToArtist(artist)
+            } else if let first = tracks.first {
+                playbackVM.navigateToArtist(for: first)
+            }
+        } label: {
+            Label("Go to Artist", systemImage: "person")
+        }
         Button {
             if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forAlbumId: album.id) {
                 PlaybackViewModel.showInFinder(path: path)
@@ -275,6 +308,7 @@ struct AlbumDetailContextMenu: View {
 struct AlbumTrackRow: View {
     let track: TrackViewModel
     let isPlaying: Bool
+    let playbackVM: PlaybackViewModel
     
     var onPlayNext: (() -> Void)? = nil
     var onEnqueue: (() -> Void)? = nil
@@ -388,38 +422,16 @@ struct AlbumTrackRow: View {
             isFavoriteLocal = newValue
         }
         .contextMenu {
-            Button("Play Next") {
-                onPlayNext?()
-            }
-            Button("Add to Queue") {
-                onEnqueue?()
-            }
-            Divider()
-            Menu("Add to Playlist") {
-                Button("New Playlist...") {
-                    if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                        playlistManager.addTracks(to: id, trackIds: [track.id])
-                        openWindow(id: "PlaylistEditor", value: id)
-                    }
+            TrackAppleContextMenuItems(
+                track: track,
+                playbackVM: playbackVM,
+                onPlayNext: onPlayNext,
+                onEnqueue: onEnqueue,
+                onToggleFavorite: {
+                    playbackVM.toggleFavorite(for: track)
+                    isFavoriteLocal.toggle()
                 }
-                
-                let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
-                if !editablePlaylists.isEmpty {
-                    Divider()
-                    ForEach(editablePlaylists) { playlist in
-                        Button(playlist.name) {
-                            playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
-                            openWindow(id: "PlaylistEditor", value: playlist.id)
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button {
-                PlaybackViewModel.showInFinder(path: track.filePath)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
+            )
         }
     }
 

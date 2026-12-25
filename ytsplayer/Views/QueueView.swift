@@ -126,6 +126,7 @@ struct QueueView: View {
                             QueueRowView(
                                 track: track,
                                 isPlaying: isPlaying,
+                                playbackVM: playbackVM,
                                 onSelect: {
                                     playbackVM.play(track: track, queue: playbackVM.queue.map { $0.track }, startIndex: index)
                                 },
@@ -175,6 +176,7 @@ struct QueueView: View {
 private struct QueueRowView: View {
     let track: TrackViewModel
     let isPlaying: Bool
+    let playbackVM: PlaybackViewModel
     let onSelect: () -> Void
     let onPlayNext: () -> Void
     let onEnqueue: () -> Void
@@ -262,14 +264,12 @@ private struct QueueRowView: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .onHover { isHovered = $0 }
         .contextMenu {
-            Button("Play Next", action: onPlayNext)
-            Button("Add to Queue", action: onEnqueue)
-            Divider()
-            Button {
-                PlaybackViewModel.showInFinder(path: track.filePath)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
+            TrackAppleContextMenuItems(
+                track: track,
+                playbackVM: playbackVM,
+                onPlayNext: onPlayNext,
+                onEnqueue: onEnqueue
+            )
             Divider()
             Button("Remove from Queue", role: .destructive, action: onRemove)
         }

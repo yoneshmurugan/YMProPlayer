@@ -66,6 +66,7 @@ struct DetailContentView: View {
     @Namespace private var heroNamespace
     @StateObject private var heroState = HeroState()
     @State private var isExternalDropTargeted = false
+    @State private var getInfoTrack: TrackViewModel? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -109,6 +110,7 @@ struct DetailContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
                 Color.black.opacity(themeManager.themeMode == .light ? 0.02 : 0.12)
+                    .allowsHitTesting(false)
                     .ignoresSafeArea(.container, edges: .top)
             )
             .safeAreaInset(edge: .bottom) {
@@ -125,7 +127,8 @@ struct DetailContentView: View {
                 }
             )
             } // Close ZStack
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .overlay {
                 if isExternalDropTargeted {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -202,6 +205,7 @@ struct DetailContentView: View {
 
             if showInspector {
                 Divider()
+                    .allowsHitTesting(false)
                     .ignoresSafeArea(.container, edges: .top)
                 NowPlayingInspectorView(vm: playbackVM) {
                     if playbackVM.currentTrack != nil {
@@ -210,7 +214,11 @@ struct DetailContentView: View {
                 }
                 .frame(width: 280)
                 .layoutPriority(1)
-                .background(themeManager.glassIntensity.material, ignoresSafeAreaEdges: .top) // Match standard sidebar feel and bleed behind titlebar
+                .background(
+                    Color.clear
+                        .background(themeManager.glassIntensity.material, ignoresSafeAreaEdges: .top)
+                        .allowsHitTesting(false)
+                ) // Match standard sidebar feel and bleed behind titlebar without stealing clicks
                 .transition(.move(edge: .trailing))
             }
         }
@@ -236,6 +244,35 @@ struct DetailContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
             syncSelectedArtistFromDatabase(notification: nil)
+        }
+        .onReceive(playbackVM.$requestedAlbumNavigation) { album in
+            guard let album else { return }
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
+                heroState.selectedAlbum = album
+            }
+            DispatchQueue.main.async {
+                playbackVM.requestedAlbumNavigation = nil
+            }
+        }
+        .onReceive(playbackVM.$requestedArtistNavigation) { artist in
+            guard let artist else { return }
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
+                heroState.selectedArtist = artist
+            }
+            DispatchQueue.main.async {
+                playbackVM.requestedArtistNavigation = nil
+            }
+        }
+        .onReceive(playbackVM.$requestedGetInfoTrack) { track in
+            guard let track else { return }
+            getInfoTrack = track
+            DispatchQueue.main.async {
+                playbackVM.requestedGetInfoTrack = nil
+            }
+        }
+        .sheet(item: $getInfoTrack) { track in
+            TrackInfoSheetView(track: track, database: db, playbackVM: playbackVM)
+                .environmentObject(themeManager)
         }
         .environment(\.heroNamespace, heroNamespace)
         .environmentObject(heroState)

@@ -386,6 +386,7 @@ struct PlaylistEditorView: View {
             index: index + 1, 
             track: track, 
             isPlaying: playbackVM.currentTrack?.id == track.id,
+            playbackVM: playbackVM,
             onPlayNext: { playbackVM.playNext(track) },
             onEnqueue: { playbackVM.enqueue(track) },
             showDragHandle: searchQuery.isEmpty && canModifyTracks,
@@ -401,37 +402,10 @@ struct PlaylistEditorView: View {
         }
         .onDrop(of: [.plainText], delegate: PlaylistDropDelegate(item: track, items: $tracks, canReorder: canModifyTracks, draggedItem: $draggedItem, isSearchActive: !searchQuery.isEmpty))
         .contextMenu {
-            Button("Play Next") {
-                playbackVM.playNext(track)
-            }
-            Button("Add to Queue") {
-                playbackVM.enqueue(track)
-            }
-            Divider()
-            Menu("Add to Playlist") {
-                Button("New Playlist...") {
-                    if let id = playlistManager.createPlaylist(name: "New Playlist") {
-                        playlistManager.addTracks(to: id, trackIds: [track.id])
-                        openWindow(id: "PlaylistEditor", value: id)
-                    }
-                }
-                let editablePlaylists = playlistManager.playlists.filter { !$0.isSmart }
-                if !editablePlaylists.isEmpty {
-                    Divider()
-                    ForEach(editablePlaylists) { playlist in
-                        Button(playlist.name) {
-                            playlistManager.addTracks(to: playlist.id, trackIds: [track.id])
-                            openWindow(id: "PlaylistEditor", value: playlist.id)
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button {
-                PlaybackViewModel.showInFinder(path: track.filePath)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
+            TrackAppleContextMenuItems(
+                track: track,
+                playbackVM: playbackVM
+            )
             if canModifyTracks {
                 Divider()
                 Button("Remove from Playlist", role: .destructive) {

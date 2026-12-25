@@ -57,11 +57,30 @@ struct ArtistDetailView: View {
                         .shadow(color: .black.opacity(0.35), radius: 14)
                         .contextMenu {
                             if !tracks.isEmpty {
-                                Button("Play All") {
+                                Button {
                                     playAll()
+                                } label: {
+                                    Label("Play All", systemImage: "play.fill")
                                 }
-                                Button("Shuffle Play") {
+                                Button {
                                     shuffleAll()
+                                } label: {
+                                    Label("Shuffle Play", systemImage: "shuffle")
+                                }
+                                Divider()
+                                Button {
+                                    for track in tracks.reversed() {
+                                        playbackVM.playNext(track)
+                                    }
+                                } label: {
+                                    Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                                }
+                                Button {
+                                    for track in tracks {
+                                        playbackVM.enqueue(track)
+                                    }
+                                } label: {
+                                    Label("Add to Queue", systemImage: "text.append")
                                 }
                                 Divider()
                             }
@@ -265,6 +284,7 @@ struct ArtistDetailView: View {
                             AlbumTrackRow(
                                 track: item.track,
                                 isPlaying: playbackVM.currentTrack?.id == item.track.id && playbackVM.isPlaying,
+                                playbackVM: playbackVM,
                                 onPlayNext: { playbackVM.playNext(item.track) },
                                 onEnqueue: { playbackVM.enqueue(item.track) },
                                 allTracks: tracks,
@@ -286,9 +306,14 @@ struct ArtistDetailView: View {
                             .lineLimit(1)
                             .contentShape(Rectangle())
                             .contextMenu {
-                                if let firstPath = section.items.first?.track.filePath {
+                                if let firstTrack = section.items.first?.track {
                                     Button {
-                                        PlaybackViewModel.showInFinder(path: firstPath)
+                                        playbackVM.navigateToAlbum(for: firstTrack)
+                                    } label: {
+                                        Label("Go to Album", systemImage: "square.stack")
+                                    }
+                                    Button {
+                                        PlaybackViewModel.showInFinder(path: firstTrack.filePath)
                                     } label: {
                                         Label("Show in Finder", systemImage: "folder")
                                     }

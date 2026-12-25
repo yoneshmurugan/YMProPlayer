@@ -11,6 +11,7 @@ struct HierarchyItem: Identifiable, Equatable {
     let isDirectory: Bool
     let artworkPath: String?
     let trackId: Int64?
+    var track: TrackViewModel? = nil
 }
 
 struct HierarchyView: View {
@@ -325,6 +326,7 @@ struct HierarchyView: View {
                     if isDir || supportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) {
                         var artworkPath: String? = nil
                         var trackId: Int64? = nil
+                        var resolvedTrack: TrackViewModel? = nil
                         
                         if isDir {
                             // Find first track in this directory to use its artwork
@@ -335,6 +337,7 @@ struct HierarchyView: View {
                             if let track = await libraryVM.fetchTrack(byPath: fileURL.path) {
                                 artworkPath = track.albumArtworkPath
                                 trackId = track.id
+                                resolvedTrack = track
                             }
                         }
                         
@@ -344,7 +347,8 @@ struct HierarchyView: View {
                             name: isDir ? fileURL.lastPathComponent : fileURL.deletingPathExtension().lastPathComponent,
                             isDirectory: isDir,
                             artworkPath: artworkPath,
-                            trackId: trackId
+                            trackId: trackId,
+                            track: resolvedTrack
                         ))
                     }
                 }
@@ -439,54 +443,82 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
             }
             Divider()
 
-            if item.isDirectory {
-                Button("Play") {
-                    performPlay(shuffled: false)
-                }
-                Button("Shuffle Play") {
-                    performPlay(shuffled: true)
-                }
-                Button("Play Next") {
-                    performPlayNext()
-                }
-                Button("Add to Queue") {
-                    performAddToQueue()
-                }
-                Divider()
+            if activeItems.count == 1, !item.isDirectory, let resolvedTrack = item.track {
+                TrackAppleContextMenuItems(
+                    track: resolvedTrack,
+                    playbackVM: playbackVM,
+                    onPlayNext: { performPlayNext() },
+                    onEnqueue: { performAddToQueue() }
+                )
             } else {
-                Button("Play Next") {
-                    performPlayNext()
-                }
-                Button("Add to Queue") {
-                    performAddToQueue()
-                }
-                Divider()
-            }
-
-            Menu("Add to Playlist") {
-                Button("New Playlist…") {
-                    performAddToPlaylist(targetPlaylistId: nil)
-                }
-                if !regularPlaylists.isEmpty {
+                if item.isDirectory {
+                    Button {
+                        performPlay(shuffled: false)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    Button {
+                        performPlay(shuffled: true)
+                    } label: {
+                        Label("Shuffle Play", systemImage: "shuffle")
+                    }
+                    Button {
+                        performPlayNext()
+                    } label: {
+                        Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    Button {
+                        performAddToQueue()
+                    } label: {
+                        Label("Add to Queue", systemImage: "text.append")
+                    }
                     Divider()
-                    ForEach(regularPlaylists) { playlist in
-                        Button(playlist.name) {
-                            performAddToPlaylist(targetPlaylistId: playlist.id)
+                } else {
+                    Button {
+                        performPlayNext()
+                    } label: {
+                        Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    Button {
+                        performAddToQueue()
+                    } label: {
+                        Label("Add to Queue", systemImage: "text.append")
+                    }
+                    Divider()
+                }
+
+                Menu {
+                    Button {
+                        performAddToPlaylist(targetPlaylistId: nil)
+                    } label: {
+                        Label("New Playlist…", systemImage: "plus")
+                    }
+                    Divider()
+                    if regularPlaylists.isEmpty {
+                        Button("No Playlists") {}
+                            .disabled(true)
+                    } else {
+                        ForEach(regularPlaylists) { playlist in
+                            Button(playlist.name) {
+                                performAddToPlaylist(targetPlaylistId: playlist.id)
+                            }
                         }
                     }
+                } label: {
+                    Label("Add to Playlist", systemImage: "text.badge.plus")
                 }
-            }
 
-            Divider()
-            Button {
-                let paths = activeItems.map(\.url.path)
-                if paths.count == 1, let single = paths.first {
-                    PlaybackViewModel.showInFinder(path: single)
-                } else if !paths.isEmpty {
-                    PlaybackViewModel.showInFinder(paths: paths)
+                Divider()
+                Button {
+                    let paths = activeItems.map(\.url.path)
+                    if paths.count == 1, let single = paths.first {
+                        PlaybackViewModel.showInFinder(path: single)
+                    } else if !paths.isEmpty {
+                        PlaybackViewModel.showInFinder(paths: paths)
+                    }
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
                 }
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
             }
         }
     }
@@ -639,6 +671,7 @@ struct HierarchyGridItem: View, Equatable {
         lhs.item.name == rhs.item.name &&
         lhs.item.artworkPath == rhs.item.artworkPath &&
         lhs.item.trackId == rhs.item.trackId &&
+        lhs.item.track?.isFavorite == rhs.item.track?.isFavorite &&
         lhs.isSelected == rhs.isSelected &&
         lhs.selectedItemIds == rhs.selectedItemIds
     }
@@ -727,6 +760,7 @@ struct HierarchyListItem: View, Equatable {
         lhs.item.name == rhs.item.name &&
         lhs.item.artworkPath == rhs.item.artworkPath &&
         lhs.item.trackId == rhs.item.trackId &&
+        lhs.item.track?.isFavorite == rhs.item.track?.isFavorite &&
         lhs.isSelected == rhs.isSelected &&
         lhs.selectedItemIds == rhs.selectedItemIds
     }
