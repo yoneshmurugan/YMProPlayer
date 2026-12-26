@@ -124,11 +124,10 @@ struct SearchView: View {
                                         }
                                     }
                                     Divider()
-                                    Button {
-                                        LibraryFinderHelper.revealFirstTrack(forArtistId: artist.id)
-                                    } label: {
-                                        Label("Show in Finder", systemImage: "folder")
-                                    }
+                                    CloudTrackCollectionLocationMenuItems(
+                                        tracks: libraryVM.fetchTracks(for: artist),
+                                        playbackVM: playbackVM
+                                    )
                                 }
                             }
                         }
@@ -198,11 +197,10 @@ struct SearchView: View {
                                         playbackVM.playShuffled(tracks: tracks)
                                     }
                                     Divider()
-                                    Button {
-                                        LibraryFinderHelper.revealFirstTrack(forPlaylistId: playlist.id)
-                                    } label: {
-                                        Label("Show in Finder", systemImage: "folder")
-                                    }
+                                    AsyncCloudCollectionLocationMenuItems(
+                                        target: .playlist(id: playlist.id),
+                                        playbackVM: playbackVM
+                                    )
                                 }
                             }
                         }

@@ -41,6 +41,7 @@
 		4EE1EB5FB2BA7281DC24A393 /* CoreAudioHALEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB761222953D5B18C015723A /* CoreAudioHALEngine.swift */; };
 		4F8C6CEFC2DD907095CF960A /* libtag.dylib in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 320A6233F03E6DF222DF04AE /* libtag.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		5F77955916BBC4ACDC9184B0 /* NowPlayingBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E9C6B988AF723304392485D /* NowPlayingBar.swift */; };
+		61A8A178523801E68D5875C1 /* CloudAudioCacheManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF00417304140BAD7240E3FE /* CloudAudioCacheManager.swift */; };
 		62348325F91F84E97DB7DDE3 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 97388EE12AD1FCC05E82197A /* GRDB */; };
 		69B8C6685A4C47CF53E9F9F7 /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1C1F3B1F88EBB707D645916 /* SearchView.swift */; };
 		6A05A48FEFB2C5ADF063E4E6 /* BitPerfectTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C42535561A1F0C555F411B6F /* BitPerfectTests.swift */; };
@@ -56,11 +57,13 @@
 		81BBC814E279892E95AA4E92 /* MultichannelMediaProber.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C022B5386E7811AA098ABA2 /* MultichannelMediaProber.swift */; };
 		82BC225825EA4C40A63D1232 /* RemoteSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9ACDCC4D7CE692081345CA46 /* RemoteSecurity.swift */; };
 		8448E5736C348BA595920711 /* IntroVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21397CC6A241191D21385FF /* IntroVideoView.swift */; };
+		850212CC7AFF0ED7296A7D68 /* PCloudBrowserSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795249E0429A3A90955AC1C8 /* PCloudBrowserSheet.swift */; };
 		85B5B7586A41AE4025E6D2E3 /* ImageDownsampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46098959A179314291117FA0 /* ImageDownsampler.swift */; };
 		85B8A53CD1FBD61D62A5E007 /* AlbumDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2634A51A593E894A009B8331 /* AlbumDetailView.swift */; };
 		87BD4075CA483AFA68D24361 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BB7CD6C9C6F7521ED774C8E3 /* PrivacyInfo.xcprivacy */; };
 		87F8D15FD137E14FCF158020 /* PlaylistEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DF3D3D3A207FC447666D895 /* PlaylistEditorView.swift */; };
 		8A957E534CB8019481FD07A7 /* libogg.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 6ABFB748F04234C21DF93966 /* libogg.a */; };
+		8A9EAF747416D1FC5CD9EF53 /* PCloudIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94D951F9E5C1B1CC37E65A69 /* PCloudIntegrationTests.swift */; };
 		91CABF8DA11C6E061A9CF2FD /* SpatialMixerRenderer.mm in Sources */ = {isa = PBXBuildFile; fileRef = 40C385B6BC811FFFC1BD0FD2 /* SpatialMixerRenderer.mm */; };
 		93596C331F627F10F8115542 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = ACE7E146440363A519F7B858 /* AppIcon.icns */; };
 		93EDA4F6326E5D4AA5BC534D /* ArtistMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B87C07CAA6F9CAF4AF6E2895 /* ArtistMetadataTests.swift */; };
@@ -74,6 +77,11 @@
 		9FEB408991BBB7489A9BA73B /* YM Pro Widget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5524CB3D8EA4F5EB83DA2C8B /* YM Pro Widget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A0B863615B10970B9FB6884F /* UpdateAvailableSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4E1081EF5659B48CBA2302F /* UpdateAvailableSheetView.swift */; };
 		A5523A884DE02670C8AE4DE8 /* libtag.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 320A6233F03E6DF222DF04AE /* libtag.dylib */; };
+		A8E36FA4B1A867DFC063DAB4 /* PCloudModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 214F4130B7592D757E777CBF /* PCloudModels.swift */; };
+		F9C19E8722607AEEA35A1003 /* CloudProgressiveStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47EA80C3647CC014BFA458C6 /* CloudProgressiveStream.swift */; };
+		A7B766E086A3CFD2E15DF413 /* FLACStreamDecoderWorker.c in Sources */ = {isa = PBXBuildFile; fileRef = E62E0A4A6E7D3D3436CDA7C8 /* FLACStreamDecoderWorker.c */; };
+		2123216CE62C6A531029540F /* AVStreamDecoderWorker.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 604EE1E3EC3561125E6E5D3C /* AVStreamDecoderWorker.cpp */; };
+		0E19FADA4189D8E8041C5F78 /* CloudStreamingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2EC42476957B34C97CB20DC /* CloudStreamingTests.swift */; };
 		AC86EFC4E1931000BE362C17 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DDD5905DF014AA057EC3450 /* HomeView.swift */; };
 		AD623BBC83AA7B2546D28F08 /* EQDSPTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E7A32E2BC5D8771F134D60 /* EQDSPTests.swift */; };
 		B09A6555914A741009283E0A /* RemoteSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 803E681E3C7820B9B69B1776 /* RemoteSettingsView.swift */; };
@@ -102,6 +110,7 @@
 		FA97C68BC7F557B058F65908 /* TrackDropPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 503F13397235E56B1010E82C /* TrackDropPayload.swift */; };
 		FAE5B7859DD413B1BA2C2047 /* AudioDeviceRenderCallback.c in Sources */ = {isa = PBXBuildFile; fileRef = 3722A4A0A782BCD0263B7255 /* AudioDeviceRenderCallback.c */; };
 		FC4C03C60BCF65445212B5CC /* V233FeatureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9FBFB8E6477B55DD04CA281 /* V233FeatureTests.swift */; };
+		FFA52EDB51F3B754981D0E40 /* PCloudAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAD9CF4216BDCEB7103FA2EE /* PCloudAPIClient.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -153,6 +162,13 @@
 		18EA526B232720C482FAE9E6 /* QueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueView.swift; sourceTree = "<group>"; };
 		19336B470E0B0A5C2301A125 /* MiniPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPlayerView.swift; sourceTree = "<group>"; };
 		1D8F97038CDBBED48FDCED8D /* DetailContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailContentView.swift; sourceTree = "<group>"; };
+		214F4130B7592D757E777CBF /* PCloudModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PCloudModels.swift; sourceTree = "<group>"; };
+		47EA80C3647CC014BFA458C6 /* CloudProgressiveStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudProgressiveStream.swift; sourceTree = "<group>"; };
+		9E9FA1829B99BCAB4D406B0D /* FLACStreamDecoderWorker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FLACStreamDecoderWorker.h; sourceTree = "<group>"; };
+		E62E0A4A6E7D3D3436CDA7C8 /* FLACStreamDecoderWorker.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = FLACStreamDecoderWorker.c; sourceTree = "<group>"; };
+		E03848E9DC0F9A920630FAB5 /* AVStreamDecoderWorker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AVStreamDecoderWorker.h; sourceTree = "<group>"; };
+		604EE1E3EC3561125E6E5D3C /* AVStreamDecoderWorker.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = AVStreamDecoderWorker.cpp; sourceTree = "<group>"; };
+		A2EC42476957B34C97CB20DC /* CloudStreamingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudStreamingTests.swift; sourceTree = "<group>"; };
 		2182811DF3722A727F88140C /* FullScreenPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FullScreenPlayerView.swift; sourceTree = "<group>"; };
 		222B17DC91F1C864A2D9400C /* SpatialDownmix.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SpatialDownmix.h; sourceTree = "<group>"; };
 		2634A51A593E894A009B8331 /* AlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumDetailView.swift; sourceTree = "<group>"; };
@@ -197,12 +213,14 @@
 		6BC5A693C12D7761CD429DE9 /* AVDecoderWorker.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = AVDecoderWorker.cpp; sourceTree = "<group>"; };
 		6DDD5905DF014AA057EC3450 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		6E9C6B988AF723304392485D /* NowPlayingBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingBar.swift; sourceTree = "<group>"; };
+		795249E0429A3A90955AC1C8 /* PCloudBrowserSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PCloudBrowserSheet.swift; sourceTree = "<group>"; };
 		7B20E16CB3F05323B168DD0B /* PlaybackDefaultsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackDefaultsTests.swift; sourceTree = "<group>"; };
 		7DF3D3D3A207FC447666D895 /* PlaylistEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistEditorView.swift; sourceTree = "<group>"; };
 		803E681E3C7820B9B69B1776 /* RemoteSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSettingsView.swift; sourceTree = "<group>"; };
 		889A84984E77A80E81F2422E /* hires.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = hires.png; sourceTree = "<group>"; };
 		8D39838763B23A52624A3CD6 /* GRDB */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GRDB; path = GRDB; sourceTree = SOURCE_ROOT; };
 		8F3E50104F36E2CB20A88A2F /* AppStoreUpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreUpdateChecker.swift; sourceTree = "<group>"; };
+		94D951F9E5C1B1CC37E65A69 /* PCloudIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PCloudIntegrationTests.swift; sourceTree = "<group>"; };
 		95FF3F876640DC2BF732FC55 /* TipJarManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipJarManager.swift; sourceTree = "<group>"; };
 		98B66BF0357FFF6E6B9B3B47 /* MetadataBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MetadataBridge.h; sourceTree = "<group>"; };
 		98DFBFC3C94E7FDFF00E2FEC /* SmartPlaylistEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartPlaylistEditorSheet.swift; sourceTree = "<group>"; };
@@ -231,6 +249,7 @@
 		C6900AE19889CD258E1A8B7A /* ArtistMetadataService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtistMetadataService.swift; sourceTree = "<group>"; };
 		C9E253DD5EF5D3481CB96115 /* PlaylistsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistsView.swift; sourceTree = "<group>"; };
 		CCA1CAAC4E0D70DD2B68EF21 /* SpatialOutputAU.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialOutputAU.swift; sourceTree = "<group>"; };
+		CF00417304140BAD7240E3FE /* CloudAudioCacheManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudAudioCacheManager.swift; sourceTree = "<group>"; };
 		CFF12EFCFC6654247B60FC43 /* MultichannelDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultichannelDecoder.swift; sourceTree = "<group>"; };
 		D3E7A32E2BC5D8771F134D60 /* EQDSPTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EQDSPTests.swift; sourceTree = "<group>"; };
 		D41E31BEF9A9A45DB610B707 /* PlaylistPortabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistPortabilityTests.swift; sourceTree = "<group>"; };
@@ -251,6 +270,7 @@
 		F72547001BD4F80F0E247DB9 /* RemoteProtocolModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteProtocolModels.swift; sourceTree = "<group>"; };
 		F8C89228F599E4B4D2B9D45B /* AudioEngineContext.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AudioEngineContext.h; sourceTree = "<group>"; };
 		F915F2A5591244102FFE97B4 /* AVDecoderWorker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AVDecoderWorker.h; sourceTree = "<group>"; };
+		FAD9CF4216BDCEB7103FA2EE /* PCloudAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PCloudAPIClient.swift; sourceTree = "<group>"; };
 		FC159B0D04F0FA48B6A1B1D8 /* RemoteControlServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControlServer.swift; sourceTree = "<group>"; };
 		FD33D4A46D47A41B630AABBF /* YM ProTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "YM ProTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 		FD467466CEE60619EE2EE55E /* ytsplayer-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "ytsplayer-Bridging-Header.h"; sourceTree = "<group>"; };
@@ -291,6 +311,8 @@
 				D3E7A32E2BC5D8771F134D60 /* EQDSPTests.swift */,
 				63E3331ACED203588D748846 /* FolderRecursionTests.swift */,
 				EA8F3C9FE39FD4B9CDA88BBA /* LibraryScannerTests.swift */,
+				94D951F9E5C1B1CC37E65A69 /* PCloudIntegrationTests.swift */,
+				A2EC42476957B34C97CB20DC /* CloudStreamingTests.swift */,
 				7B20E16CB3F05323B168DD0B /* PlaybackDefaultsTests.swift */,
 				D41E31BEF9A9A45DB610B707 /* PlaylistPortabilityTests.swift */,
 				AC1CFD76C773FBD3033A4736 /* RemoteControlTests.swift */,
@@ -326,6 +348,17 @@
 				9ACDCC4D7CE692081345CA46 /* RemoteSecurity.swift */,
 			);
 			path = Remote;
+			sourceTree = "<group>";
+		};
+		305B5C5030F4959AD91DD05E /* Cloud */ = {
+			isa = PBXGroup;
+			children = (
+				CF00417304140BAD7240E3FE /* CloudAudioCacheManager.swift */,
+				FAD9CF4216BDCEB7103FA2EE /* PCloudAPIClient.swift */,
+				214F4130B7592D757E777CBF /* PCloudModels.swift */,
+				47EA80C3647CC014BFA458C6 /* CloudProgressiveStream.swift */,
+			);
+			path = Cloud;
 			sourceTree = "<group>";
 		};
 		3407E8E817391BAB968E24C9 /* Products */ = {
@@ -447,6 +480,7 @@
 				19336B470E0B0A5C2301A125 /* MiniPlayerView.swift */,
 				6E9C6B988AF723304392485D /* NowPlayingBar.swift */,
 				5A7181C26579F2D13DA3DCF2 /* NowPlayingInspectorView.swift */,
+				795249E0429A3A90955AC1C8 /* PCloudBrowserSheet.swift */,
 				7DF3D3D3A207FC447666D895 /* PlaylistEditorView.swift */,
 				C9E253DD5EF5D3481CB96115 /* PlaylistsView.swift */,
 				18EA526B232720C482FAE9E6 /* QueueView.swift */,
@@ -473,6 +507,7 @@
 				A965E926564E6F5FAB9150CC /* ytsplayer.entitlements */,
 				8E6E9C91EC67720DCC6FA337 /* App */,
 				D98451B41A96623AFC6C9D16 /* Assets */,
+				305B5C5030F4959AD91DD05E /* Cloud */,
 				859258C176BD4B6DD2EB95BA /* Database */,
 				A4F58E83AF1328822AE81BBE /* Dependencies */,
 				E5F8D4185195600FBFC2EB9D /* Engine */,
@@ -507,6 +542,10 @@
 				6BC5A693C12D7761CD429DE9 /* AVDecoderWorker.cpp */,
 				F915F2A5591244102FFE97B4 /* AVDecoderWorker.h */,
 				3B31E615833331A8DB981C7D /* FLACDecoderWorker.c */,
+				9E9FA1829B99BCAB4D406B0D /* FLACStreamDecoderWorker.h */,
+				E62E0A4A6E7D3D3436CDA7C8 /* FLACStreamDecoderWorker.c */,
+				E03848E9DC0F9A920630FAB5 /* AVStreamDecoderWorker.h */,
+				604EE1E3EC3561125E6E5D3C /* AVStreamDecoderWorker.cpp */,
 				9DDC3F8ECDD606A9826A8DC6 /* FLACDecoderWorker.h */,
 				B46250EB79915341078F2B2E /* LockFreeRingBuffer.h */,
 				5B80D908EC8C1C8AB5AFC551 /* MetadataBridge.cpp */,
@@ -724,6 +763,7 @@
 				28967B7D14764A14AE67D762 /* ArtistMetadataService.swift in Sources */,
 				19CA03B0CC5F2AC838430372 /* ArtistsView.swift in Sources */,
 				FAE5B7859DD413B1BA2C2047 /* AudioDeviceRenderCallback.c in Sources */,
+				61A8A178523801E68D5875C1 /* CloudAudioCacheManager.swift in Sources */,
 				766D8BE2A95CDE7B666FD24F /* ContentView.swift in Sources */,
 				4EE1EB5FB2BA7281DC24A393 /* CoreAudioHALEngine.swift in Sources */,
 				702A204AB309721A728CC23E /* DetailContentView.swift in Sources */,
@@ -750,6 +790,12 @@
 				5F77955916BBC4ACDC9184B0 /* NowPlayingBar.swift in Sources */,
 				2FA997D76EF11BD39A674F98 /* NowPlayingInspectorView.swift in Sources */,
 				DD4F85638C2AE9C277D2F832 /* OutputEQProfileStore.swift in Sources */,
+				FFA52EDB51F3B754981D0E40 /* PCloudAPIClient.swift in Sources */,
+				850212CC7AFF0ED7296A7D68 /* PCloudBrowserSheet.swift in Sources */,
+				A8E36FA4B1A867DFC063DAB4 /* PCloudModels.swift in Sources */,
+				F9C19E8722607AEEA35A1003 /* CloudProgressiveStream.swift in Sources */,
+				A7B766E086A3CFD2E15DF413 /* FLACStreamDecoderWorker.c in Sources */,
+				2123216CE62C6A531029540F /* AVStreamDecoderWorker.cpp in Sources */,
 				00810469676C045B440BDDC6 /* PlaybackViewModel.swift in Sources */,
 				87F8D15FD137E14FCF158020 /* PlaylistEditorView.swift in Sources */,
 				41E1C60B065B899C958FCE4E /* PlaylistManager.swift in Sources */,
@@ -791,6 +837,8 @@
 				AD623BBC83AA7B2546D28F08 /* EQDSPTests.swift in Sources */,
 				33E46E3158545ED78BE64C46 /* FolderRecursionTests.swift in Sources */,
 				E7EE0317914534F684D8C819 /* LibraryScannerTests.swift in Sources */,
+				8A9EAF747416D1FC5CD9EF53 /* PCloudIntegrationTests.swift in Sources */,
+				0E19FADA4189D8E8041C5F78 /* CloudStreamingTests.swift in Sources */,
 				0AE622E0B88025B3417B4069 /* PlaybackDefaultsTests.swift in Sources */,
 				0ABBD1F1D4871550AB97AEB5 /* PlaylistPortabilityTests.swift in Sources */,
 				F03724702360695C4B2984F6 /* RemoteControlTests.swift in Sources */,
@@ -890,7 +938,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -901,7 +949,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yonesh.ympro.mac.widget;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 5;
@@ -919,7 +967,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				ENABLE_APP_SANDBOX = YES;
@@ -936,6 +984,7 @@
 					ytsplayer/Engine,
 				);
 				INFOPLIST_FILE = ytsplayer/App/Info.plist;
+				PCLOUD_CLIENT_ID = I70155k7F75;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -945,7 +994,7 @@
 					ytsplayer/Dependencies,
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-I/opt/homebrew/include",
@@ -1030,7 +1079,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = (
@@ -1043,7 +1092,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ytsplayer.YMProTests;
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DIRECT_DISTRIBUTION";
@@ -1061,7 +1110,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1072,7 +1121,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yonesh.ympro.mac.widget;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 5;
@@ -1146,7 +1195,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				ENABLE_APP_SANDBOX = YES;
@@ -1163,6 +1212,7 @@
 					ytsplayer/Engine,
 				);
 				INFOPLIST_FILE = ytsplayer/App/Info.plist;
+				PCLOUD_CLIENT_ID = I70155k7F75;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -1172,7 +1222,7 @@
 					ytsplayer/Dependencies,
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-I/opt/homebrew/include",
@@ -1193,7 +1243,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = (
@@ -1206,7 +1256,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ytsplayer.YMProTests;
 				SDKROOT = macosx;
 				SWIFT_OBJC_BRIDGING_HEADER = "ytsplayer/App/ytsplayer-Bridging-Header.h";
@@ -1223,7 +1273,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -1234,7 +1284,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yonesh.ympro.mac.widget;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 5;
@@ -1252,7 +1302,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				ENABLE_APP_SANDBOX = YES;
@@ -1269,6 +1319,7 @@
 					ytsplayer/Engine,
 				);
 				INFOPLIST_FILE = ytsplayer/App/Info.plist;
+				PCLOUD_CLIENT_ID = I70155k7F75;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -1278,7 +1329,7 @@
 					ytsplayer/Dependencies,
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-I/opt/homebrew/include",
@@ -1299,7 +1350,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = 7C4RH6695J;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = (
@@ -1312,7 +1363,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ytsplayer.YMProTests;
 				SDKROOT = macosx;
 				SWIFT_OBJC_BRIDGING_HEADER = "ytsplayer/App/ytsplayer-Bridging-Header.h";

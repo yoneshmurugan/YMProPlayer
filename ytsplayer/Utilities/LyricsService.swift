@@ -43,15 +43,17 @@ actor LyricsService {
             throw LyricsError.notFound
         }
         
-        // 1. Embed into FLAC file via TagLib
-        let success = track.filePath.withCString { pathC in
-            cleanLyrics.withCString { lyricsC in
-                EmbedLyricsToFLAC(pathC, lyricsC)
+        // 1. Embed into local FLAC file via TagLib (skip POSIX writes for virtual cloud URIs)
+        if !track.isCloudTrack && !CloudMediaURI.isCloudURI(track.filePath) {
+            let success = track.filePath.withCString { pathC in
+                cleanLyrics.withCString { lyricsC in
+                    EmbedLyricsToFLAC(pathC, lyricsC)
+                }
             }
-        }
-        
-        guard success else {
-            throw LyricsError.writeFailed
+            
+            guard success else {
+                throw LyricsError.writeFailed
+            }
         }
         
         // 2. Update the SQLite Database

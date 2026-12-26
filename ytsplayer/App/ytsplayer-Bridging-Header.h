@@ -18,9 +18,11 @@
 
 // ── FLAC Decoder Worker (C linkage) ───────────────────────────────────────
 #include "FLACDecoderWorker.h"
+#include "FLACStreamDecoderWorker.h"
 
 // ── AV Decoder Worker (C linkage) ─────────────────────────────────────────
 #include "AVDecoderWorker.h"
+#include "AVStreamDecoderWorker.h"
 
 // ── TagLib Metadata Bridge (C linkage from C++ impl) ──────────────────────
 #include "MetadataBridge.h"

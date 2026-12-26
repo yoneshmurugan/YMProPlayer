@@ -221,6 +221,9 @@ final class CoreAudioHALEngine {
 
     private var decoderWorker: OpaquePointer?
     private var avDecoderWorker: OpaquePointer?
+    private var flacStreamWorker: OpaquePointer?
+    private var avStreamWorker: OpaquePointer?
+    private var streamCancelHandler: (() -> Void)?
 
     // Ring buffer: 4_194_304 frames = power-of-two, ~95s at 44.1kHz
     private let ringBufferCapacity: Int = 4_194_304
@@ -977,6 +980,11 @@ final class CoreAudioHALEngine {
     // MARK: - Track Loading
 
     private func cleanupDecoders() {
+        // Cancel backing HTTP stream FIRST so any blocked C decoder callback returns immediately.
+        let cancel = streamCancelHandler
+        streamCancelHandler = nil
+        cancel?()
+
         if let w = decoderWorker {
             FLACDecoder_Stop(w)
             FLACDecoder_Destroy(w)
@@ -986,6 +994,16 @@ final class CoreAudioHALEngine {
             AVDecoder_Stop(w)
             AVDecoder_Destroy(w)
             avDecoderWorker = nil
+        }
+        if let w = flacStreamWorker {
+            FLACStreamDecoder_Stop(w)
+            FLACStreamDecoder_Destroy(w)
+            flacStreamWorker = nil
+        }
+        if let w = avStreamWorker {
+            AVStreamDecoder_Stop(w)
+            AVStreamDecoder_Destroy(w)
+            avStreamWorker = nil
         }
     }
 
@@ -1051,6 +1069,115 @@ final class CoreAudioHALEngine {
         } else {
             avDecoderWorker = worker
         }
+
+        return await configureHardwareAndStartWorker(
+            myGeneration: myGeneration,
+            expectedSampleRate: expectedSampleRate
+        )
+    }
+
+    /// Loads a progressive HTTP Range stream into CoreAudio HAL without downloading the entire file first.
+    /// Playback begins as soon as ~0.5s of audio is decoded while chunks continue downloading in the background.
+    func loadStreamingTrack(
+        fileExtension: String,
+        totalLength: UInt64,
+        expectedSampleRate: Double,
+        readContext: UnsafeMutableRawPointer,
+        readCallback: CloudStreamReadCallback,
+        cancelCallback: (() -> Void)? = nil
+    ) async -> Bool {
+        loadGeneration &+= 1
+        let myGeneration = loadGeneration
+        isLoadingTrack = true
+        defer {
+            if myGeneration == loadGeneration {
+                isLoadingTrack = false
+            }
+        }
+        lastLoadError = nil
+
+        if currentDeviceID == kAudioObjectUnknown {
+            currentDeviceID = discoverDefaultOutputDevice()
+        }
+        guard currentDeviceID != kAudioObjectUnknown,
+              isValidOutputDevice(currentDeviceID),
+              isDeviceAlive(currentDeviceID) else {
+            lastLoadError = "No valid audio output device available."
+            return false
+        }
+
+        stopPlayback()
+        cleanupDecoders()
+
+        RingBuffer_Reset(context.pointee.ringBuffer)
+        AEC_ResetPlayback(context)
+        context.pointee.downsampleRatio = 1
+        context.pointee.sampleRate = 0
+        context.pointee.bitDepth = 0
+
+        let ext = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isFLAC = (ext == "flac")
+        let typeHint = Self.audioFileTypeHint(for: ext)
+
+        self.streamCancelHandler = cancelCallback
+
+        let workerResult = await Task.detached(priority: .userInitiated) { () -> OpaquePointer? in
+            if isFLAC {
+                return FLACStreamDecoder_Create(totalLength, readCallback, readContext, self.context)
+            } else {
+                return AVStreamDecoder_Create(totalLength, typeHint, readCallback, readContext, self.context)
+            }
+        }.value
+
+        guard let worker = workerResult else {
+            if myGeneration == loadGeneration {
+                streamCancelHandler = nil
+            }
+            NSLog("[ytsplayer] Streaming decoder creation failed for extension: .\(ext)")
+            lastLoadError = "Failed to initialize audio stream decoder."
+            return false
+        }
+
+        if Task.isCancelled || myGeneration != loadGeneration {
+            if myGeneration == loadGeneration {
+                streamCancelHandler = nil
+            }
+            if isFLAC {
+                FLACStreamDecoder_Destroy(worker)
+            } else {
+                AVStreamDecoder_Destroy(worker)
+            }
+            return false
+        }
+
+        if isFLAC {
+            flacStreamWorker = worker
+        } else {
+            avStreamWorker = worker
+        }
+
+        return await configureHardwareAndStartWorker(
+            myGeneration: myGeneration,
+            expectedSampleRate: expectedSampleRate
+        )
+    }
+
+    private static func audioFileTypeHint(for ext: String) -> UInt32 {
+        switch ext.lowercased() {
+        case "m4a", "mp4", "alac", "m4b": return kAudioFileM4AType
+        case "mp3":                       return kAudioFileMP3Type
+        case "wav", "wave":               return kAudioFileWAVEType
+        case "aac":                       return kAudioFileAAC_ADTSType
+        case "aif", "aiff":               return kAudioFileAIFFType
+        case "caf":                       return kAudioFileCAFType
+        default:                          return 0
+        }
+    }
+
+    private func configureHardwareAndStartWorker(
+        myGeneration: UInt64,
+        expectedSampleRate: Double
+    ) async -> Bool {
 
         let userHogEnabled = UserDefaults.standard.bool(forKey: "hogModeEnabled")
         let allowDownsampling = UserDefaults.standard.bool(forKey: "allowDownsampling")
@@ -1324,6 +1451,10 @@ final class CoreAudioHALEngine {
             FLACDecoder_Start(w)
         } else if let w = avDecoderWorker {
             AVDecoder_Start(w)
+        } else if let w = flacStreamWorker {
+            FLACStreamDecoder_Start(w)
+        } else if let w = avStreamWorker {
+            AVStreamDecoder_Start(w)
         }
         return true
     }
@@ -1352,6 +1483,12 @@ final class CoreAudioHALEngine {
             AEC_SetCurrentFrame(context, frame)
         } else if let w = avDecoderWorker {
             _ = AVDecoder_Seek(w, sourceFrame)
+            AEC_SetCurrentFrame(context, frame)
+        } else if let w = flacStreamWorker {
+            _ = FLACStreamDecoder_Seek(w, sourceFrame)
+            AEC_SetCurrentFrame(context, frame)
+        } else if let w = avStreamWorker {
+            _ = AVStreamDecoder_Seek(w, sourceFrame)
             AEC_SetCurrentFrame(context, frame)
         }
     }

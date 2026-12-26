@@ -65,6 +65,7 @@ struct QueueItem: Identifiable, Equatable {
 @MainActor
 final class PlaybackProgressState: ObservableObject {
     @Published var playbackProgress: Double = 0.0
+    @Published var bufferProgress: Double   = 1.0
     @Published var currentTimeString: String = "0:00"
     @Published var totalTimeString: String   = "0:00"
 }
@@ -87,6 +88,10 @@ final class PlaybackViewModel: ObservableObject {
         get { progressState.totalTimeString }
         set { progressState.totalTimeString = newValue }
     }
+    var bufferProgress: Double {
+        get { progressState.bufferProgress }
+        set { progressState.bufferProgress = newValue }
+    }
     @Published var currentSampleRate: Int   = 0
     @Published var currentBitDepth: Int     = 0
     @Published var currentTrack: TrackViewModel? {
@@ -94,6 +99,7 @@ final class PlaybackViewModel: ObservableObject {
             if currentTrack?.filePath != oldValue?.filePath {
                 waveformTask?.cancel()
                 waveformTask = nil
+                pendingWaveformPath = nil
                 if cachedWaveformPath != currentTrack?.filePath {
                     cachedWaveformPath = nil
                     cachedWaveformNormalizedPeaks = []
@@ -721,7 +727,11 @@ final class PlaybackViewModel: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
     private var isLoadingTrack: Bool = false
+    private var pendingAutoPlayAfterLoad: Bool = true
+    private var loadedEngineTrackPath: String?
+    private var activeCloudStream: CloudProgressiveStream?
     private var cachedWaveformPath: String?
+    private var pendingWaveformPath: String?
     private var cachedWaveformNormalizedPeaks: [Float] = []
     private var waveformPeakCache: [String: [Float]] = [:]
     private var waveformCacheOrder: [String] = []
@@ -729,6 +739,7 @@ final class PlaybackViewModel: ObservableObject {
     private var remoteSleepAssertionID: IOPMAssertionID?
 
     deinit {
+        activeCloudStream?.cancel()
         waveformTask?.cancel()
         if let assertionID = remoteSleepAssertionID {
             IOPMAssertionRelease(assertionID)
@@ -924,11 +935,37 @@ final class PlaybackViewModel: ObservableObject {
         pasteboard.setString(text, forType: .string)
     }
 
-    // MARK: - Finder Helpers
+    // MARK: - Finder & Cloud Helpers
+
+    enum CloudTagSyncError: LocalizedError, Sendable {
+        case notCloudTrack
+        case missingCloudMetadata
+        case sourceNotFound
+        case readOnlyShareLink
+        case tagUpdateFailed
+        case databaseUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .notCloudTrack:
+                return "This track is not a cloud track."
+            case .missingCloudMetadata:
+                return "Missing cloud source or file identifier for this track."
+            case .sourceNotFound:
+                return "Cloud source configuration could not be found."
+            case .readOnlyShareLink:
+                return "Public Share Link tracks are read-only on pCloud."
+            case .tagUpdateFailed:
+                return "Failed to write updated tags to the temporary audio file."
+            case .databaseUnavailable:
+                return "Library database is unavailable."
+            }
+        }
+    }
 
     static func showInFinder(path: String) {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !CloudMediaURI.isCloudURI(trimmed) else { return }
         let fm = FileManager.default
         let fileURL = URL(fileURLWithPath: trimmed)
         if fm.fileExists(atPath: fileURL.path) {
@@ -948,7 +985,7 @@ final class PlaybackViewModel: ObservableObject {
         var firstNonEmpty: String?
         for rawPath in paths {
             let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+            guard !trimmed.isEmpty, !CloudMediaURI.isCloudURI(trimmed) else { continue }
             if firstNonEmpty == nil { firstNonEmpty = trimmed }
             guard seen.insert(trimmed).inserted else { continue }
             if fm.fileExists(atPath: trimmed) {
@@ -960,6 +997,206 @@ final class PlaybackViewModel: ObservableObject {
         } else if let fallback = firstNonEmpty {
             showInFinder(path: fallback)
         }
+    }
+
+    func openInPCloudWeb(for track: TrackViewModel) {
+        guard let sourceId = Self.resolvedCloudSourceId(for: track),
+              let source = try? db?.fetchCloudSource(id: sourceId) else {
+            return
+        }
+        let targetURL: URL?
+        switch source.providerKind {
+        case .pcloudPubLink:
+            targetURL = PCloudAPIClient.webPubLinkURL(
+                targetOrCode: source.rootIdentifier,
+                apiHost: source.apiHost
+            )
+        case .pcloudOAuth:
+            targetURL = PCloudAPIClient.webFolderURL(
+                apiHost: source.apiHost,
+                folderId: source.rootIdentifier
+            )
+        case nil:
+            targetURL = nil
+        }
+        if let targetURL {
+            NSWorkspace.shared.open(targetURL)
+        }
+    }
+
+    func cachedCloudAudioURL(for track: TrackViewModel) -> URL? {
+        guard track.isCloudTrack,
+              let resolved = Self.resolveCloudIdentifiers(for: track, db: db) else {
+            return nil
+        }
+        let cacheKey = Self.cloudCacheKey(sourceId: resolved.sourceId, fileId: resolved.fileId)
+        let ext = (track.filePath as NSString).pathExtension
+        return CloudAudioCacheManager.shared.cachedFileURLIfPresent(
+            cacheKey: cacheKey,
+            expectedSize: resolved.expectedSize,
+            fileExtension: ext
+        )
+    }
+
+    func revealCloudCacheOrWeb(for track: TrackViewModel) {
+        if let cachedURL = cachedCloudAudioURL(for: track) {
+            NSWorkspace.shared.activateFileViewerSelecting([cachedURL])
+        } else {
+            openInPCloudWeb(for: track)
+        }
+    }
+
+    func copyCloudURI(for track: TrackViewModel) {
+        let uri = track.filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uri.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(uri, forType: .string)
+    }
+
+    func canSyncTagsToPCloud(for track: TrackViewModel) -> Bool {
+        guard let sourceId = track.cloudSourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sourceId.isEmpty,
+              let source = try? db?.fetchCloudSource(id: sourceId) else {
+            return false
+        }
+        return source.providerKind == .pcloudOAuth
+    }
+
+    func syncTrackTagsToPCloud(
+        track: TrackViewModel,
+        localTagUpdater: @escaping @Sendable (String) -> Bool
+    ) async throws {
+        guard track.isCloudTrack else {
+            throw CloudTagSyncError.notCloudTrack
+        }
+        guard let dbPool = self.db else {
+            throw CloudTagSyncError.databaseUnavailable
+        }
+
+        let resolvedInfo: (source: CloudSourceRecord, fileId: String, expectedSize: Int64?) = try await Task.detached(priority: .userInitiated) {
+            guard let identifiers = Self.resolveCloudIdentifiers(for: track, db: dbPool) else {
+                throw CloudTagSyncError.missingCloudMetadata
+            }
+            guard let source = try dbPool.fetchCloudSource(id: identifiers.sourceId) else {
+                throw CloudTagSyncError.sourceNotFound
+            }
+            guard source.providerKind == .pcloudOAuth else {
+                throw CloudTagSyncError.readOnlyShareLink
+            }
+            return (source: source, fileId: identifiers.fileId, expectedSize: identifiers.expectedSize)
+        }.value
+
+        let source = resolvedInfo.source
+        let fileId = resolvedInfo.fileId
+
+        let creds: PCloudAccountCredentials?
+        if let accountId = source.accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !accountId.isEmpty {
+            creds = try PCloudTokenStore.shared.loadCredentials(userId: accountId)
+        } else {
+            creds = try PCloudTokenStore.shared.loadActiveCredentials()
+        }
+        guard let creds else {
+            throw PCloudAPIError.invalidToken
+        }
+
+        let trimmedSourceHost = source.apiHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiHost = trimmedSourceHost.isEmpty ? creds.apiHost : trimmedSourceHost
+        let cacheKey = Self.cloudCacheKey(sourceId: source.id, fileId: fileId)
+        let fileExtension = (track.filePath as NSString).pathExtension
+
+        let cachedSourceURL = try await CloudAudioCacheManager.shared.resolveOrDownload(
+            cacheKey: cacheKey,
+            expectedSize: resolvedInfo.expectedSize,
+            fileExtension: fileExtension,
+            urlResolver: Self.makeCloudDownloadURLResolver(source: source, fileId: fileId)
+        )
+
+        let rawFilename = (track.filePath as NSString).lastPathComponent
+        let defaultFilename = fileExtension.isEmpty ? "audio" : "audio.\(fileExtension)"
+        let initialFilename = rawFilename.isEmpty ? defaultFilename : rawFilename
+
+        let tempDirectoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pcloud_tag_sync_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempDirectoryURL)
+        }
+
+        let tempFileURL = tempDirectoryURL.appendingPathComponent(initialFilename, isDirectory: false)
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            try fm.createDirectory(at: tempDirectoryURL, withIntermediateDirectories: true)
+            try fm.copyItem(at: cachedSourceURL, to: tempFileURL)
+            guard localTagUpdater(tempFileURL.path) else {
+                throw CloudTagSyncError.tagUpdateFailed
+            }
+        }.value
+
+        let parsedRelPath = CloudMediaURI.parse(track.filePath)?.relativePath ?? ""
+        let hasSubfolder = parsedRelPath.contains("/")
+        var targetFolderId = source.rootIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        var remoteFilename = initialFilename
+
+        if hasSubfolder || targetFolderId.hasPrefix("/") || targetFolderId.isEmpty {
+            let listed = try await PCloudAPIClient.shared.listFolder(
+                apiHost: apiHost,
+                accessToken: creds.accessToken,
+                folderId: targetFolderId.isEmpty ? "0" : targetFolderId,
+                recursive: true
+            )
+            if let match = listed.entries.first(where: { !$0.isFolder && $0.fileId == fileId }) {
+                if let parentFolder = match.folderId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !parentFolder.isEmpty {
+                    targetFolderId = parentFolder
+                }
+                if !match.name.isEmpty {
+                    remoteFilename = match.name
+                }
+            } else if hasSubfolder {
+                throw PCloudAPIError.linkNotFound
+            }
+        }
+        if targetFolderId.isEmpty {
+            targetFolderId = "0"
+        }
+
+        let uploadedEntry = try await PCloudAPIClient.shared.uploadFileOverwrite(
+            apiHost: apiHost,
+            accessToken: creds.accessToken,
+            folderId: targetFolderId,
+            filename: remoteFilename,
+            localFileURL: tempFileURL
+        )
+
+        let localUpdatedSize = (try? FileManager.default.attributesOfItem(atPath: tempFileURL.path)[.size] as? NSNumber)?.int64Value
+        let finalFileSize = uploadedEntry.size > 0 ? uploadedEntry.size : localUpdatedSize
+
+        let updatedTrack: TrackViewModel? = try await Task.detached(priority: .userInitiated) {
+            Self.replaceCachedAudioFile(
+                from: tempFileURL,
+                cacheKey: cacheKey,
+                fileExtension: fileExtension
+            )
+
+            if track.id > 0 {
+                try dbPool.updateTrackCloudMetadata(
+                    trackId: track.id,
+                    fileSize: finalFileSize,
+                    cloudHash: uploadedEntry.hash,
+                    modifiedAt: uploadedEntry.modifiedAt
+                )
+                return try dbPool.fetchTrack(byId: track.id)
+            } else if !track.filePath.isEmpty {
+                return try dbPool.fetchTrack(byPath: track.filePath)
+            }
+            return nil
+        }.value
+
+        if let updatedTrack {
+            refreshTrackReferencesInMemory(updatedTrack)
+        }
+        NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
     }
 
     // MARK: - Transport
@@ -1051,8 +1288,13 @@ final class PlaybackViewModel: ObservableObject {
         enqueuedGaplessItemId = nil
         nativeGaplessEnqueuedPath = nil
         pauseActiveEngineSilently()
+        activeCloudStream?.cancel()
+        currentTrack = track
+        loadedEngineTrackPath = nil
+        pendingAutoPlayAfterLoad = true
         isPlaying = false
         isBuffering = true
+        bufferProgress = track.isCloudTrack ? 0.0 : 1.0
         isLoadingTrack = true
         resetProgressUI(for: track)
         loadGeneration &+= 1
@@ -1087,11 +1329,19 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func isGaplessEligible(currentPath: String, nextTrack: TrackViewModel) -> Bool {
-        Self.isFLACFile(currentPath)
-            && Self.isFLACFile(nextTrack.filePath)
-            && nextTrack.channels <= 2
-            && currentSampleRate > 0
-            && nextTrack.sampleRate == currentSampleRate
+        guard Self.isFLACFile(currentPath),
+              Self.isFLACFile(nextTrack.filePath),
+              nextTrack.channels <= 2,
+              currentSampleRate > 0,
+              nextTrack.sampleRate == currentSampleRate else {
+            return false
+        }
+        if currentTrack?.isCloudTrack == true || nextTrack.isCloudTrack {
+            guard cachedCloudAudioURL(for: nextTrack) != nil else {
+                return false
+            }
+        }
+        return true
     }
 
     private static func isSpatialTestTrack(_ track: TrackViewModel?) -> Bool {
@@ -1127,11 +1377,25 @@ final class PlaybackViewModel: ObservableObject {
         guard isGaplessEligible(currentPath: currentPath, nextTrack: nextItem.track) else {
             return false
         }
-        halEngine.enqueueNextTrack(filePath: nextItem.track.filePath)
+
+        let playableNextPath: String
+        if currentTrack?.isCloudTrack == true || nextItem.track.isCloudTrack {
+            guard let nextCachedURL = cachedCloudAudioURL(for: nextItem.track) else {
+                return false
+            }
+            playableNextPath = nextCachedURL.path
+        } else {
+            playableNextPath = nextItem.track.filePath
+        }
+        guard !CloudMediaURI.isCloudURI(playableNextPath) else {
+            return false
+        }
+
+        halEngine.enqueueNextTrack(filePath: playableNextPath)
         gaplessTrackEnqueued = true
         enqueuedGaplessItemId = nextItem.id
         if halEngine.isPlayingValue && halEngine.totalFramesValue > 0 {
-            nativeGaplessEnqueuedPath = nextItem.track.filePath
+            nativeGaplessEnqueuedPath = playableNextPath
         }
         return true
     }
@@ -1164,6 +1428,10 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     private func refreshGaplessScheduling() {
+        if let active = currentTrack, active.isCloudTrack {
+            updatePinnedCloudCacheKeys(activeTrack: active)
+        }
+
         let hadNative = nativeGaplessEnqueuedPath != nil
         gaplessTrackEnqueued = false
         enqueuedGaplessItemId = nil
@@ -1187,11 +1455,19 @@ final class PlaybackViewModel: ObservableObject {
                let current = currentTrack,
                Self.isFLACFile(current.filePath),
                queue.indices.contains(queueIndex) {
-                halEngine.enqueueNextTrack(filePath: current.filePath)
-                gaplessTrackEnqueued = true
-                enqueuedGaplessItemId = queue[queueIndex].id
-                nativeGaplessEnqueuedPath = current.filePath
-                return
+                let repeatPlayablePath: String? = {
+                    if current.isCloudTrack {
+                        return cachedCloudAudioURL(for: current)?.path
+                    }
+                    return CloudMediaURI.isCloudURI(current.filePath) ? nil : current.filePath
+                }()
+                if let repeatPlayablePath {
+                    halEngine.enqueueNextTrack(filePath: repeatPlayablePath)
+                    gaplessTrackEnqueued = true
+                    enqueuedGaplessItemId = queue[queueIndex].id
+                    nativeGaplessEnqueuedPath = repeatPlayablePath
+                    return
+                }
             }
             invalidateNativeGaplessEnqueue()
         }
@@ -1530,6 +1806,9 @@ final class PlaybackViewModel: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         isLoadingTrack = false
+        pendingAutoPlayAfterLoad = false
+        loadedEngineTrackPath = nil
+        activeCloudStream?.cancel()
         pendingResumeFrame = nil
         pendingResumeSampleRate = 0
         needsDeviceReloadOnResume = false
@@ -1538,8 +1817,10 @@ final class PlaybackViewModel: ObservableObject {
         nativeGaplessEnqueuedPath = nil
         stopSpatialEngineIfNeeded()
         halEngine.stopAndResetForClearQueue()
+        activeCloudStream = nil
         isPlaying = false
         isBuffering = false
+        bufferProgress = 1.0
         playbackProgress = 0.0
         currentTimeString = "0:00"
         totalTimeString = "0:00"
@@ -1551,6 +1832,8 @@ final class PlaybackViewModel: ObservableObject {
         unshuffledQueue = []
         isShuffled = false
         queueIndex = 0
+        CloudAudioCacheManager.shared.cancelAllPrefetches()
+        CloudAudioCacheManager.shared.setPinnedKeys([])
         releaseExternalScopedURLs()
         updateNowPlayingInfo()
     }
@@ -1629,6 +1912,13 @@ final class PlaybackViewModel: ObservableObject {
             isPlaying = false
         } else {
             if let track = currentTrack {
+                if isLoadingTrack {
+                    // Track is still loading/buffering — do NOT resume the stale previous engine buffer.
+                    // Ensure the newly selected track starts automatically once ready.
+                    pendingAutoPlayAfterLoad = true
+                    updateNowPlayingInfo()
+                    return
+                }
                 if needsDeviceReloadOnResume {
                     let frame = pendingResumeFrame
                     let sourceSR = pendingResumeSampleRate
@@ -1639,6 +1929,12 @@ final class PlaybackViewModel: ObservableObject {
                     loadTask?.cancel()
                     loadTask = Task {
                         await loadAndPlay(track: track, resumeAtFrame: frame, sourceSampleRate: sourceSR)
+                    }
+                } else if loadedEngineTrackPath != track.filePath {
+                    // Active engine no longer matches `currentTrack` (e.g., previous load failed or was skipped).
+                    loadTask?.cancel()
+                    loadTask = Task {
+                        await loadAndPlay(track: track, autoPlay: true)
                     }
                 } else if isAppleAtmosActive {
                     atmosEngine.play()
@@ -1852,21 +2148,41 @@ final class PlaybackViewModel: ObservableObject {
         guard newPath != cachedWaveformPath else { return }
         waveformTask?.cancel()
         waveformTask = nil
-        cachedWaveformPath = newPath
 
         guard let path = newPath, !path.isEmpty else {
+            cachedWaveformPath = newPath
+            pendingWaveformPath = nil
             cachedWaveformNormalizedPeaks = []
             return
         }
 
         if let cached = waveformPeakCache[path] {
+            cachedWaveformPath = path
+            pendingWaveformPath = nil
             cachedWaveformNormalizedPeaks = cached
             return
         }
 
+        let readablePath: String
+        if CloudMediaURI.isCloudURI(path) || (currentTrack?.filePath == path && currentTrack?.isCloudTrack == true) {
+            guard let track = currentTrack,
+                  track.filePath == path,
+                  let cachedURL = cachedCloudAudioURL(for: track) else {
+                pendingWaveformPath = path
+                cachedWaveformPath = nil
+                cachedWaveformNormalizedPeaks = []
+                return
+            }
+            readablePath = cachedURL.path
+        } else {
+            readablePath = path
+        }
+
+        cachedWaveformPath = path
+        pendingWaveformPath = nil
         cachedWaveformNormalizedPeaks = []
         waveformTask = Task.detached(priority: .utility) { [weak self] in
-            let peaks = Self.extractNormalizedWaveformPeaks(for: path)
+            let peaks = Self.extractNormalizedWaveformPeaks(for: readablePath)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.cachedWaveformPath == path else { return }
@@ -1891,7 +2207,7 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     nonisolated private static func extractNormalizedWaveformPeaks(for filePath: String) -> [Float] {
-        guard !filePath.isEmpty else { return [] }
+        guard !filePath.isEmpty, !CloudMediaURI.isCloudURI(filePath) else { return [] }
         let fileURL = URL(fileURLWithPath: filePath)
 
         var scopedURL: URL?
@@ -2047,7 +2363,20 @@ final class PlaybackViewModel: ObservableObject {
         }
         errorMessage         = nil
         isBuffering          = true
+        bufferProgress       = track.isCloudTrack ? 0.0 : 1.0
         isPlaying            = false
+        pendingAutoPlayAfterLoad = autoPlay
+        loadedEngineTrackPath = nil
+        // Immediately silence any previously loaded engine BEFORE awaiting cloud resolution/download
+        // so pressing Play mid-load never resumes the previous track.
+        activeCloudStream?.cancel()
+        halEngine.stopPlayback()
+        if isAppleAtmosActive || atmosEngine.isPlaying {
+            atmosEngine.pause()
+        }
+        if isSpatialActive || spatialEngine.isPlaying {
+            spatialEngine.pause()
+        }
         currentTrack         = track
         currentSampleRate    = track.sampleRate
         currentBitDepth      = track.bitDepth
@@ -2058,113 +2387,303 @@ final class PlaybackViewModel: ObservableObject {
             resetProgressUI(for: track)
         }
 
-        // CRITICAL: Perform synchronous file I/O and bookmark resolution on a background thread
-        // to prevent locking up the main thread (beachballing) on slow network/cloud drives.
         let effectivePath = track.filePath
-        let resolutionResult = await Task.detached { () -> (Bool, URL?) in
-            let fm = FileManager.default
-            if !fm.fileExists(atPath: effectivePath) {
-                return (false, nil)
-            }
-            
-            var resolvedURL: URL? = nil
-            if let bookmarks = UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data] {
-                for (_, bookmarkData) in bookmarks {
-                    var isStale = false
-                    if let url = try? URL(resolvingBookmarkData: bookmarkData, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &isStale) {
-                        if effectivePath.hasPrefix(url.path) {
-                            if url.startAccessingSecurityScopedResource() {
-                                resolvedURL = url
-                                NSLog("[ytsplayer] Security scope granted via library bookmark: \(url.path)")
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            
-            // Fallback: If not found in bookmarks, try accessing it directly
-            if resolvedURL == nil {
-                let fileURL = URL(fileURLWithPath: effectivePath)
-                if fileURL.startAccessingSecurityScopedResource() {
-                    resolvedURL = fileURL
-                    NSLog("[ytsplayer] Security scope granted directly on file URL")
-                }
-            }
-            return (true, resolvedURL)
-        }.value
-        
-        if !resolutionResult.0 {
-            isBuffering = false
-            isPlaying = false
-            errorMessage = "File not found or drive disconnected."
-            return
-        }
-        
-        var securityScopedURL = resolutionResult.1
+        let isCloud = track.isCloudTrack
+        var securityScopedURL: URL? = nil
         defer {
             securityScopedURL?.stopAccessingSecurityScopedResource()
         }
-        
-        if securityScopedURL == nil {
-            let alreadyAccessible = isCoveredByRetainedExternalScope(effectivePath)
-                || FileManager.default.isReadableFile(atPath: effectivePath)
-            if !alreadyAccessible {
-                NSLog("[ytsplayer] WARNING: File is outside all library folders. Requesting user access via open panel.")
-                let granted = await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-                    // NSOpenPanel must run on the main thread
-                    DispatchQueue.main.async {
-                        let panel = NSOpenPanel()
-                        panel.message = "YM Pro needs permission to access this file's folder.\nPlease click \"Grant Access\" to allow playback."
-                        panel.prompt = "Grant Access"
-                        panel.canChooseFiles = false
-                        panel.canChooseDirectories = true
-                        panel.canCreateDirectories = false
-                        panel.directoryURL = URL(fileURLWithPath: effectivePath).deletingLastPathComponent()
-                        panel.begin { response in
-                            if response == .OK, let url = panel.url {
-                                continuation.resume(returning: url)
-                            } else {
-                                continuation.resume(returning: nil)
+
+        let effectivePlayablePath: String
+        var resolvedCloudSource: CloudSourceRecord? = nil
+        var activeProgressiveStream: CloudProgressiveStream? = nil
+
+        if isCloud {
+            let dbPool = self.db
+            let cloudResolution = await Task.detached(priority: .userInitiated) {
+                Self.resolveCloudSourceAndFileId(for: track, db: dbPool)
+            }.value
+
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration {
+                    isBuffering = false
+                    isPlaying = false
+                }
+                return
+            }
+
+            guard let resolvedCloud = cloudResolution else {
+                isBuffering = false
+                isPlaying = false
+                bufferProgress = 0.0
+                errorMessage = "Cloud source or track identifier could not be found. Re-sync the cloud folder in Settings."
+                updateNowPlayingInfo()
+                return
+            }
+
+            resolvedCloudSource = resolvedCloud.source
+            let cacheKey = Self.cloudCacheKey(sourceId: resolvedCloud.source.id, fileId: resolvedCloud.fileId)
+            updatePinnedCloudCacheKeys(activeTrack: track, activeKeyOverride: cacheKey)
+
+            let fileExtension = (effectivePath as NSString).pathExtension.lowercased()
+            let urlResolver = Self.makeCloudDownloadURLResolver(
+                source: resolvedCloud.source,
+                fileId: resolvedCloud.fileId
+            )
+
+            // 1. Already cached locally? Play instantaneously at full bit-perfect quality.
+            if let alreadyCachedURL = CloudAudioCacheManager.shared.cachedFileURLIfPresent(
+                cacheKey: cacheKey,
+                expectedSize: resolvedCloud.expectedSize,
+                fileExtension: fileExtension
+            ) {
+                bufferProgress = 1.0
+                effectivePlayablePath = alreadyCachedURL.path
+                if pendingWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty && waveformTask == nil {
+                    cachedWaveformPath = nil
+                    handleCurrentTrackChangeForWaveform(newPath: effectivePath)
+                }
+            } else if track.channels <= 2 && Self.supportsProgressiveStreaming(extension: fileExtension) {
+                // 2. Stereo cloud track not cached yet: start instant progressive HTTP Range streaming!
+                let stream = CloudAudioCacheManager.shared.makeProgressiveStream(
+                    cacheKey: cacheKey,
+                    expectedSize: resolvedCloud.expectedSize,
+                    fileExtension: fileExtension,
+                    urlResolver: urlResolver,
+                    onBufferProgress: { [weak self] fraction, rebuffering in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.loadGeneration == myGeneration else { return }
+                            self.bufferProgress = fraction
+                            self.isBuffering = rebuffering
+                        }
+                    },
+                    onCompleted: { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.loadGeneration == myGeneration else { return }
+                            self.bufferProgress = 1.0
+                            self.isBuffering = false
+                            if self.pendingWaveformPath == effectivePath && self.cachedWaveformNormalizedPeaks.isEmpty && self.waveformTask == nil {
+                                self.cachedWaveformPath = nil
+                                self.handleCurrentTrackChangeForWaveform(newPath: effectivePath)
+                            }
+                            if self.isPlaying {
+                                self.prefetchNextCloudTrackIfNeeded(fallbackSource: resolvedCloud.source)
+                            }
+                        }
+                    }
+                )
+                self.activeCloudStream = stream
+
+                do {
+                    try await stream.open()
+                } catch is CancellationError {
+                    if myGeneration == loadGeneration {
+                        self.activeCloudStream = nil
+                        isBuffering = false
+                        isPlaying = false
+                    }
+                    return
+                } catch {
+                    if Task.isCancelled || myGeneration != loadGeneration || (error as? URLError)?.code == .cancelled {
+                        if myGeneration == loadGeneration {
+                            self.activeCloudStream = nil
+                            isBuffering = false
+                            isPlaying = false
+                        }
+                        return
+                    }
+                    self.activeCloudStream = nil
+                    isBuffering = false
+                    isPlaying = false
+                    bufferProgress = 0.0
+                    errorMessage = Self.userFacingCloudPlaybackError(error)
+                    updateNowPlayingInfo()
+                    return
+                }
+
+                if Task.isCancelled || myGeneration != loadGeneration {
+                    stream.cancel()
+                    if myGeneration == loadGeneration {
+                        self.activeCloudStream = nil
+                        isBuffering = false
+                        isPlaying = false
+                    }
+                    return
+                }
+
+                activeProgressiveStream = stream
+                bufferProgress = stream.currentBufferedFraction
+                effectivePlayablePath = effectivePath
+            } else {
+                // 3. Multichannel/Dolby Atmos or container needing full local file: download with live progress.
+                let cachedURL: URL
+                do {
+                    cachedURL = try await CloudAudioCacheManager.shared.resolveOrDownload(
+                        cacheKey: cacheKey,
+                        expectedSize: resolvedCloud.expectedSize,
+                        fileExtension: fileExtension,
+                        urlResolver: urlResolver,
+                        onProgress: { [weak self] progress in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.loadGeneration == myGeneration else { return }
+                                self.bufferProgress = progress
+                            }
+                        }
+                    )
+                } catch is CancellationError {
+                    if myGeneration == loadGeneration {
+                        isBuffering = false
+                        isPlaying = false
+                    }
+                    return
+                } catch {
+                    if Task.isCancelled || myGeneration != loadGeneration || (error as? URLError)?.code == .cancelled {
+                        if myGeneration == loadGeneration {
+                            isBuffering = false
+                            isPlaying = false
+                        }
+                        return
+                    }
+                    isBuffering = false
+                    isPlaying = false
+                    bufferProgress = 0.0
+                    errorMessage = Self.userFacingCloudPlaybackError(error)
+                    updateNowPlayingInfo()
+                    return
+                }
+
+                if Task.isCancelled || myGeneration != loadGeneration {
+                    if myGeneration == loadGeneration {
+                        isBuffering = false
+                        isPlaying = false
+                    }
+                    return
+                }
+
+                bufferProgress = 1.0
+                effectivePlayablePath = cachedURL.path
+                if pendingWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty && waveformTask == nil {
+                    cachedWaveformPath = nil
+                    handleCurrentTrackChangeForWaveform(newPath: effectivePath)
+                }
+            }
+        } else {
+            activeCloudStream = nil
+            bufferProgress = 1.0
+            updatePinnedCloudCacheKeys(activeTrack: track)
+
+            // CRITICAL: Perform synchronous file I/O and bookmark resolution on a background thread
+            // to prevent locking up the main thread (beachballing) on slow network/cloud drives.
+            let resolutionResult = await Task.detached { () -> (Bool, URL?) in
+                let fm = FileManager.default
+                if !fm.fileExists(atPath: effectivePath) {
+                    return (false, nil)
+                }
+                
+                var resolvedURL: URL? = nil
+                if let bookmarks = UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data] {
+                    for (_, bookmarkData) in bookmarks {
+                        var isStale = false
+                        if let url = try? URL(resolvingBookmarkData: bookmarkData, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &isStale) {
+                            if effectivePath.hasPrefix(url.path) {
+                                if url.startAccessingSecurityScopedResource() {
+                                    resolvedURL = url
+                                    NSLog("[ytsplayer] Security scope granted via library bookmark: \(url.path)")
+                                    break
+                                }
                             }
                         }
                     }
                 }
                 
-                if let grantedURL = granted {
-                    if let data = try? grantedURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
-                        var bookmarks = (UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data]) ?? [:]
-                        bookmarks[grantedURL.path] = data
-                        UserDefaults.standard.set(bookmarks, forKey: "libraryBookmarks")
+                // Fallback: If not found in bookmarks, try accessing it directly
+                if resolvedURL == nil {
+                    let fileURL = URL(fileURLWithPath: effectivePath)
+                    if fileURL.startAccessingSecurityScopedResource() {
+                        resolvedURL = fileURL
+                        NSLog("[ytsplayer] Security scope granted directly on file URL")
                     }
-                    if grantedURL.startAccessingSecurityScopedResource() {
-                        securityScopedURL = grantedURL
-                        NSLog("[ytsplayer] Security scope granted after user approval: \(grantedURL.path)")
-                        if cachedWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty && waveformTask == nil {
-                            cachedWaveformPath = nil
-                            handleCurrentTrackChangeForWaveform(newPath: effectivePath)
+                }
+                return (true, resolvedURL)
+            }.value
+            
+            if !resolutionResult.0 {
+                isBuffering = false
+                isPlaying = false
+                errorMessage = "File not found or drive disconnected."
+                return
+            }
+            
+            securityScopedURL = resolutionResult.1
+            
+            if securityScopedURL == nil {
+                let alreadyAccessible = isCoveredByRetainedExternalScope(effectivePath)
+                    || FileManager.default.isReadableFile(atPath: effectivePath)
+                if !alreadyAccessible {
+                    NSLog("[ytsplayer] WARNING: File is outside all library folders. Requesting user access via open panel.")
+                    let granted = await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+                        // NSOpenPanel must run on the main thread
+                        DispatchQueue.main.async {
+                            let panel = NSOpenPanel()
+                            panel.message = "YM Pro needs permission to access this file's folder.\nPlease click \"Grant Access\" to allow playback."
+                            panel.prompt = "Grant Access"
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.canCreateDirectories = false
+                            panel.directoryURL = URL(fileURLWithPath: effectivePath).deletingLastPathComponent()
+                            panel.begin { response in
+                                if response == .OK, let url = panel.url {
+                                    continuation.resume(returning: url)
+                                } else {
+                                    continuation.resume(returning: nil)
+                                }
+                            }
                         }
                     }
-                } else {
-                    NSLog("[ytsplayer] User denied access — cannot play: \(effectivePath)")
-                    if myGeneration == loadGeneration {
-                        isBuffering = false
-                        isPlaying = false
-                        errorMessage = "Access denied. Please grant permission to the folder containing this file."
+                    
+                    if let grantedURL = granted {
+                        if let data = try? grantedURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+                            var bookmarks = (UserDefaults.standard.dictionary(forKey: "libraryBookmarks") as? [String: Data]) ?? [:]
+                            bookmarks[grantedURL.path] = data
+                            UserDefaults.standard.set(bookmarks, forKey: "libraryBookmarks")
+                        }
+                        if grantedURL.startAccessingSecurityScopedResource() {
+                            securityScopedURL = grantedURL
+                            NSLog("[ytsplayer] Security scope granted after user approval: \(grantedURL.path)")
+                            if cachedWaveformPath == effectivePath && cachedWaveformNormalizedPeaks.isEmpty && waveformTask == nil {
+                                cachedWaveformPath = nil
+                                handleCurrentTrackChangeForWaveform(newPath: effectivePath)
+                            }
+                        }
+                    } else {
+                        NSLog("[ytsplayer] User denied access — cannot play: \(effectivePath)")
+                        if myGeneration == loadGeneration {
+                            isBuffering = false
+                            isPlaying = false
+                            errorMessage = "Access denied. Please grant permission to the folder containing this file."
+                        }
+                        return
                     }
-                    return
                 }
             }
-        }
 
-        if Task.isCancelled || myGeneration != loadGeneration {
-            if myGeneration == loadGeneration { isBuffering = false }
-            return
+            if Task.isCancelled || myGeneration != loadGeneration {
+                if myGeneration == loadGeneration { isBuffering = false }
+                return
+            }
+
+            effectivePlayablePath = effectivePath
         }
 
         // Enrich unscanned / fallback metadata (Finder or Hierarchy unscanned files)
-        let enrichedTrack = await enrichTrackMetadataIfNeeded(track, filePath: effectivePath)
+        let enrichedTrack: TrackViewModel
+        if activeProgressiveStream != nil {
+            enrichedTrack = track
+        } else {
+            enrichedTrack = await enrichTrackMetadataIfNeeded(track, filePath: effectivePlayablePath)
+        }
         if Task.isCancelled || myGeneration != loadGeneration {
+            activeProgressiveStream?.cancel()
             if myGeneration == loadGeneration { isBuffering = false }
             return
         }
@@ -2211,9 +2730,10 @@ final class PlaybackViewModel: ObservableObject {
             if useAppleAtmosDecoder && enrichedTrack.isAtmosJOC {
                 spatialEngine.stop()
                 self.isSpatialActive = false
-                if atmosEngine.loadTrack(filePath: effectivePath, deviceUID: halEngine.currentDeviceUID) {
+                if atmosEngine.loadTrack(filePath: effectivePlayablePath, deviceUID: halEngine.currentDeviceUID) {
                     isBuffering = false
                     self.isAppleAtmosActive = true
+                    self.loadedEngineTrackPath = enrichedTrack.filePath
                     self.activeAudioPlaybackMode = .spatialBinaural
                     atmosEngine.setVolume(Float(volume))
                     atmosEngine.setMuted(volume <= 0.0001)
@@ -2221,9 +2741,12 @@ final class PlaybackViewModel: ObservableObject {
                         let sr = Double(max(1, sourceSampleRate > 0 ? Int(sourceSampleRate) : enrichedTrack.sampleRate))
                         atmosEngine.seek(to: Double(resumeFrame) / sr)
                     }
-                    if autoPlay {
+                    if pendingAutoPlayAfterLoad {
                         atmosEngine.play()
                         self.isPlaying = atmosEngine.isPlaying
+                        if isCloud {
+                            prefetchNextCloudTrackIfNeeded(fallbackSource: resolvedCloudSource)
+                        }
                     } else {
                         self.isPlaying = false
                     }
@@ -2260,7 +2783,7 @@ final class PlaybackViewModel: ObservableObject {
                 ? halEngine.currentDeviceID
                 : (CoreAudioController.shared.getDefaultOutputDevice() ?? AudioObjectID(kAudioObjectUnknown))
             let ok = spatialEngine.loadTrack(
-                filePath: effectivePath,
+                filePath: effectivePlayablePath,
                 deviceID: resolvedDeviceID,
                 expectedSampleRate: spatialTargetSR
             )
@@ -2269,6 +2792,7 @@ final class PlaybackViewModel: ObservableObject {
 
             if ok {
                 self.isSpatialActive = true
+                self.loadedEngineTrackPath = enrichedTrack.filePath
                 self.activeAudioPlaybackMode = spatialEngine.activePlaybackMode
                 if spatialEngine.currentSampleRate > 0 { self.currentSampleRate = spatialEngine.currentSampleRate }
                 if spatialEngine.currentBitDepth > 0 { self.currentBitDepth = spatialEngine.currentBitDepth }
@@ -2289,9 +2813,12 @@ final class PlaybackViewModel: ObservableObject {
                     }
                 }
 
-                if autoPlay {
+                if pendingAutoPlayAfterLoad {
                     spatialEngine.play()
                     self.isPlaying = spatialEngine.isPlaying
+                    if isCloud {
+                        prefetchNextCloudTrackIfNeeded(fallbackSource: resolvedCloudSource)
+                    }
                 } else {
                     self.isPlaying = false
                 }
@@ -2328,15 +2855,15 @@ final class PlaybackViewModel: ObservableObject {
             }
         }
 
-        // Apply ReplayGain based on settings (consistent "off" default across app & Signal Path)
+        // Apply ReplayGain based on settings (skip file probe for uncached progressive streams)
         let rgMode = UserDefaults.standard.string(forKey: "replayGainMode") ?? "off"
         var gainScalar: Float = 1.0
         var appliedReplayGainDB: Double? = nil
-        if rgMode != "off" {
+        if rgMode != "off" && activeProgressiveStream == nil {
             // Extract metadata on a background thread so disk I/O doesn't hang UI
             let metaResult = await Task.detached { () -> (Bool, Double, Double) in
                 var meta = ExtractedTrackMetadata()
-                let success = ExtractFLACMetadata((effectivePath as NSString).utf8String, &meta)
+                let success = ExtractFLACMetadata((effectivePlayablePath as NSString).utf8String, &meta)
                 defer { ExtractedMetadata_FreeArtwork(&meta) }
                 return (success, meta.replayGainTrack, meta.replayGainAlbum)
             }.value
@@ -2365,8 +2892,25 @@ final class PlaybackViewModel: ObservableObject {
         // CoreAudioHALEngine prefers decoder-parsed ctx->sampleRate (> 0) over expectedSampleRate
         let targetSR = Double(enrichedTrack.sampleRate)
 
-        let ok = await halEngine.loadTrack(filePath: effectivePath, expectedSampleRate: targetSR)
+        let ok: Bool
+        if let stream = activeProgressiveStream {
+            let streamExt = (effectivePlayablePath as NSString).pathExtension.lowercased()
+            let readContext = Unmanaged.passUnretained(stream).toOpaque()
+            ok = await halEngine.loadStreamingTrack(
+                fileExtension: streamExt,
+                totalLength: stream.totalLength,
+                expectedSampleRate: targetSR,
+                readContext: readContext,
+                readCallback: CloudProgressiveStream.cReadCallback,
+                cancelCallback: { [stream] in
+                    stream.cancel()
+                }
+            )
+        } else {
+            ok = await halEngine.loadTrack(filePath: effectivePlayablePath, expectedSampleRate: targetSR)
+        }
         if Task.isCancelled || myGeneration != loadGeneration {
+            activeProgressiveStream?.cancel()
             if myGeneration == loadGeneration {
                 halEngine.stopPlayback()
                 isBuffering = false
@@ -2379,6 +2923,7 @@ final class PlaybackViewModel: ObservableObject {
         self.syncVolumeModeState()
 
         if ok {
+            self.loadedEngineTrackPath = enrichedTrack.filePath
             let actualSR = Int(halEngine.context.pointee.sampleRate)
             let actualBD = Int(halEngine.context.pointee.bitDepth)
             if actualSR > 0 { self.currentSampleRate = actualSR }
@@ -2395,6 +2940,7 @@ final class PlaybackViewModel: ObservableObject {
                     halEngine.seek(to: clampedFrame)
                     try? await Task.sleep(nanoseconds: 40_000_000)
                     if Task.isCancelled || myGeneration != loadGeneration {
+                        activeProgressiveStream?.cancel()
                         if myGeneration == loadGeneration {
                             halEngine.stopPlayback()
                             isPlaying = false
@@ -2405,23 +2951,47 @@ final class PlaybackViewModel: ObservableObject {
                 }
             }
 
-            if autoPlay {
-                AEC_SetIsPlaying(halEngine.context, true)
-                isPlaying = true
+            if pendingAutoPlayAfterLoad {
+                if activeProgressiveStream == nil {
+                    // Local / fully cached file: start IOProc immediately.
+                    AEC_SetIsPlaying(halEngine.context, true)
+                    isPlaying = true
+                } else {
+                    // Progressive stream: let the decoder worker flip ctx->isPlaying = true
+                    // once the ~0.5s prebuffer fills so playback starts glitch-free.
+                    isPlaying = true
+                }
+                if isCloud && (activeProgressiveStream == nil || activeProgressiveStream?.isFullyDownloaded == true) {
+                    prefetchNextCloudTrackIfNeeded(fallbackSource: resolvedCloudSource)
+                }
             } else {
                 AEC_SetIsPlaying(halEngine.context, false)
                 isPlaying = false
             }
             // Ephemeral tracks (id <= 0) must never trigger DB writes such as incrementPlayCount
-            if autoPlay && enrichedTrack.id > 0 {
+            if pendingAutoPlayAfterLoad && enrichedTrack.id > 0 {
                 onTrackPlayed?(enrichedTrack.id)
             }
         } else {
+            activeProgressiveStream?.cancel()
+            if activeCloudStream === activeProgressiveStream {
+                activeCloudStream = nil
+            }
+            loadedEngineTrackPath = nil
             isPlaying = false
             NSLog("[ytsplayer] PlaybackViewModel: loadTrack returned false! Setting errorMessage for UI.")
             errorMessage = halEngine.lastLoadError ?? "Audio format not supported or hardware rejected sample rate. Enable Downsampling in Settings."
         }
         updateNowPlayingInfo()
+    }
+
+    static func supportsProgressiveStreaming(extension ext: String) -> Bool {
+        switch ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "flac", "m4a", "mp4", "alac", "m4b", "mp3", "wav", "wave", "aac", "aif", "aiff", "caf":
+            return true
+        default:
+            return false
+        }
     }
 
     private func enrichTrackMetadataIfNeeded(_ track: TrackViewModel, filePath: String) async -> TrackViewModel {
@@ -2440,8 +3010,13 @@ final class PlaybackViewModel: ObservableObject {
             || needsSpatialProbe
         guard isFallback else { return track }
 
-        if track.id > 0, !needsSpatialProbe, let db = self.db, let dbTrack = try? db.fetchTrack(byPath: filePath) {
-            return dbTrack
+        if track.id > 0, !needsSpatialProbe, let db = self.db {
+            if let dbTrack = try? db.fetchTrack(byPath: track.filePath) {
+                return dbTrack
+            }
+            if let dbTrack = try? db.fetchTrack(byId: track.id) {
+                return dbTrack
+            }
         }
 
         let extracted = await Task.detached(priority: .userInitiated) { () -> TrackViewModel in
@@ -2615,8 +3190,8 @@ final class PlaybackViewModel: ObservableObject {
                 }
             }
 
-            // Sidecar .lrc lyrics fallback
-            if lyrics == nil {
+            // Sidecar .lrc lyrics fallback (skip for cloud virtual tracks)
+            if lyrics == nil && !track.isCloudTrack {
                 let lrcURL = url.deletingPathExtension().appendingPathExtension("lrc")
                 if FileManager.default.fileExists(atPath: lrcURL.path),
                    let rawLrc = (try? String(contentsOf: lrcURL, encoding: .utf8)) ?? (try? String(contentsOf: lrcURL, encoding: .isoLatin1)) {
@@ -2625,7 +3200,10 @@ final class PlaybackViewModel: ObservableObject {
                 }
             }
 
-            let resolvedTitle = !title.isEmpty ? title : (track.title.isEmpty ? url.deletingPathExtension().lastPathComponent : track.title)
+            let virtualTitleFallback = ((track.filePath as NSString).lastPathComponent as NSString).deletingPathExtension
+            let resolvedTitle = !title.isEmpty
+                ? title
+                : (track.title.isEmpty ? (track.isCloudTrack ? virtualTitleFallback : url.deletingPathExtension().lastPathComponent) : track.title)
             let resolvedArtist: String? = {
                 if !artist.isEmpty { return artist }
                 if let existing = track.artistName, existing != "External File", existing != "Unknown Artist" {
@@ -2638,7 +3216,13 @@ final class PlaybackViewModel: ObservableObject {
                 if let existing = track.albumTitle, existing != "Finder", existing != "Unknown Album" {
                     return existing
                 }
-                let parent = url.deletingLastPathComponent().lastPathComponent
+                let parent: String = {
+                    if track.isCloudTrack, let parsed = CloudMediaURI.parse(track.filePath) {
+                        let folder = (parsed.relativePath as NSString).deletingLastPathComponent
+                        return (folder as NSString).lastPathComponent
+                    }
+                    return url.deletingLastPathComponent().lastPathComponent
+                }()
                 return parent.isEmpty ? "Unknown Album" : parent
             }()
 
@@ -2668,17 +3252,21 @@ final class PlaybackViewModel: ObservableObject {
                 bpm: bpm,
                 codecName: codecName,
                 channelLayout: channelLayout,
-                isAtmosJOC: isAtmosJOC
+                isAtmosJOC: isAtmosJOC,
+                cloudSourceId: track.cloudSourceId,
+                cloudFileId: track.cloudFileId,
+                cloudHash: track.cloudHash,
+                cloudModifiedAt: track.cloudModifiedAt
             )
         }.value
 
         return extracted
     }
 
-    // MARK: - 30Hz Poller
+    // MARK: - 60Hz Poller
 
     private func startPoller() {
-        pollerCancellable = Timer.publish(every: 1.0 / 30.0, on: .main, in: .common)
+        pollerCancellable = Timer.publish(every: 1.0 / 60.0, tolerance: 0.002, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in self?.syncFromEngine() }
     }
@@ -2812,7 +3400,12 @@ final class PlaybackViewModel: ObservableObject {
         // Buffering indicator
         let available = RingBuffer_AvailableToRead(halEngine.context.pointee.ringBuffer)
         let capacity  = halEngine.context.pointee.ringBuffer?.pointee.capacityFrames ?? 1
-        let newBuffering = enginePlaying && available < capacity / 10
+        let newBuffering: Bool
+        if let stream = activeCloudStream, !stream.isFullyDownloaded {
+            newBuffering = !enginePlaying && pendingAutoPlayAfterLoad && available < 65536
+        } else {
+            newBuffering = enginePlaying && available < capacity / 10
+        }
         if isBuffering != newBuffering { isBuffering = newBuffering }
         
         // Gapless Playback Logic
@@ -2843,6 +3436,10 @@ final class PlaybackViewModel: ObservableObject {
                     if engineBD > 0 { currentBitDepth = engineBD }
                     else if nextTrack.bitDepth > 0 { currentBitDepth = nextTrack.bitDepth }
                     // Trigger UI updates
+                    updatePinnedCloudCacheKeys(activeTrack: nextTrack)
+                    if nextTrack.isCloudTrack {
+                        prefetchNextCloudTrackIfNeeded()
+                    }
                     updateNowPlayingInfo()
                     if nextTrack.id > 0 {
                         onTrackPlayed?(nextTrack.id)
@@ -3086,5 +3683,227 @@ final class PlaybackViewModel: ObservableObject {
         }
         
         WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    // MARK: - Cloud Audio Cache & Sync Helpers
+
+    private nonisolated static func cloudCacheKey(sourceId: String, fileId: String) -> String {
+        "\(sourceId)_\(fileId)"
+    }
+
+    private nonisolated static func resolvedCloudSourceId(for track: TrackViewModel) -> String? {
+        if let sourceId = track.cloudSourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sourceId.isEmpty {
+            return sourceId
+        }
+        return CloudMediaURI.parse(track.filePath)?.sourceId
+    }
+
+    private nonisolated static func resolveCloudIdentifiers(
+        for track: TrackViewModel,
+        db: DatabasePool?
+    ) -> (sourceId: String, fileId: String, expectedSize: Int64?)? {
+        var resolvedTrack = track
+        if (resolvedTrack.cloudFileId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || (resolvedTrack.cloudSourceId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+           let db {
+            if track.id > 0, let dbTrack = try? db.fetchTrack(byId: track.id) {
+                resolvedTrack = dbTrack
+            } else if !track.filePath.isEmpty, let dbTrack = try? db.fetchTrack(byPath: track.filePath) {
+                resolvedTrack = dbTrack
+            }
+        }
+        guard let sourceId = resolvedCloudSourceId(for: resolvedTrack),
+              let fileId = resolvedTrack.cloudFileId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !fileId.isEmpty else {
+            return nil
+        }
+        return (sourceId: sourceId, fileId: fileId, expectedSize: resolvedTrack.fileSize)
+    }
+
+    private nonisolated static func resolveCloudSourceAndFileId(
+        for track: TrackViewModel,
+        fallbackSource: CloudSourceRecord? = nil,
+        db: DatabasePool?
+    ) -> (source: CloudSourceRecord, fileId: String, expectedSize: Int64?)? {
+        guard let identifiers = resolveCloudIdentifiers(for: track, db: db) else {
+            return nil
+        }
+        if let fallbackSource, fallbackSource.id == identifiers.sourceId {
+            return (source: fallbackSource, fileId: identifiers.fileId, expectedSize: identifiers.expectedSize)
+        }
+        guard let source = try? db?.fetchCloudSource(id: identifiers.sourceId) else {
+            return nil
+        }
+        return (source: source, fileId: identifiers.fileId, expectedSize: identifiers.expectedSize)
+    }
+
+    private nonisolated static func makeCloudDownloadURLResolver(
+        source: CloudSourceRecord,
+        fileId: String
+    ) -> @Sendable () async throws -> URL {
+        {
+            switch source.providerKind {
+            case .pcloudOAuth:
+                let creds: PCloudAccountCredentials?
+                if let accountId = source.accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !accountId.isEmpty {
+                    creds = try PCloudTokenStore.shared.loadCredentials(userId: accountId)
+                } else {
+                    creds = try PCloudTokenStore.shared.loadActiveCredentials()
+                }
+                guard let creds else {
+                    throw PCloudAPIError.invalidToken
+                }
+                let trimmedHost = source.apiHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                let apiHost = trimmedHost.isEmpty ? creds.apiHost : trimmedHost
+                let download = try await PCloudAPIClient.shared.getFileLink(
+                    apiHost: apiHost,
+                    accessToken: creds.accessToken,
+                    fileId: fileId
+                )
+                return download.url
+
+            case .pcloudPubLink:
+                let download = try await PCloudAPIClient.shared.getPubLinkDownload(
+                    apiHost: source.apiHost,
+                    code: source.rootIdentifier,
+                    fileId: fileId
+                )
+                return download.url
+
+            case nil:
+                throw PCloudAPIError.unsupportedFormat
+            }
+        }
+    }
+
+    private nonisolated static func userFacingCloudPlaybackError(_ error: Error) -> String {
+        if let pcloudError = error as? PCloudAPIError,
+           let description = pcloudError.errorDescription,
+           !description.isEmpty {
+            return description
+        }
+        if let cacheError = error as? CloudAudioCacheError,
+           let description = cacheError.errorDescription,
+           !description.isEmpty {
+            return description
+        }
+        let localized = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return localized.isEmpty ? "Cloud audio playback failed." : localized
+    }
+
+    private func cloudCacheKey(for track: TrackViewModel) -> String? {
+        guard track.isCloudTrack,
+              let sourceId = Self.resolvedCloudSourceId(for: track),
+              let fileId = track.cloudFileId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !fileId.isEmpty else {
+            return nil
+        }
+        return Self.cloudCacheKey(sourceId: sourceId, fileId: fileId)
+    }
+
+    private func updatePinnedCloudCacheKeys(
+        activeTrack: TrackViewModel,
+        activeKeyOverride: String? = nil
+    ) {
+        var keys: Set<String> = []
+        if let activeKeyOverride, !activeKeyOverride.isEmpty {
+            keys.insert(activeKeyOverride)
+        } else if let activeKey = cloudCacheKey(for: activeTrack) {
+            keys.insert(activeKey)
+        }
+        if queue.indices.contains(queueIndex + 1),
+           let nextKey = cloudCacheKey(for: queue[queueIndex + 1].track) {
+            keys.insert(nextKey)
+        }
+        CloudAudioCacheManager.shared.setPinnedKeys(keys)
+    }
+
+    private func prefetchNextCloudTrackIfNeeded(fallbackSource: CloudSourceRecord? = nil) {
+        guard queue.indices.contains(queueIndex + 1) else { return }
+        let nextTrack = queue[queueIndex + 1].track
+        guard nextTrack.isCloudTrack else { return }
+
+        let dbPool = self.db
+        Task.detached(priority: .utility) {
+            guard let resolved = Self.resolveCloudSourceAndFileId(
+                for: nextTrack,
+                fallbackSource: fallbackSource,
+                db: dbPool
+            ) else {
+                return
+            }
+            let cacheKey = Self.cloudCacheKey(sourceId: resolved.source.id, fileId: resolved.fileId)
+            let ext = (nextTrack.filePath as NSString).pathExtension
+            CloudAudioCacheManager.shared.prefetch(
+                cacheKey: cacheKey,
+                expectedSize: resolved.expectedSize,
+                fileExtension: ext,
+                urlResolver: Self.makeCloudDownloadURLResolver(
+                    source: resolved.source,
+                    fileId: resolved.fileId
+                )
+            )
+        }
+    }
+
+    private nonisolated static func replaceCachedAudioFile(
+        from tempFileURL: URL,
+        cacheKey: String,
+        fileExtension: String
+    ) {
+        let cache = CloudAudioCacheManager.shared
+        cache.cancelPrefetch(cacheKey: cacheKey)
+
+        let destinationURL = cache.cachedFileURL(forCacheKey: cacheKey, fileExtension: fileExtension)
+        let cacheDirectory = destinationURL.deletingLastPathComponent()
+        let stagingCopyURL = cacheDirectory.appendingPathComponent(".sync-\(UUID().uuidString).tmp", isDirectory: false)
+        let fm = FileManager.default
+        defer {
+            try? fm.removeItem(at: stagingCopyURL)
+        }
+
+        do {
+            if !fm.fileExists(atPath: cacheDirectory.path) {
+                try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            }
+            try fm.copyItem(at: tempFileURL, to: stagingCopyURL)
+            let now = Date()
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: stagingCopyURL.path)
+
+            if fm.fileExists(atPath: destinationURL.path) {
+                _ = try fm.replaceItemAt(
+                    destinationURL,
+                    withItemAt: stagingCopyURL,
+                    backupItemName: nil,
+                    options: []
+                )
+            } else {
+                try fm.moveItem(at: stagingCopyURL, to: destinationURL)
+            }
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: destinationURL.path)
+            cache.trimCacheIfNeeded()
+        } catch {
+            NSLog("[ytsplayer] Failed to update local cloud cache entry after pCloud tag sync: \(error.localizedDescription)")
+        }
+    }
+
+    private func refreshTrackReferencesInMemory(_ updatedTrack: TrackViewModel) {
+        let matches: (TrackViewModel) -> Bool = { candidate in
+            (updatedTrack.id > 0 && candidate.id == updatedTrack.id)
+                || (!updatedTrack.filePath.isEmpty && candidate.filePath == updatedTrack.filePath)
+        }
+
+        if let active = currentTrack, matches(active) {
+            currentTrack = updatedTrack
+        }
+        for idx in queue.indices where matches(queue[idx].track) {
+            queue[idx] = QueueItem(id: queue[idx].id, track: updatedTrack)
+        }
+        for idx in unshuffledQueue.indices where matches(unshuffledQueue[idx].track) {
+            unshuffledQueue[idx] = QueueItem(id: unshuffledQueue[idx].id, track: updatedTrack)
+        }
+        updateNowPlayingInfo()
     }
 }

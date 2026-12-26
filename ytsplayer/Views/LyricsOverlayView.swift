@@ -33,6 +33,26 @@ struct LyricsOverlayView: View {
     @State private var showFileImporter = false
     @State private var isSavingMetadata = false
     @State private var showSaveSuccess = false
+    @State private var syncToPCloud = false
+    @State private var cloudProviderKind: CloudProviderKind? = nil
+    @State private var pcloudSyncMessage: String? = nil
+
+    private var isFLACCurrentTrack: Bool {
+        (playbackVM.currentTrack?.filePath as NSString?)?.pathExtension.lowercased() == "flac"
+    }
+
+    private var isOAuthCloudFLAC: Bool {
+        guard let track = playbackVM.currentTrack else { return false }
+        return (track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)) &&
+            isFLACCurrentTrack &&
+            playbackVM.canSyncTagsToPCloud(for: track)
+    }
+
+    private var isPubLinkCloud: Bool {
+        guard let track = playbackVM.currentTrack else { return false }
+        return (track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)) &&
+            cloudProviderKind == .pcloudPubLink
+    }
     
     // LRC parser helper
     struct LyricLine: Identifiable {
@@ -216,6 +236,30 @@ struct LyricsOverlayView: View {
                 .disabled(!isEditingMetadata)
                 
                 if isEditingMetadata {
+                    if isOAuthCloudFLAC || isPubLinkCloud {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if isOAuthCloudFLAC {
+                                Toggle("Also update source files in pCloud (re-upload)", isOn: $syncToPCloud)
+                                    .font(.system(size: 13))
+                            }
+                            if isPubLinkCloud {
+                                Label("Share Link tracks are read-only on pCloud — saved locally", systemImage: "info.circle")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: 500, alignment: .leading)
+                        .padding(.horizontal)
+                    }
+
+                    if let pcloudSyncMessage {
+                        Text(pcloudSyncMessage)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: 500, alignment: .leading)
+                            .padding(.horizontal)
+                    }
+
                     HStack(spacing: 20) {
                         if showSaveSuccess {
                             Text("Saved Successfully!")
@@ -251,6 +295,9 @@ struct LyricsOverlayView: View {
         mdArtist = track.artistName ?? ""
         mdAlbum = track.albumTitle ?? ""
         mdArtworkData = nil
+        syncToPCloud = false
+        pcloudSyncMessage = nil
+        cloudProviderKind = resolveCloudProviderKind(for: track, database: database)
         
         // Try to fetch full album via the track's own albumId to get album artist and year
         var resolvedAlbum: AlbumRecord? = nil
@@ -296,60 +343,45 @@ struct LyricsOverlayView: View {
         guard let track = playbackVM.currentTrack else { return }
         isSavingMetadata = true
         showSaveSuccess = false
-        
+        pcloudSyncMessage = nil
+
+        let isCloud = track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)
+        let isFLAC = (track.filePath as NSString).pathExtension.lowercased() == "flac"
+        let shouldSyncToPCloud = syncToPCloud && isCloud && isFLAC && playbackVM.canSyncTagsToPCloud(for: track)
+
+        let payload = TrackFLACTagPayload(
+            title: mdTitle,
+            artist: mdArtist,
+            album: mdAlbum,
+            albumArtist: mdAlbumArtist,
+            year: max(0, Int32(mdYear) ?? 0),
+            trackNumber: max(0, Int32(mdTrackNumber) ?? 0),
+            genre: mdGenre,
+            composer: mdComposer,
+            comment: mdComment,
+            publisher: mdPublisher,
+            isrc: mdIsrc,
+            bpm: UInt32(max(0, Int(mdBpm) ?? 0)),
+            artworkData: mdArtworkData
+        )
         let path = track.filePath
-        let title = mdTitle
-        let artist = mdArtist
-        let album = mdAlbum
-        let albumArtist = mdAlbumArtist
-        let year = max(0, Int32(mdYear) ?? 0)
-        let trackNumber = max(0, Int32(mdTrackNumber) ?? 0)
-        let genre = mdGenre
-        let composer = mdComposer
-        let comment = mdComment
-        let publisher = mdPublisher
-        let isrc = mdIsrc
-        let bpm = UInt32(max(0, Int(mdBpm) ?? 0))
         let trackId = track.id
-        let newArtworkData = mdArtworkData
-        
+
         Task.detached(priority: .userInitiated) {
-            // 1. Save to FLAC file via TagLib C++ Bridge
-            let success = UpdateFLACMetadata(
-                path,
-                title.isEmpty ? nil : title,
-                artist.isEmpty ? nil : artist,
-                album.isEmpty ? nil : album,
-                albumArtist.isEmpty ? nil : albumArtist,
-                UInt32(year),
-                UInt32(trackNumber),
-                0, // discNumber unchanged for now
-                genre.isEmpty ? nil : genre,
-                composer.isEmpty ? nil : composer,
-                comment.isEmpty ? nil : comment,
-                publisher.isEmpty ? nil : publisher,
-                isrc.isEmpty ? nil : isrc,
-                bpm
-            )
-            
-            var newArtworkFilename: String? = nil
-            if success, let artworkData = newArtworkData {
-                // Update artwork in FLAC
-                artworkData.withUnsafeBytes { ptr in
-                    if let baseAddress = ptr.baseAddress {
-                        _ = UpdateFLACArtwork(path, baseAddress, artworkData.count, "image/jpeg")
-                    }
+            let success = isCloud
+                ? true
+                : writeFLACTagsAndArtwork(toPath: path, payload: payload)
+            let newArtworkFilename: String? = {
+                guard success, let artworkData = payload.artworkData,
+                      let cacheDir = ImageDownsampler.artworkCacheDirectory() else {
+                    return nil
                 }
-                
-                // Downsample and cache locally
-                if let cacheDir = ImageDownsampler.artworkCacheDirectory() {
-                    newArtworkFilename = ImageDownsampler.downsampleAndCache(
-                        artworkData: artworkData,
-                        cacheDirectory: cacheDir
-                    )
-                }
-            }
-            
+                return ImageDownsampler.downsampleAndCache(
+                    artworkData: artworkData,
+                    cacheDirectory: cacheDir
+                )
+            }()
+
             var dbUpdateSucceeded = false
             var refreshedTrack: TrackViewModel? = nil
             if success {
@@ -358,18 +390,18 @@ struct LyricsOverlayView: View {
                     do {
                         try self.database.updateTrackMetadata(
                             trackId: trackId,
-                            title: title,
-                            artist: artist,
-                            album: album,
-                            albumArtist: albumArtist,
-                            year: Int(year),
-                            trackNumber: Int(trackNumber),
-                            genre: genre.isEmpty ? nil : genre,
-                            composer: composer.isEmpty ? nil : composer,
-                            comment: comment.isEmpty ? nil : comment,
-                            publisher: publisher.isEmpty ? nil : publisher,
-                            isrc: isrc.isEmpty ? nil : isrc,
-                            bpm: bpm > 0 ? Int(bpm) : nil,
+                            title: payload.title,
+                            artist: payload.artist,
+                            album: payload.album,
+                            albumArtist: payload.albumArtist,
+                            year: Int(payload.year),
+                            trackNumber: Int(payload.trackNumber),
+                            genre: payload.genre.isEmpty ? nil : payload.genre,
+                            composer: payload.composer.isEmpty ? nil : payload.composer,
+                            comment: payload.comment.isEmpty ? nil : payload.comment,
+                            publisher: payload.publisher.isEmpty ? nil : payload.publisher,
+                            isrc: payload.isrc.isEmpty ? nil : payload.isrc,
+                            bpm: payload.bpm > 0 ? Int(payload.bpm) : nil,
                             artworkCachePath: newArtworkFilename
                         )
                         dbUpdateSucceeded = true
@@ -382,10 +414,12 @@ struct LyricsOverlayView: View {
                 }
             }
             
+            let finalDBUpdateSucceeded = dbUpdateSucceeded
+            let finalRefreshedTrack = refreshedTrack
             await MainActor.run {
                 self.isSavingMetadata = false
-                if success && dbUpdateSucceeded {
-                    if let refreshed = refreshedTrack {
+                if success && finalDBUpdateSucceeded {
+                    if let refreshed = finalRefreshedTrack {
                         if self.playbackVM.currentTrack?.id == trackId {
                             self.playbackVM.currentTrack = refreshed
                         }
@@ -400,6 +434,26 @@ struct LyricsOverlayView: View {
                     withAnimation { self.showSaveSuccess = true }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                         withAnimation { self.showSaveSuccess = false }
+                    }
+
+                    if shouldSyncToPCloud {
+                        let syncTarget = finalRefreshedTrack ?? track
+                        let vm = self.playbackVM
+                        self.pcloudSyncMessage = "Syncing source file in pCloud…"
+                        Task(priority: .utility) {
+                            do {
+                                try await vm.syncTrackTagsToPCloud(track: syncTarget) { tempPath in
+                                    writeFLACTagsAndArtwork(toPath: tempPath, payload: payload)
+                                }
+                                await MainActor.run {
+                                    self.pcloudSyncMessage = "Updated source file in pCloud."
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    self.pcloudSyncMessage = "Saved locally; pCloud sync failed: \(error.localizedDescription)"
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -887,6 +941,58 @@ struct SyncedLyricsScrollView: View {
     }
 }
 
+private struct TrackFLACTagPayload: Sendable {
+    let title: String
+    let artist: String
+    let album: String
+    let albumArtist: String
+    let year: Int32
+    let trackNumber: Int32
+    let genre: String
+    let composer: String
+    let comment: String
+    let publisher: String
+    let isrc: String
+    let bpm: UInt32
+    let artworkData: Data?
+}
+
+private func writeFLACTagsAndArtwork(toPath filePath: String, payload: TrackFLACTagPayload) -> Bool {
+    let tagOK = UpdateFLACMetadata(
+        filePath,
+        payload.title.isEmpty ? nil : payload.title,
+        payload.artist.isEmpty ? nil : payload.artist,
+        payload.album.isEmpty ? nil : payload.album,
+        payload.albumArtist.isEmpty ? nil : payload.albumArtist,
+        UInt32(payload.year),
+        UInt32(payload.trackNumber),
+        0,
+        payload.genre.isEmpty ? nil : payload.genre,
+        payload.composer.isEmpty ? nil : payload.composer,
+        payload.comment.isEmpty ? nil : payload.comment,
+        payload.publisher.isEmpty ? nil : payload.publisher,
+        payload.isrc.isEmpty ? nil : payload.isrc,
+        payload.bpm
+    )
+    if tagOK, let artworkData = payload.artworkData {
+        artworkData.withUnsafeBytes { ptr in
+            if let baseAddress = ptr.baseAddress {
+                _ = UpdateFLACArtwork(filePath, baseAddress, artworkData.count, "image/jpeg")
+            }
+        }
+    }
+    return tagOK
+}
+
+private func resolveCloudProviderKind(for track: TrackViewModel, database: DatabasePool) -> CloudProviderKind? {
+    guard track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath) else { return nil }
+    guard let sourceId = track.cloudSourceId ?? CloudMediaURI.parse(track.filePath)?.sourceId,
+          !sourceId.isEmpty else {
+        return nil
+    }
+    return (try? database.fetchCloudSource(id: sourceId))?.providerKind
+}
+
 struct TrackInfoSheetView: View {
     let track: TrackViewModel
     let database: DatabasePool
@@ -913,9 +1019,26 @@ struct TrackInfoSheetView: View {
     @State private var isSaving = false
     @State private var saveStatusMessage: String? = nil
     @State private var saveSucceeded = false
+    @State private var syncToPCloud = false
+    @State private var cloudProviderKind: CloudProviderKind? = nil
 
     private var isFLACFile: Bool {
         (track.filePath as NSString).pathExtension.lowercased() == "flac"
+    }
+
+    private var canEditMetadata: Bool {
+        isFLACFile || track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)
+    }
+
+    private var isOAuthCloudFLAC: Bool {
+        (track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)) &&
+        isFLACFile &&
+        playbackVM.canSyncTagsToPCloud(for: track)
+    }
+
+    private var isPubLinkCloud: Bool {
+        (track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)) &&
+        cloudProviderKind == .pcloudPubLink
     }
 
     private var formattedDuration: String {
@@ -962,7 +1085,7 @@ struct TrackInfoSheetView: View {
             // Header
             HStack(spacing: 14) {
                 Button {
-                    if isEditing && isFLACFile {
+                    if isEditing && canEditMetadata {
                         showFileImporter = true
                     }
                 } label: {
@@ -981,7 +1104,7 @@ struct TrackInfoSheetView: View {
                             artworkFallback
                         }
 
-                        if isEditing && isFLACFile {
+                        if isEditing && canEditMetadata {
                             Color.black.opacity(0.35)
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 20))
@@ -996,7 +1119,7 @@ struct TrackInfoSheetView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(!(isEditing && isFLACFile))
+                .disabled(!(isEditing && canEditMetadata))
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(mdTitle.isEmpty ? track.title : mdTitle)
@@ -1018,7 +1141,7 @@ struct TrackInfoSheetView: View {
 
                 Spacer(minLength: 8)
 
-                if isFLACFile {
+                if canEditMetadata {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             isEditing.toggle()
@@ -1079,7 +1202,7 @@ struct TrackInfoSheetView: View {
 
                     // File Path + Actions
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("File Location")
+                        Text(track.isCloudTrack ? "Cloud Location" : "File Location")
                             .font(.system(size: 12, weight: .bold, design: .rounded))
                             .foregroundStyle(.secondary)
 
@@ -1091,15 +1214,46 @@ struct TrackInfoSheetView: View {
                                 .lineLimit(3)
                                 .truncationMode(.middle)
 
-                            HStack(spacing: 8) {
-                                Button {
-                                    PlaybackViewModel.showInFinder(path: track.filePath)
-                                } label: {
-                                    Label("Show in Finder", systemImage: "folder")
-                                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            FlowLayoutButtons(spacing: 8) {
+                                if track.isCloudTrack {
+                                    Button {
+                                        playbackVM.openInPCloudWeb(for: track)
+                                    } label: {
+                                        Label("Open Folder in pCloud Web", systemImage: "safari")
+                                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    if let cachedURL = playbackVM.cachedCloudAudioURL(for: track) {
+                                        Button {
+                                            PlaybackViewModel.showInFinder(path: cachedURL.path)
+                                        } label: {
+                                            Label("Reveal Cached Audio in Finder", systemImage: "folder")
+                                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+
+                                    Button {
+                                        playbackVM.copyCloudURI(for: track)
+                                    } label: {
+                                        Label("Copy Cloud URI", systemImage: "doc.on.doc")
+                                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                } else {
+                                    Button {
+                                        PlaybackViewModel.showInFinder(path: track.filePath)
+                                    } label: {
+                                        Label("Show in Finder", systemImage: "folder")
+                                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
 
                                 Button {
                                     playbackVM.copyTrackInfo(track)
@@ -1109,8 +1263,6 @@ struct TrackInfoSheetView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-
-                                Spacer()
                             }
                         }
                         .padding(12)
@@ -1142,6 +1294,25 @@ struct TrackInfoSheetView: View {
                     }
                     .disabled(!isEditing)
 
+                    if isEditing && (isOAuthCloudFLAC || isPubLinkCloud) {
+                        sheetSection("pCloud Sync") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if isOAuthCloudFLAC {
+                                    Toggle("Also update source files in pCloud (re-upload)", isOn: $syncToPCloud)
+                                        .font(.system(size: 12, design: .rounded))
+                                }
+                                if isPubLinkCloud {
+                                    Label("Share Link tracks are read-only on pCloud — saved locally", systemImage: "info.circle")
+                                        .font(.system(size: 11.5, design: .rounded))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                        }
+                    }
+
                     if let saveStatusMessage {
                         Text(saveStatusMessage)
                             .font(.system(size: 12, weight: .medium, design: .rounded))
@@ -1151,7 +1322,7 @@ struct TrackInfoSheetView: View {
                 .padding(18)
             }
 
-            if isEditing && isFLACFile {
+            if isEditing && canEditMetadata {
                 Divider().opacity(0.4)
                 HStack {
                     Spacer()
@@ -1260,6 +1431,8 @@ struct TrackInfoSheetView: View {
         mdArtist = track.artistName ?? ""
         mdAlbum = track.albumTitle ?? ""
         mdArtworkData = nil
+        syncToPCloud = false
+        cloudProviderKind = resolveCloudProviderKind(for: track, database: database)
 
         var resolvedAlbum: AlbumRecord? = nil
         if track.id > 0 {
@@ -1294,7 +1467,7 @@ struct TrackInfoSheetView: View {
     }
 
     private func saveMetadata() {
-        guard isFLACFile else {
+        guard canEditMetadata else {
             saveSucceeded = false
             saveStatusMessage = "Metadata editing is currently supported for FLAC files."
             return
@@ -1303,54 +1476,41 @@ struct TrackInfoSheetView: View {
         isSaving = true
         saveStatusMessage = nil
 
+        let isCloud = track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath)
+        let shouldSyncToPCloud = syncToPCloud && isCloud && isFLACFile && playbackVM.canSyncTagsToPCloud(for: track)
+
+        let payload = TrackFLACTagPayload(
+            title: mdTitle,
+            artist: mdArtist,
+            album: mdAlbum,
+            albumArtist: mdAlbumArtist,
+            year: max(0, Int32(mdYear) ?? 0),
+            trackNumber: max(0, Int32(mdTrackNumber) ?? 0),
+            genre: mdGenre,
+            composer: mdComposer,
+            comment: mdComment,
+            publisher: mdPublisher,
+            isrc: mdIsrc,
+            bpm: UInt32(max(0, Int(mdBpm) ?? 0)),
+            artworkData: mdArtworkData
+        )
         let path = track.filePath
-        let title = mdTitle
-        let artist = mdArtist
-        let album = mdAlbum
-        let albumArtist = mdAlbumArtist
-        let year = max(0, Int32(mdYear) ?? 0)
-        let trackNumber = max(0, Int32(mdTrackNumber) ?? 0)
-        let genre = mdGenre
-        let composer = mdComposer
-        let comment = mdComment
-        let publisher = mdPublisher
-        let isrc = mdIsrc
-        let bpm = UInt32(max(0, Int(mdBpm) ?? 0))
         let trackId = track.id
-        let newArtworkData = mdArtworkData
 
         Task.detached(priority: .userInitiated) {
-            let success = UpdateFLACMetadata(
-                path,
-                title.isEmpty ? nil : title,
-                artist.isEmpty ? nil : artist,
-                album.isEmpty ? nil : album,
-                albumArtist.isEmpty ? nil : albumArtist,
-                UInt32(year),
-                UInt32(trackNumber),
-                0,
-                genre.isEmpty ? nil : genre,
-                composer.isEmpty ? nil : composer,
-                comment.isEmpty ? nil : comment,
-                publisher.isEmpty ? nil : publisher,
-                isrc.isEmpty ? nil : isrc,
-                bpm
-            )
-
-            var newArtworkFilename: String? = nil
-            if success, let artworkData = newArtworkData {
-                artworkData.withUnsafeBytes { ptr in
-                    if let baseAddress = ptr.baseAddress {
-                        _ = UpdateFLACArtwork(path, baseAddress, artworkData.count, "image/jpeg")
-                    }
+            let success = isCloud
+                ? true
+                : writeFLACTagsAndArtwork(toPath: path, payload: payload)
+            let newArtworkFilename: String? = {
+                guard success, let artworkData = payload.artworkData,
+                      let cacheDir = ImageDownsampler.artworkCacheDirectory() else {
+                    return nil
                 }
-                if let cacheDir = ImageDownsampler.artworkCacheDirectory() {
-                    newArtworkFilename = ImageDownsampler.downsampleAndCache(
-                        artworkData: artworkData,
-                        cacheDirectory: cacheDir
-                    )
-                }
-            }
+                return ImageDownsampler.downsampleAndCache(
+                    artworkData: artworkData,
+                    cacheDirectory: cacheDir
+                )
+            }()
 
             var dbUpdateSucceeded = false
             var refreshedTrack: TrackViewModel? = nil
@@ -1359,18 +1519,18 @@ struct TrackInfoSheetView: View {
                     do {
                         try self.database.updateTrackMetadata(
                             trackId: trackId,
-                            title: title,
-                            artist: artist,
-                            album: album,
-                            albumArtist: albumArtist,
-                            year: Int(year),
-                            trackNumber: Int(trackNumber),
-                            genre: genre.isEmpty ? nil : genre,
-                            composer: composer.isEmpty ? nil : composer,
-                            comment: comment.isEmpty ? nil : comment,
-                            publisher: publisher.isEmpty ? nil : publisher,
-                            isrc: isrc.isEmpty ? nil : isrc,
-                            bpm: bpm > 0 ? Int(bpm) : nil,
+                            title: payload.title,
+                            artist: payload.artist,
+                            album: payload.album,
+                            albumArtist: payload.albumArtist,
+                            year: Int(payload.year),
+                            trackNumber: Int(payload.trackNumber),
+                            genre: payload.genre.isEmpty ? nil : payload.genre,
+                            composer: payload.composer.isEmpty ? nil : payload.composer,
+                            comment: payload.comment.isEmpty ? nil : payload.comment,
+                            publisher: payload.publisher.isEmpty ? nil : payload.publisher,
+                            isrc: payload.isrc.isEmpty ? nil : payload.isrc,
+                            bpm: payload.bpm > 0 ? Int(payload.bpm) : nil,
                             artworkCachePath: newArtworkFilename
                         )
                         dbUpdateSucceeded = true
@@ -1383,10 +1543,12 @@ struct TrackInfoSheetView: View {
                 }
             }
 
+            let finalDBUpdateSucceeded = dbUpdateSucceeded
+            let finalRefreshedTrack = refreshedTrack
             await MainActor.run {
                 self.isSaving = false
-                if success && dbUpdateSucceeded {
-                    if let refreshed = refreshedTrack {
+                if success && finalDBUpdateSucceeded {
+                    if let refreshed = finalRefreshedTrack {
                         if self.playbackVM.currentTrack?.id == trackId {
                             self.playbackVM.currentTrack = refreshed
                         }
@@ -1399,12 +1561,52 @@ struct TrackInfoSheetView: View {
                     }
                     NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
                     self.saveSucceeded = true
-                    self.saveStatusMessage = "Saved Successfully!"
+                    self.saveStatusMessage = shouldSyncToPCloud
+                        ? "Saved locally — syncing source file in pCloud…"
+                        : "Saved Successfully!"
                     self.isEditing = false
+
+                    if shouldSyncToPCloud {
+                        let syncTarget = finalRefreshedTrack ?? self.track
+                        let vm = self.playbackVM
+                        Task(priority: .utility) {
+                            do {
+                                try await vm.syncTrackTagsToPCloud(track: syncTarget) { tempPath in
+                                    writeFLACTagsAndArtwork(toPath: tempPath, payload: payload)
+                                }
+                                await MainActor.run {
+                                    self.saveSucceeded = true
+                                    self.saveStatusMessage = "Saved locally & updated in pCloud!"
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    self.saveSucceeded = false
+                                    self.saveStatusMessage = "Saved locally; pCloud sync failed: \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    }
                 } else {
                     self.saveSucceeded = false
                     self.saveStatusMessage = "Could not save metadata to file."
                 }
+            }
+        }
+    }
+}
+
+private struct FlowLayoutButtons<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: spacing) {
+                content()
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading, spacing: spacing) {
+                content()
             }
         }
     }

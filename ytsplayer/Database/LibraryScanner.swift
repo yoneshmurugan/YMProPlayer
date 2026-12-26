@@ -378,6 +378,872 @@ final class LibraryScanner: ObservableObject {
         isScanning = false
     }
 
+    // MARK: - Cloud Source Sync (pCloud Direct API)
+
+    private nonisolated static let maxConcurrentCloudExtractions = 3
+    private nonisolated static let cloudUpsertBatchSize = 12
+
+    @discardableResult
+    func syncCloudSource(
+        _ source: CloudSourceRecord,
+        apiClient: PCloudAPIClient = .shared,
+        tokenStore: PCloudTokenStore = .shared
+    ) async throws -> Int {
+        try await syncCloudSourceInternal(
+            source,
+            prefetchedPubLink: nil,
+            apiClient: apiClient,
+            tokenStore: tokenStore,
+            manageScannerState: true
+        )
+    }
+
+    @discardableResult
+    func syncCloudSource(
+        _ source: CloudSourceRecord,
+        prefetchedEntries: [PCloudRemoteEntry],
+        resolvedAPIHost: String,
+        apiClient: PCloudAPIClient = .shared,
+        tokenStore: PCloudTokenStore = .shared
+    ) async throws -> Int {
+        try await syncCloudSourceInternal(
+            source,
+            prefetchedPubLink: (apiHost: resolvedAPIHost, entries: prefetchedEntries),
+            apiClient: apiClient,
+            tokenStore: tokenStore,
+            manageScannerState: true
+        )
+    }
+
+    @discardableResult
+    func syncAllCloudSources(
+        apiClient: PCloudAPIClient = .shared,
+        tokenStore: PCloudTokenStore = .shared
+    ) async throws -> Int {
+        let sources = try await Task.detached(priority: .utility) { [db = self.db] in
+            try db.fetchCloudSources()
+        }.value
+
+        scanTask?.cancel()
+        pausedScanState = nil
+        isPaused = false
+        pauseReason = nil
+        scanControlState = ScanControlState()
+
+        let syncID = UUID()
+        activeScanID = syncID
+        isScanning = true
+        isCloudSafeActive = false
+        progress = 0.0
+        scannedCount = 0
+        totalCount = 0
+        lastError = nil
+
+        defer {
+            if activeScanID == syncID {
+                isScanning = false
+                isCloudSafeActive = false
+            }
+        }
+
+        guard !sources.isEmpty else {
+            progress = 1.0
+            return 0
+        }
+
+        var totalUpserted = 0
+        var firstError: Error? = nil
+
+        for source in sources {
+            try Task.checkCancellation()
+            guard activeScanID == syncID else {
+                throw CancellationError()
+            }
+            do {
+                let count = try await syncCloudSourceInternal(
+                    source,
+                    prefetchedPubLink: nil,
+                    apiClient: apiClient,
+                    tokenStore: tokenStore,
+                    manageScannerState: false,
+                    parentSyncID: syncID
+                )
+                totalUpserted += count
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error.localizedDescription
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+
+        progress = 1.0
+        if let firstError {
+            throw firstError
+        }
+        return totalUpserted
+    }
+
+    private struct CloudAudioCandidate: Sendable {
+        let entry: PCloudRemoteEntry
+        let virtualPath: String
+    }
+
+    private enum CloudExtractionOutcome: Sendable {
+        case extracted((ArtistRecord, AlbumRecord, TrackRecord))
+        case skippedNonAudio
+        case failed(Error)
+    }
+
+    private func syncCloudSourceInternal(
+        _ source: CloudSourceRecord,
+        prefetchedPubLink: (apiHost: String, entries: [PCloudRemoteEntry])?,
+        apiClient: PCloudAPIClient,
+        tokenStore: PCloudTokenStore,
+        manageScannerState: Bool,
+        parentSyncID: UUID? = nil
+    ) async throws -> Int {
+        let syncID: UUID
+        if manageScannerState {
+            scanTask?.cancel()
+            pausedScanState = nil
+            isPaused = false
+            pauseReason = nil
+            scanControlState = ScanControlState()
+            syncID = UUID()
+            activeScanID = syncID
+            isScanning = true
+            isCloudSafeActive = false
+            progress = 0.0
+            scannedCount = 0
+            totalCount = 0
+            lastError = nil
+        } else {
+            syncID = parentSyncID ?? activeScanID ?? UUID()
+        }
+
+        defer {
+            if manageScannerState && activeScanID == syncID {
+                isScanning = false
+                isCloudSafeActive = false
+            }
+        }
+
+        do {
+            try Task.checkCancellation()
+            guard activeScanID == syncID else { throw CancellationError() }
+
+            guard let providerKind = source.providerKind else {
+                throw PCloudAPIError.unsupportedFormat
+            }
+
+            let resolvedCredentials: PCloudAccountCredentials?
+            let resolvedAPIHost: String
+            let remoteEntries: [PCloudRemoteEntry]
+
+            switch providerKind {
+            case .pcloudOAuth:
+                let creds = try Self.resolveOAuthCredentials(for: source, tokenStore: tokenStore)
+                let host = source.apiHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? creds.apiHost
+                    : source.apiHost
+                let listing = try await apiClient.listFolder(
+                    apiHost: host,
+                    accessToken: creds.accessToken,
+                    folderId: source.rootIdentifier,
+                    recursive: true
+                )
+                resolvedCredentials = creds
+                resolvedAPIHost = host
+                remoteEntries = listing.entries
+
+            case .pcloudPubLink:
+                resolvedCredentials = nil
+                if let prefetchedPubLink {
+                    resolvedAPIHost = prefetchedPubLink.apiHost
+                    remoteEntries = prefetchedPubLink.entries
+                } else {
+                    let target = Self.makePubLinkTarget(for: source)
+                    let listing = try await apiClient.showPubLink(target: target)
+                    resolvedAPIHost = listing.apiHost
+                    remoteEntries = listing.entries
+                }
+            }
+
+            try Task.checkCancellation()
+            guard activeScanID == syncID else { throw CancellationError() }
+
+            var audioCandidates: [CloudAudioCandidate] = []
+            var seenFileIds = Set<String>()
+            audioCandidates.reserveCapacity(remoteEntries.count)
+
+            for entry in remoteEntries {
+                guard !entry.isFolder,
+                      !entry.fileId.isEmpty,
+                      !entry.name.hasPrefix(".") else {
+                    continue
+                }
+                let ext = (entry.name as NSString).pathExtension.lowercased()
+                guard supportedAudioExtensions.contains(ext) else { continue }
+                guard seenFileIds.insert(entry.fileId).inserted else { continue }
+
+                let virtualPath = CloudMediaURI.virtualPath(
+                    sourceId: source.id,
+                    relativePath: entry.relativeFolderPath,
+                    fileName: entry.name
+                )
+                audioCandidates.append(CloudAudioCandidate(entry: entry, virtualPath: virtualPath))
+            }
+
+            audioCandidates.sort {
+                $0.virtualPath.localizedStandardCompare($1.virtualPath) == .orderedAscending
+            }
+
+            let remoteFileIds = Set(audioCandidates.map(\.entry.fileId))
+            let (existingIndex, existingPathsByFileId) = try await Task.detached(priority: .utility) { [db = self.db] in
+                let index = try db.fetchCloudTrackIndex(forSourceId: source.id)
+                let pathMap = try db.read { dbConn -> [String: String] in
+                    let rows = try Row.fetchAll(
+                        dbConn,
+                        sql: """
+                            SELECT cloudFileId, filePath
+                            FROM tracks
+                            WHERE cloudSourceId = ? AND cloudFileId IS NOT NULL AND cloudFileId != ''
+                            """,
+                        arguments: [source.id]
+                    )
+                    var map: [String: String] = [:]
+                    map.reserveCapacity(rows.count)
+                    for row in rows {
+                        if let fileId = row["cloudFileId"] as String?,
+                           let filePath = row["filePath"] as String? {
+                            map[fileId] = filePath
+                        }
+                    }
+                    return map
+                }
+                return (index, pathMap)
+            }.value
+
+            try Task.checkCancellation()
+            guard activeScanID == syncID else { throw CancellationError() }
+
+            let removedTrackIds = existingIndex
+                .filter { !remoteFileIds.contains($0.key) }
+                .map(\.value.trackId)
+
+            var didMutateLibrary = false
+            if !removedTrackIds.isEmpty {
+                try await Task.detached(priority: .utility) { [db = self.db] in
+                    try db.write { dbConn in
+                        let chunkSize = 500
+                        for start in stride(from: 0, to: removedTrackIds.count, by: chunkSize) {
+                            let end = min(start + chunkSize, removedTrackIds.count)
+                            let chunk = Array(removedTrackIds[start..<end])
+                            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                            try dbConn.execute(
+                                sql: "DELETE FROM playlist_tracks WHERE trackId IN (\(placeholders))",
+                                arguments: StatementArguments(chunk)
+                            )
+                            try dbConn.execute(
+                                sql: "DELETE FROM tracks WHERE id IN (\(placeholders))",
+                                arguments: StatementArguments(chunk)
+                            )
+                        }
+                        try Self.cleanupOrphanedAlbumsAndArtists(in: dbConn)
+                    }
+                }.value
+                didMutateLibrary = true
+            }
+
+            var pendingItems: [CloudAudioCandidate] = []
+            var movedItems: [(trackId: Int64, newPath: String, modifiedAt: Double?)] = []
+            var skippedCount = 0
+
+            for item in audioCandidates {
+                let entry = item.entry
+                if let existing = existingIndex[entry.fileId],
+                   existing.fileSize == entry.size,
+                   (entry.hash == nil || existing.cloudHash == entry.hash) {
+                    skippedCount += 1
+                    if existingPathsByFileId[entry.fileId] != item.virtualPath {
+                        movedItems.append((
+                            trackId: existing.trackId,
+                            newPath: item.virtualPath,
+                            modifiedAt: entry.modifiedAt
+                        ))
+                    }
+                } else if entry.size > 0 {
+                    pendingItems.append(item)
+                } else {
+                    skippedCount += 1
+                }
+            }
+
+            if !movedItems.isEmpty {
+                try await Task.detached(priority: .utility) { [db = self.db] in
+                    try db.write { dbConn in
+                        if movedItems.count > 1 {
+                            for moved in movedItems {
+                                let staging = "ymcloud://__moving__/\(moved.trackId)/\(UUID().uuidString)"
+                                try dbConn.execute(
+                                    sql: "UPDATE tracks SET filePath = ? WHERE id = ?",
+                                    arguments: [staging, moved.trackId]
+                                )
+                            }
+                        }
+                        for moved in movedItems {
+                            try dbConn.execute(
+                                sql: "UPDATE tracks SET filePath = ?, cloudModifiedAt = ? WHERE id = ?",
+                                arguments: [moved.newPath, moved.modifiedAt, moved.trackId]
+                            )
+                        }
+                    }
+                }.value
+                didMutateLibrary = true
+            }
+
+            totalCount = audioCandidates.count
+            scannedCount = skippedCount
+            progress = totalCount > 0 ? min(1.0, Double(scannedCount) / Double(totalCount)) : 1.0
+
+            var upsertedCount = 0
+            var firstNonFatalError: Error? = nil
+            let cacheDir = self.cacheDir
+            let batchSize = Self.cloudUpsertBatchSize
+            let lightweightCloudMode = UserDefaults.standard.bool(
+                forKey: ScanThrottleMode.lightweightCloudScanDefaultsKey
+            )
+
+            for chunkStart in stride(from: 0, to: pendingItems.count, by: batchSize) {
+                try Task.checkCancellation()
+                guard activeScanID == syncID else { throw CancellationError() }
+
+                let chunkEnd = min(chunkStart + batchSize, pendingItems.count)
+                let chunk = Array(pendingItems[chunkStart..<chunkEnd])
+
+                let batchResult = try await Task.detached(priority: .utility) {
+                    try await Self.extractCloudRecordsConcurrently(
+                        from: chunk,
+                        source: source,
+                        providerKind: providerKind,
+                        credentials: resolvedCredentials,
+                        resolvedAPIHost: resolvedAPIHost,
+                        apiClient: apiClient,
+                        cacheDir: cacheDir,
+                        lightweightCloudMode: lightweightCloudMode,
+                        maxConcurrency: Self.maxConcurrentCloudExtractions
+                    )
+                }.value
+
+                try Task.checkCancellation()
+                guard activeScanID == syncID else { throw CancellationError() }
+
+                if let batchErr = batchResult.firstError {
+                    lastError = batchErr.localizedDescription
+                    if firstNonFatalError == nil {
+                        firstNonFatalError = batchErr
+                    }
+                }
+
+                if !batchResult.records.isEmpty {
+                    let chunkError = await persistBatchRecords(batchResult.records, overwriteAlbumArtwork: false)
+                    if let chunkError {
+                        lastError = chunkError
+                    }
+                    upsertedCount += batchResult.records.count
+                    didMutateLibrary = true
+                }
+
+                scannedCount += chunk.count
+                if totalCount > 0 {
+                    progress = min(1.0, Double(scannedCount) / Double(totalCount))
+                }
+            }
+
+            if upsertedCount == 0 && skippedCount == 0 && !pendingItems.isEmpty, let firstNonFatalError {
+                throw firstNonFatalError
+            }
+
+            let syncedAt = Date().timeIntervalSince1970
+            try await Task.detached(priority: .utility) { [db = self.db] in
+                if resolvedAPIHost != source.apiHost {
+                    var updatedSource = source
+                    updatedSource.apiHost = resolvedAPIHost
+                    updatedSource.lastSyncedAt = syncedAt
+                    try db.upsertCloudSource(updatedSource)
+                } else {
+                    try db.updateCloudSourceSyncTimestamp(id: source.id, syncedAt: syncedAt)
+                }
+            }.value
+
+            if didMutateLibrary && db.hasPreservedUserDataSnapshot() {
+                _ = try? await Task.detached(priority: .utility) { [db = self.db] in
+                    try db.restorePreservedUserDataSnapshotIfPresent()
+                }.value
+            }
+
+            if manageScannerState {
+                progress = 1.0
+            }
+
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+            return upsertedCount
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    private nonisolated static func resolveOAuthCredentials(
+        for source: CloudSourceRecord,
+        tokenStore: PCloudTokenStore
+    ) throws -> PCloudAccountCredentials {
+        let accountId = source.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let credentials: PCloudAccountCredentials?
+        if !accountId.isEmpty {
+            credentials = try tokenStore.loadCredentials(userId: accountId)
+        } else {
+            credentials = try tokenStore.loadActiveCredentials()
+        }
+        guard let credentials else {
+            throw PCloudAPIError.invalidToken
+        }
+        return credentials
+    }
+
+    private nonisolated static func makePubLinkTarget(for source: CloudSourceRecord) -> PCloudPubLinkTarget {
+        let preferredRegion = PCloudRegion(host: source.apiHost)
+        if let parsed = try? PCloudPubLinkTarget.parse(source.rootIdentifier) {
+            return PCloudPubLinkTarget(
+                code: parsed.code,
+                preferredRegion: preferredRegion ?? parsed.preferredRegion,
+                originalURLString: parsed.originalURLString
+            )
+        }
+        return PCloudPubLinkTarget(
+            code: source.rootIdentifier,
+            preferredRegion: preferredRegion,
+            originalURLString: source.rootIdentifier
+        )
+    }
+
+    private nonisolated static func isFatalCloudSyncError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        guard let apiError = error as? PCloudAPIError else {
+            return false
+        }
+        switch apiError {
+        case .invalidToken, .linkNotFound, .trafficLimitExceeded, .missingClientID, .authCancelled, .invalidRedirect, .unsupportedFormat:
+            return true
+        case .httpError, .apiError:
+            return false
+        }
+    }
+
+    private nonisolated static func extractCloudRecordsConcurrently(
+        from items: [CloudAudioCandidate],
+        source: CloudSourceRecord,
+        providerKind: CloudProviderKind,
+        credentials: PCloudAccountCredentials?,
+        resolvedAPIHost: String,
+        apiClient: PCloudAPIClient,
+        cacheDir: URL?,
+        lightweightCloudMode: Bool,
+        maxConcurrency: Int
+    ) async throws -> (records: [(ArtistRecord, AlbumRecord, TrackRecord)], firstError: Error?) {
+        guard !items.isEmpty else { return ([], nil) }
+        let limit = max(1, min(maxConcurrency, items.count))
+
+        return try await withThrowingTaskGroup(
+            of: (Int, CloudExtractionOutcome).self,
+            returning: (records: [(ArtistRecord, AlbumRecord, TrackRecord)], firstError: Error?).self
+        ) { group in
+            var nextIndex = 0
+
+            func enqueueNext() {
+                guard !Task.isCancelled, nextIndex < items.count else { return }
+                let idx = nextIndex
+                nextIndex += 1
+                let item = items[idx]
+                group.addTask(priority: .utility) {
+                    try Task.checkCancellation()
+                    let outcome = try await Self.extractCloudRecord(
+                        for: item,
+                        source: source,
+                        providerKind: providerKind,
+                        credentials: credentials,
+                        resolvedAPIHost: resolvedAPIHost,
+                        apiClient: apiClient,
+                        cacheDir: cacheDir,
+                        lightweightCloudMode: lightweightCloudMode
+                    )
+                    return (idx, outcome)
+                }
+            }
+
+            for _ in 0..<limit {
+                enqueueNext()
+            }
+
+            var ordered: [(Int, (ArtistRecord, AlbumRecord, TrackRecord))] = []
+            ordered.reserveCapacity(items.count)
+            var firstError: Error? = nil
+
+            while let (idx, outcome) = try await group.next() {
+                switch outcome {
+                case .extracted(let record):
+                    ordered.append((idx, record))
+                case .skippedNonAudio:
+                    break
+                case .failed(let error):
+                    if isFatalCloudSyncError(error) {
+                        group.cancelAll()
+                        throw error
+                    }
+                    if firstError == nil {
+                        firstError = error
+                    }
+                }
+                enqueueNext()
+            }
+
+            ordered.sort { $0.0 < $1.0 }
+            return (records: ordered.map(\.1), firstError: firstError)
+        }
+    }
+
+    private nonisolated static let cloudSpatialContainerExtensions: Set<String> = [
+        "m4a", "mp4", "mov", "ac3", "eac3", "ec3"
+    ]
+
+    private nonisolated static func fallbackCodecName(forExtension ext: String) -> String? {
+        switch ext {
+        case "ac3": return "AC-3"
+        case "eac3", "ec3": return "E-AC-3"
+        case "flac": return "FLAC"
+        case "alac": return "ALAC"
+        case "aac": return "AAC"
+        case "mp3": return "MP3"
+        case "wav": return "PCM"
+        default: return nil
+        }
+    }
+
+    private nonisolated static func probeCloudSpatialMetadata(
+        downloadURL: URL,
+        fileExtension: String,
+        entrySize: Int64,
+        apiClient: PCloudAPIClient
+    ) async -> AudioStreamProbeResult {
+        let empty = AudioStreamProbeResult(
+            codecName: nil,
+            channelCount: 0,
+            channelLayoutLabel: nil,
+            sampleRate: 0,
+            bitDepth: 0,
+            bitrate: nil,
+            isAtmosJOC: false,
+            hasVideoTrack: false,
+            duration: 0
+        )
+        guard !Task.isCancelled else { return empty }
+
+        let hasCustomProtocols = !(apiClient.session.configuration.protocolClasses ?? []).isEmpty
+        let canUseDirectAVAsset = !hasCustomProtocols
+            || downloadURL.isFileURL
+            || downloadURL.host == "127.0.0.1"
+            || downloadURL.host == "localhost"
+
+        if canUseDirectAVAsset {
+            let directResult = await MultichannelMediaProber.probe(
+                downloadURL,
+                timeoutSeconds: Self.fallbackTimeoutSeconds
+            )
+            if Task.isCancelled {
+                return empty
+            }
+            if directResult.codecName != nil
+                || directResult.channelCount > 0
+                || directResult.sampleRate > 0
+                || directResult.hasVideoTrack {
+                return directResult
+            }
+        }
+
+        // CoreAudio's AudioFileOpenURL requires file:// URLs for raw .ac3/.eac3/.ec3 bitstreams,
+        // and custom URLProtocol mocks in tests do not intercept AVURLAsset's internal HTTP stack.
+        // Fall back to a bounded HTTP Range slice via apiClient when needed.
+        let isRawDolby = (fileExtension == "ac3" || fileExtension == "eac3" || fileExtension == "ec3")
+        let maxBoundedProbeBytes: Int64 = isRawDolby ? 262_144 : (hasCustomProtocols ? 4_194_304 : 0)
+        guard maxBoundedProbeBytes > 0, entrySize > 0 else {
+            return empty
+        }
+
+        let sliceLength = Int(min(entrySize, maxBoundedProbeBytes))
+        guard sliceLength > 0,
+              let headerData = try? await apiClient.readByteRange(url: downloadURL, offset: 0, length: sliceLength),
+              !headerData.isEmpty,
+              !Task.isCancelled else {
+            return empty
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloud_probe_\(UUID().uuidString).\(fileExtension)")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        do {
+            try headerData.write(to: tempURL, options: .atomic)
+        } catch {
+            return empty
+        }
+
+        let localProbe = await MultichannelMediaProber.probe(
+            tempURL,
+            timeoutSeconds: Self.fallbackTimeoutSeconds
+        )
+        var adjustedDuration = localProbe.duration
+        if isRawDolby,
+           entrySize > Int64(headerData.count),
+           let bitrate = localProbe.bitrate, bitrate > 0 {
+            adjustedDuration = Double(entrySize * 8) / Double(bitrate)
+        }
+        return AudioStreamProbeResult(
+            codecName: localProbe.codecName,
+            channelCount: localProbe.channelCount,
+            channelLayoutLabel: localProbe.channelLayoutLabel,
+            sampleRate: localProbe.sampleRate,
+            bitDepth: localProbe.bitDepth,
+            bitrate: localProbe.bitrate,
+            isAtmosJOC: localProbe.isAtmosJOC,
+            hasVideoTrack: localProbe.hasVideoTrack,
+            duration: adjustedDuration
+        )
+    }
+
+    private nonisolated static func extractCloudRecord(
+        for item: CloudAudioCandidate,
+        source: CloudSourceRecord,
+        providerKind: CloudProviderKind,
+        credentials: PCloudAccountCredentials?,
+        resolvedAPIHost: String,
+        apiClient: PCloudAPIClient,
+        cacheDir: URL?,
+        lightweightCloudMode: Bool = false
+    ) async throws -> CloudExtractionOutcome {
+        do {
+            let downloadURL: PCloudDownloadURL
+            switch providerKind {
+            case .pcloudOAuth:
+                guard let credentials else {
+                    throw PCloudAPIError.invalidToken
+                }
+                downloadURL = try await apiClient.getFileLink(
+                    apiHost: resolvedAPIHost,
+                    accessToken: credentials.accessToken,
+                    fileId: item.entry.fileId
+                )
+            case .pcloudPubLink:
+                downloadURL = try await apiClient.getPubLinkDownload(
+                    apiHost: resolvedAPIHost,
+                    code: source.rootIdentifier,
+                    fileId: item.entry.fileId
+                )
+            }
+
+            let virtualFileName = item.entry.name
+            let totalLength = UInt64(max(0, item.entry.size))
+            let (extractedFields, readError) = try await apiClient.runMetadataExtractionOffCooperativePool(
+                url: downloadURL.url
+            ) { cb, ctx, readContext in
+                var meta = ExtractedTrackMetadata()
+                let ok = ExtractMetadataFromStream(virtualFileName, totalLength, cb, ctx, &meta)
+                defer { ExtractedMetadata_FreeArtwork(&meta) }
+                let extracted = Self.readTagLibFields(from: &meta, succeeded: ok)
+                return (extracted, readContext.lastError)
+            }
+
+            if let readError {
+                NSLog("[LibraryScanner] Cloud range read failed for %@: %@", item.entry.name, String(describing: readError))
+                if isFatalCloudSyncError(readError) {
+                    throw readError
+                }
+                return .failed(readError)
+            }
+
+            try Task.checkCancellation()
+
+            var fields = extractedFields
+            let ext = (item.entry.name as NSString).pathExtension.lowercased()
+            let isSpatialOrDolbyContainer = Self.cloudSpatialContainerExtensions.contains(ext)
+            let isRawDolby = (ext == "ac3" || ext == "eac3" || ext == "ec3")
+            let hasTagLibCoreMetadata = fields.succeeded
+                && !fields.title.isEmpty
+                && fields.sampleRate > 0
+                && fields.duration > 0
+                && fields.channels > 0
+            let skipProbeInLightweightCloud = lightweightCloudMode
+                && hasTagLibCoreMetadata
+                && ext != "mp4"
+                && ext != "ac3"
+                && ext != "eac3"
+                && ext != "ec3"
+                && fields.channels <= 2
+
+            var codecName: String? = nil
+            var channelLayout: String? = nil
+            var isAtmosJOC = false
+            var probedBitrate: Int? = nil
+            var detectedVideoTrack = false
+
+            if !skipProbeInLightweightCloud && isSpatialOrDolbyContainer {
+                let probe = await Self.probeCloudSpatialMetadata(
+                    downloadURL: downloadURL.url,
+                    fileExtension: ext,
+                    entrySize: item.entry.size,
+                    apiClient: apiClient
+                )
+                try Task.checkCancellation()
+                detectedVideoTrack = probe.hasVideoTrack
+                if probe.sampleRate > 0 && (fields.sampleRate == 0 || probe.channelCount > 2) {
+                    fields.sampleRate = probe.sampleRate
+                }
+                if probe.channelCount > 0 && (fields.channels == 0 || probe.channelCount > 2) {
+                    fields.channels = probe.channelCount
+                }
+                if probe.duration > 0 && fields.duration <= 0 {
+                    fields.duration = probe.duration
+                }
+                if probe.bitDepth > 0 && (fields.bitDepth == 0 || probe.channelCount > 2) {
+                    fields.bitDepth = probe.bitDepth
+                }
+                probedBitrate = probe.bitrate
+                codecName = probe.codecName
+                channelLayout = probe.channelLayoutLabel
+                isAtmosJOC = probe.isAtmosJOC
+            } else if fields.channels > 2 {
+                codecName = Self.fallbackCodecName(forExtension: ext)
+                channelLayout = MultichannelMediaProber.channelLayoutLabel(
+                    layoutTag: nil,
+                    channelCount: fields.channels
+                )
+            }
+
+            if ext == "mp4" && (detectedVideoTrack || ((fields.succeeded || codecName != nil) && fields.channels <= 0 && fields.sampleRate <= 0)) {
+                return .skippedNonAudio
+            }
+
+            if isRawDolby {
+                let upperName = item.entry.name.uppercased()
+                if codecName == nil {
+                    codecName = Self.fallbackCodecName(forExtension: ext)
+                }
+                if fields.channels <= 0 {
+                    if upperName.contains("7.1.4") {
+                        fields.channels = 12
+                    } else if upperName.contains("7.1") {
+                        fields.channels = 8
+                    } else {
+                        fields.channels = 6
+                    }
+                }
+                if channelLayout == nil && fields.channels > 0 {
+                    channelLayout = MultichannelMediaProber.channelLayoutLabel(
+                        layoutTag: nil,
+                        channelCount: fields.channels
+                    )
+                }
+                if !isAtmosJOC && (ext == "eac3" || ext == "ec3") {
+                    if upperName.contains("ATMOS") || upperName.contains("JOC") {
+                        isAtmosJOC = true
+                    }
+                }
+                if fields.sampleRate <= 0 {
+                    fields.sampleRate = 48_000
+                }
+                if fields.duration <= 0 && item.entry.size > 0 {
+                    let estBitrate = (probedBitrate ?? 0) > 0 ? probedBitrate! : (ext == "ac3" ? 448_000 : 768_000)
+                    fields.duration = Double(item.entry.size * 8) / Double(estBitrate)
+                }
+            }
+
+            let folderSegments = item.entry.relativeFolderPath
+                .split(separator: "/")
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            let fallbackAlbum = folderSegments.last ?? (source.displayName.isEmpty ? "Unknown Album" : source.displayName)
+            let stemName = (item.entry.name as NSString).deletingPathExtension
+            let fallbackTitle = stemName.isEmpty ? item.entry.name : stemName
+
+            let artist = cleanArtistName(fields.rawArtist)
+            let albumArtist = cleanArtistName(fields.rawAlbumArtist)
+
+            var artworkFilename: String? = nil
+            if let cacheDir, let artworkData = fields.artworkData, !artworkData.isEmpty {
+                artworkFilename = ImageDownsampler.downsampleAndCache(
+                    artworkData: artworkData,
+                    cacheDirectory: cacheDir
+                )
+            }
+
+            let finalAlbum = fields.album.isEmpty ? fallbackAlbum : fields.album
+            let finalTitle = fields.title.isEmpty ? fallbackTitle : fields.title
+            let finalArtist = !artist.isEmpty ? artist : (!albumArtist.isEmpty ? albumArtist : "Unknown Artist")
+            let finalBitDepth = fields.bitDepth > 0 ? fields.bitDepth : 16
+            let bitrate: Int? = probedBitrate ?? ((item.entry.size > 0 && fields.duration > 0)
+                ? Int(Double(item.entry.size * 8) / fields.duration)
+                : nil)
+
+            let artistRecord = ArtistRecord(name: finalArtist)
+            let albumRecord = AlbumRecord(
+                title: finalAlbum,
+                albumArtist: albumArtist.isEmpty ? nil : albumArtist,
+                year: fields.year,
+                artworkCachePath: artworkFilename
+            )
+            let trackRecord = TrackRecord(
+                filePath: item.virtualPath,
+                title: finalTitle,
+                trackNumber: fields.trackNumber,
+                discNumber: fields.discNumber,
+                duration: fields.duration,
+                sampleRate: fields.sampleRate,
+                bitDepth: finalBitDepth,
+                channels: fields.channels,
+                lyrics: fields.lyrics,
+                fileSize: item.entry.size,
+                bitrate: bitrate,
+                genre: fields.genre.isEmpty ? nil : fields.genre,
+                composer: fields.composer.isEmpty ? nil : fields.composer,
+                comment: fields.comment.isEmpty ? nil : fields.comment,
+                publisher: fields.publisher.isEmpty ? nil : fields.publisher,
+                isrc: fields.isrc.isEmpty ? nil : fields.isrc,
+                bpm: fields.bpm,
+                codecName: codecName,
+                channelLayout: channelLayout,
+                isAtmosJOC: isAtmosJOC,
+                cloudSourceId: source.id,
+                cloudFileId: item.entry.fileId,
+                cloudHash: item.entry.hash,
+                cloudModifiedAt: item.entry.modifiedAt
+            )
+
+            return .extracted((artistRecord, albumRecord, trackRecord))
+        } catch {
+            if isFatalCloudSyncError(error) {
+                throw error
+            }
+            NSLog("[LibraryScanner] Cloud metadata extraction failed for %@: %@", item.entry.name, String(describing: error))
+            return .failed(error)
+        }
+    }
+
     // MARK: - One-Time Spatial Metadata Backfill
 
     /// Starts a lightweight one-time background backfill populating `codecName`,
@@ -422,6 +1288,8 @@ final class LibraryScanner: ObservableObject {
                             SELECT id, filePath
                             FROM tracks
                             WHERE codecName IS NULL
+                              AND cloudSourceId IS NULL
+                              AND filePath NOT LIKE 'ymcloud://%'
                               AND (channels > 2 OR channels <= 0 OR \(likeClauses))
                             """
                     )
@@ -443,6 +1311,7 @@ final class LibraryScanner: ObservableObject {
 
             for candidate in candidates {
                 if Task.isCancelled { break }
+                if CloudMediaURI.isCloudURI(candidate.filePath) { continue }
                 let candidateURL = URL(fileURLWithPath: candidate.filePath)
                 let isRemote = Self.isRemoteOrCloudVolume(candidateURL)
                 if isRemote && lightweightCloud {
@@ -999,6 +1868,8 @@ final class LibraryScanner: ObservableObject {
                             FROM tracks t
                             LEFT JOIN albums a ON a.id = t.albumId
                             WHERE t.fileSize IS NOT NULL AND t.fileSize > 0
+                              AND t.cloudSourceId IS NULL
+                              AND t.filePath NOT LIKE 'ymcloud://%'
                             """
                     )
                     for row in rows {
@@ -1027,6 +1898,9 @@ final class LibraryScanner: ObservableObject {
 
             for entry in entries {
                 if Task.isCancelled { break }
+                if CloudMediaURI.isCloudURI(entry.url.absoluteString) || CloudMediaURI.isCloudURI(entry.url.path) {
+                    continue
+                }
                 guard let known = indexedTracks[entry.url.path] else {
                     pending.append(entry.url)
                     continue
@@ -1295,7 +2169,12 @@ final class LibraryScanner: ObservableObject {
                         let pattern = Self.escapeSQLLike(folderPrefix) + "%"
                         let rows = try Row.fetchAll(
                             dbConn,
-                            sql: "SELECT id, filePath FROM tracks WHERE filePath LIKE ? ESCAPE '\\'",
+                            sql: """
+                                SELECT id, filePath FROM tracks
+                                WHERE filePath LIKE ? ESCAPE '\\'
+                                  AND cloudSourceId IS NULL
+                                  AND filePath NOT LIKE 'ymcloud://%'
+                                """,
                             arguments: [pattern]
                         )
 
@@ -1312,15 +2191,7 @@ final class LibraryScanner: ObservableObject {
                     }
 
                     if deletedCount > 0 {
-                        try dbConn.execute(sql: """
-                            DELETE FROM albums
-                            WHERE id NOT IN (SELECT DISTINCT albumId FROM tracks WHERE albumId IS NOT NULL)
-                        """)
-                        try dbConn.execute(sql: """
-                            DELETE FROM artists
-                            WHERE id NOT IN (SELECT DISTINCT artistId FROM tracks WHERE artistId IS NOT NULL)
-                              AND id NOT IN (SELECT DISTINCT artistId FROM albums WHERE artistId IS NOT NULL)
-                        """)
+                        try Self.cleanupOrphanedAlbumsAndArtists(in: dbConn)
                     }
                 }
             } catch {
@@ -1522,13 +2393,19 @@ final class LibraryScanner: ObservableObject {
     }
 
     private nonisolated static func extractTagLibFields(for url: URL) -> TagLibExtractedFields {
-        var fields = TagLibExtractedFields()
         var meta = ExtractedTrackMetadata()
         let success = ExtractFLACMetadata(url.path, &meta)
         defer { ExtractedMetadata_FreeArtwork(&meta) }
+        return readTagLibFields(from: &meta, succeeded: success)
+    }
 
-        fields.succeeded = success
-        guard success else { return fields }
+    private nonisolated static func readTagLibFields(
+        from meta: inout ExtractedTrackMetadata,
+        succeeded: Bool
+    ) -> TagLibExtractedFields {
+        var fields = TagLibExtractedFields()
+        fields.succeeded = succeeded
+        guard succeeded else { return fields }
 
         fields.title = readFixedCString(meta.title, capacity: 512)
         fields.rawArtist = readFixedCString(meta.artist, capacity: 512)
@@ -2073,6 +2950,39 @@ final class LibraryScanner: ObservableObject {
 
     // MARK: - Database Upsert
 
+    private nonisolated static func cleanupOrphanedAlbumsAndArtists(in dbConn: Database) throws {
+        try dbConn.execute(sql: """
+            DELETE FROM albums
+            WHERE NOT EXISTS (
+                SELECT 1 FROM tracks WHERE tracks.albumId = albums.id
+            )
+        """)
+        try dbConn.execute(sql: """
+            DELETE FROM artists
+            WHERE NOT EXISTS (
+                SELECT 1 FROM tracks WHERE tracks.artistId = artists.id
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM albums WHERE albums.artistId = artists.id
+            )
+        """)
+    }
+
+    private nonisolated static func cloudFolderPrefix(for virtualPath: String) -> String {
+        if let parsed = CloudMediaURI.parse(virtualPath) {
+            let root = CloudMediaURI.virtualRoot(sourceId: parsed.sourceId)
+            if let lastSlash = parsed.relativePath.lastIndex(of: "/") {
+                let relDir = String(parsed.relativePath[..<lastSlash])
+                return relDir.isEmpty ? "\(root)/" : "\(root)/\(relDir)/"
+            }
+            return "\(root)/"
+        }
+        if let lastSlash = virtualPath.lastIndex(of: "/") {
+            return String(virtualPath[...lastSlash])
+        }
+        return virtualPath.hasSuffix("/") ? virtualPath : virtualPath + "/"
+    }
+
     private nonisolated static func upsertTrackRecord(
         in dbConn: Database,
         artistRec: ArtistRecord,
@@ -2101,12 +3011,24 @@ final class LibraryScanner: ObservableObject {
             }
         }
 
-        // 2. Check for existing Track by filePath before album resolution
-        let existingTrack = try TrackRecord.fetchOne(
-            dbConn,
-            sql: "SELECT * FROM tracks WHERE filePath = ?",
-            arguments: [trackRec.filePath]
-        )
+        // 2. Check for existing Track by cloud identity or filePath before album resolution
+        let existingTrack: TrackRecord?
+        if let cloudSourceId = trackRec.cloudSourceId,
+           let cloudFileId = trackRec.cloudFileId,
+           !cloudFileId.isEmpty,
+           let byCloudId = try TrackRecord.fetchOne(
+               dbConn,
+               sql: "SELECT * FROM tracks WHERE cloudSourceId = ? AND cloudFileId = ? LIMIT 1",
+               arguments: [cloudSourceId, cloudFileId]
+           ) {
+            existingTrack = byCloudId
+        } else {
+            existingTrack = try TrackRecord.fetchOne(
+                dbConn,
+                sql: "SELECT * FROM tracks WHERE filePath = ?",
+                arguments: [trackRec.filePath]
+            )
+        }
 
         // 3. Resolve Album Artist
         let resolvedAlbumArtistName = albumRec.albumArtist ?? artistRec.name
@@ -2131,8 +3053,13 @@ final class LibraryScanner: ObservableObject {
         }
 
         // 4. Resolve existing Album by folder-grouping (escaped LIKE) OR exact (title, artistId, year)
-        let folderPath = URL(fileURLWithPath: trackRec.filePath).deletingLastPathComponent().path
-        let folderPrefix = folderPath.hasSuffix("/") ? folderPath : folderPath + "/"
+        let folderPrefix: String
+        if trackRec.cloudSourceId != nil || CloudMediaURI.isCloudURI(trackRec.filePath) {
+            folderPrefix = cloudFolderPrefix(for: trackRec.filePath)
+        } else {
+            let folderPath = URL(fileURLWithPath: trackRec.filePath).deletingLastPathComponent().path
+            folderPrefix = folderPath.hasSuffix("/") ? folderPath : folderPath + "/"
+        }
         let escapedFolderPattern = escapeSQLLike(folderPrefix) + "%"
 
         let folderAlbum = try AlbumRecord.fetchOne(dbConn, sql: """
@@ -2188,6 +3115,10 @@ final class LibraryScanner: ObservableObject {
         var track = trackRec
         track.albumId = finalAlbumId
         track.artistId = trackArtistId
+        track.cloudSourceId = trackRec.cloudSourceId
+        track.cloudFileId = trackRec.cloudFileId
+        track.cloudHash = trackRec.cloudHash
+        track.cloudModifiedAt = trackRec.cloudModifiedAt
 
         if let existingTrack, let existingId = existingTrack.id {
             track.id = existingId
@@ -2206,6 +3137,11 @@ final class LibraryScanner: ObservableObject {
             scannedCount = 0
             totalCount = 0
             progress = 0
+        }
+
+        if options.clearCloudSources {
+            CloudAudioCacheManager.shared.cancelAllPrefetches()
+            try? CloudAudioCacheManager.shared.clearCache()
         }
 
         let db = self.db
@@ -2279,6 +3215,10 @@ final class LibraryScanner: ObservableObject {
         try? await Task.detached(priority: .utility) { [db = self.db] in
             try? db.clearLibrary()
         }.value
+
+        // Clear stream cache
+        CloudAudioCacheManager.shared.cancelAllPrefetches()
+        try? CloudAudioCacheManager.shared.clearCache()
 
         // Clear artwork cache
         if let cacheDir = self.cacheDir {

@@ -241,11 +241,10 @@ struct ArtistContextMenu: View {
             }
         }
         Divider()
-        Button {
-            LibraryFinderHelper.revealFirstTrack(forArtistId: artist.id)
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
+        CloudTrackCollectionLocationMenuItems(
+            tracks: libraryVM.fetchTracks(for: artist),
+            playbackVM: playbackVM
+        )
     }
 }
 

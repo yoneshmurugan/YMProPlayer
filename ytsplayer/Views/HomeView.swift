@@ -579,52 +579,6 @@ private enum HomeViewQuickPicksHelper {
 }
 
 private enum HomeViewFinderResolver {
-    static func showFirstTrackInFinder(forAlbumId albumId: Int64) {
-        Task {
-            let path = await Task.detached(priority: .userInitiated) { () -> String? in
-                try? AppDatabase.shared.read { db in
-                    try String.fetchOne(db, sql: """
-                        SELECT tracks.filePath
-                        FROM tracks
-                        WHERE tracks.albumId IN (
-                            SELECT a.id FROM albums a
-                            WHERE a.title COLLATE NOCASE = (SELECT title FROM albums WHERE id = ?)
-                        )
-                        ORDER BY tracks.discNumber, tracks.trackNumber, tracks.title COLLATE NOCASE
-                        LIMIT 1
-                    """, arguments: [albumId])
-                }
-            }.value
-            if let path, !path.isEmpty {
-                await MainActor.run {
-                    PlaybackViewModel.showInFinder(path: path)
-                }
-            }
-        }
-    }
-
-    static func showFirstTrackInFinder(forArtistId artistId: Int64) {
-        Task {
-            let path = await Task.detached(priority: .userInitiated) { () -> String? in
-                try? AppDatabase.shared.read { db in
-                    try String.fetchOne(db, sql: """
-                        SELECT tracks.filePath
-                        FROM tracks
-                        LEFT JOIN albums ON albums.id = tracks.albumId
-                        WHERE tracks.artistId = ?
-                        ORDER BY albums.year DESC, albums.title COLLATE NOCASE, tracks.discNumber, tracks.trackNumber
-                        LIMIT 1
-                    """, arguments: [artistId])
-                }
-            }.value
-            if let path, !path.isEmpty {
-                await MainActor.run {
-                    PlaybackViewModel.showInFinder(path: path)
-                }
-            }
-        }
-    }
-
     static func navigateToArtist(for album: AlbumViewModel, playbackVM: PlaybackViewModel) {
         let albumId = album.id
         let artistName = album.artistName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -808,11 +762,7 @@ private struct ContinueListeningHeroCard: View {
                     } label: {
                         Label("Copy Info", systemImage: "doc.on.doc")
                     }
-                    Button {
-                        PlaybackViewModel.showInFinder(path: track.filePath)
-                    } label: {
-                        Label("Show in Finder", systemImage: "folder")
-                    }
+                    CloudTrackLocationMenuItems(track: track, playbackVM: playbackVM)
                 } else if let album = fallbackAlbum {
                     AlbumContextMenuHome(
                         album: album,
@@ -1212,11 +1162,10 @@ struct AlbumContextMenuHome: View {
             Label("Go to Artist", systemImage: "music.mic")
         }
         Divider()
-        Button {
-            HomeViewFinderResolver.showFirstTrackInFinder(forAlbumId: album.id)
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
+        CloudTrackCollectionLocationMenuItems(
+            tracks: libraryVM.fetchTracks(for: album),
+            playbackVM: playbackVM
+        )
     }
 }
 
@@ -1263,11 +1212,10 @@ private struct ArtistContextMenuHome: View {
             }
         }
         Divider()
-        Button {
-            HomeViewFinderResolver.showFirstTrackInFinder(forArtistId: artist.id)
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
+        CloudTrackCollectionLocationMenuItems(
+            tracks: libraryVM.fetchTracks(for: artist),
+            playbackVM: playbackVM
+        )
     }
 }
 
@@ -1508,11 +1456,15 @@ struct RecentTrackCell: View, Equatable {
             menu.addItem(.separator())
         }
 
-        let showInFinderItem = ClosureMenuItem(title: "Show in Finder") {
-            PlaybackViewModel.showInFinder(path: track.filePath)
+        CloudLocationHelper.appendLocationMenuItems(
+            to: menu,
+            for: track,
+            playbackVM: playbackVM
+        ) { title, symbol, handler in
+            let item = ClosureMenuItem(title: title, handler: handler)
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            return item
         }
-        showInFinderItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Show in Finder")
-        menu.addItem(showInFinderItem)
 
         if let event = NSApp.currentEvent,
            let window = event.window,
@@ -1570,11 +1522,7 @@ struct RecentTrackCell: View, Equatable {
         } else {
             Divider()
         }
-        Button {
-            PlaybackViewModel.showInFinder(path: track.filePath)
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
+        CloudTrackLocationMenuItems(track: track, playbackVM: playbackVM)
     }
 }
 

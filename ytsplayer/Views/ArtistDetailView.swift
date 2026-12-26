@@ -85,13 +85,7 @@ struct ArtistDetailView: View {
                                 }
                                 Divider()
                             }
-                            Button {
-                                if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forArtistId: displayArtist.id) {
-                                    PlaybackViewModel.showInFinder(path: path)
-                                }
-                            } label: {
-                                Label("Show in Finder", systemImage: "folder")
-                            }
+                            cloudOrFinderMenuItems(for: tracks)
                         }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -212,13 +206,7 @@ struct ArtistDetailView: View {
 
                                 Divider()
 
-                                Button {
-                                    if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forArtistId: displayArtist.id) {
-                                        PlaybackViewModel.showInFinder(path: path)
-                                    }
-                                } label: {
-                                    Label("Show in Finder", systemImage: "folder")
-                                }
+                                cloudOrFinderMenuItems(for: tracks)
                             } label: {
                                 Image(systemName: "ellipsis")
                                     .font(.system(size: 13, weight: .semibold))
@@ -321,11 +309,7 @@ struct ArtistDetailView: View {
                                     } label: {
                                         Label("Go to Album", systemImage: "square.stack")
                                     }
-                                    Button {
-                                        PlaybackViewModel.showInFinder(path: firstTrack.filePath)
-                                    } label: {
-                                        Label("Show in Finder", systemImage: "folder")
-                                    }
+                                    cloudOrFinderMenuItems(for: section.items.map(\.track))
                                 }
                             }
                     }
@@ -394,37 +378,101 @@ struct ArtistDetailView: View {
             }
         }
         .sheet(isPresented: $showEditArtistSheet) {
-            ArtistNameEditSheet(currentName: displayArtist.name) { newName in
-                await saveEditedArtistName(newName)
+            let summary = cloudSyncSummary(for: tracks)
+            ArtistNameEditSheet(
+                currentName: displayArtist.name,
+                hasOAuthCloudFLAC: summary.hasOAuthFLAC,
+                hasPubLinkCloud: summary.hasPubLink
+            ) { newName, syncToPCloud in
+                await saveEditedArtistName(newName, syncToPCloud: syncToPCloud)
             }
         }
     }
 
+    @ViewBuilder
+    private func cloudOrFinderMenuItems(for targetTracks: [TrackViewModel]) -> some View {
+        let allCloudTracks = !targetTracks.isEmpty && targetTracks.allSatisfy(\.isCloudTrack)
+        if allCloudTracks, let firstCloud = targetTracks.first {
+            Button {
+                playbackVM.openInPCloudWeb(for: firstCloud)
+            } label: {
+                Label("Open Folder in pCloud Web", systemImage: "safari")
+            }
+            if let cachedURL = playbackVM.cachedCloudAudioURL(for: firstCloud) {
+                Button {
+                    PlaybackViewModel.showInFinder(path: cachedURL.path)
+                } label: {
+                    Label("Reveal Cached Audio in Finder", systemImage: "folder")
+                }
+            }
+            Button {
+                playbackVM.copyCloudURI(for: firstCloud)
+            } label: {
+                Label("Copy Cloud URI", systemImage: "doc.on.doc")
+            }
+        } else if let firstLocal = targetTracks.first(where: { !$0.isCloudTrack }) {
+            Button {
+                PlaybackViewModel.showInFinder(path: firstLocal.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        } else if targetTracks.isEmpty,
+                  let path = LibraryFinderHelper.firstTrackPath(forArtistId: displayArtist.id),
+                  !CloudMediaURI.isCloudURI(path) {
+            Button {
+                PlaybackViewModel.showInFinder(path: path)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        }
+    }
+
+    private func cloudSyncSummary(for tracks: [TrackViewModel]) -> (hasOAuthFLAC: Bool, hasPubLink: Bool) {
+        var hasOAuthFLAC = false
+        var hasPubLink = false
+        var kindCache: [String: CloudProviderKind?] = [:]
+        for track in tracks where track.isCloudTrack {
+            let ext = (track.filePath as NSString).pathExtension.lowercased()
+            if ext == "flac" && playbackVM.canSyncTagsToPCloud(for: track) {
+                hasOAuthFLAC = true
+            }
+            if let sourceId = track.cloudSourceId ?? CloudMediaURI.parse(track.filePath)?.sourceId,
+               !sourceId.isEmpty {
+                let kind: CloudProviderKind?
+                if let cached = kindCache[sourceId] {
+                    kind = cached
+                } else {
+                    let fetched = (try? AppDatabase.shared.fetchCloudSource(id: sourceId))?.providerKind
+                    kindCache[sourceId] = fetched
+                    kind = fetched
+                }
+                if kind == .pcloudPubLink {
+                    hasPubLink = true
+                }
+            }
+        }
+        return (hasOAuthFLAC, hasPubLink)
+    }
+
     @MainActor
-    private func saveEditedArtistName(_ newName: String) async {
+    private func saveEditedArtistName(_ newName: String, syncToPCloud: Bool) async {
         let targetId = displayArtist.id
         let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return }
         guard let result = try? AppDatabase.shared.renameArtist(artistId: targetId, newName: cleanName) else { return }
 
-        let affectedTracks = result.affectedTracks
+        // Skip raw UpdateFLACMetadata on ymcloud:// paths since they are virtual URIs.
+        let localFLACTracks = result.affectedTracks.filter {
+            !$0.isCloudTrack &&
+            !CloudMediaURI.isCloudURI($0.filePath) &&
+            ($0.filePath as NSString).pathExtension.lowercased() == "flac"
+        }
         await Task.detached(priority: .utility) {
-            for track in affectedTracks where (track.filePath as NSString).pathExtension.lowercased() == "flac" {
-                _ = UpdateFLACMetadata(
-                    track.filePath,
-                    track.title.isEmpty ? nil : track.title,
-                    cleanName,
-                    (track.albumTitle?.isEmpty == false) ? track.albumTitle : nil,
-                    nil,
-                    0,
-                    UInt32(max(0, track.trackNumber ?? 0)),
-                    UInt32(max(0, track.discNumber ?? 0)),
-                    (track.genre?.isEmpty == false) ? track.genre : nil,
-                    (track.composer?.isEmpty == false) ? track.composer : nil,
-                    (track.comment?.isEmpty == false) ? track.comment : nil,
-                    (track.publisher?.isEmpty == false) ? track.publisher : nil,
-                    (track.isrc?.isEmpty == false) ? track.isrc : nil,
-                    UInt32(max(0, track.bpm ?? 0))
+            for track in localFLACTracks {
+                _ = Self.writeArtistTrackFLACTags(
+                    toPath: track.filePath,
+                    track: track,
+                    artistName: cleanName
                 )
             }
         }.value
@@ -441,6 +489,57 @@ struct ArtistDetailView: View {
             userInfo: ["artistId": result.updatedArtistId]
         )
         NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+
+        if syncToPCloud {
+            let oauthCloudFLACTracks = result.affectedTracks.filter {
+                ($0.isCloudTrack || CloudMediaURI.isCloudURI($0.filePath)) &&
+                ($0.filePath as NSString).pathExtension.lowercased() == "flac" &&
+                playbackVM.canSyncTagsToPCloud(for: $0)
+            }
+            if !oauthCloudFLACTracks.isEmpty {
+                let vm = playbackVM
+                Task(priority: .utility) {
+                    for track in oauthCloudFLACTracks {
+                        do {
+                            try await vm.syncTrackTagsToPCloud(track: track) { tempPath in
+                                Self.writeArtistTrackFLACTags(
+                                    toPath: tempPath,
+                                    track: track,
+                                    artistName: cleanName
+                                )
+                            }
+                        } catch {
+                            await MainActor.run {
+                                vm.errorMessage = "pCloud tag sync failed for \(track.title): \(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func writeArtistTrackFLACTags(
+        toPath filePath: String,
+        track: TrackViewModel,
+        artistName: String
+    ) -> Bool {
+        UpdateFLACMetadata(
+            filePath,
+            track.title.isEmpty ? nil : track.title,
+            artistName,
+            (track.albumTitle?.isEmpty == false) ? track.albumTitle : nil,
+            nil,
+            0,
+            UInt32(max(0, track.trackNumber ?? 0)),
+            UInt32(max(0, track.discNumber ?? 0)),
+            (track.genre?.isEmpty == false) ? track.genre : nil,
+            (track.composer?.isEmpty == false) ? track.composer : nil,
+            (track.comment?.isEmpty == false) ? track.comment : nil,
+            (track.publisher?.isEmpty == false) ? track.publisher : nil,
+            (track.isrc?.isEmpty == false) ? track.isrc : nil,
+            UInt32(max(0, track.bpm ?? 0))
+        )
     }
 
     @ViewBuilder
@@ -788,14 +887,24 @@ private struct ArtistDetailFlowLayout: Layout {
 
 private struct ArtistNameEditSheet: View {
     let currentName: String
-    let onSave: (String) async -> Void
+    let hasOAuthCloudFLAC: Bool
+    let hasPubLinkCloud: Bool
+    let onSave: (String, Bool) async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
+    @State private var syncToPCloud = false
     @State private var isSaving = false
 
-    init(currentName: String, onSave: @escaping (String) async -> Void) {
+    init(
+        currentName: String,
+        hasOAuthCloudFLAC: Bool = false,
+        hasPubLinkCloud: Bool = false,
+        onSave: @escaping (String, Bool) async -> Void
+    ) {
         self.currentName = currentName
+        self.hasOAuthCloudFLAC = hasOAuthCloudFLAC
+        self.hasPubLinkCloud = hasPubLinkCloud
         self.onSave = onSave
         self._name = State(initialValue: currentName)
     }
@@ -812,6 +921,17 @@ private struct ArtistNameEditSheet: View {
             TextField("Artist Name", text: $name)
                 .textFieldStyle(.roundedBorder)
 
+            if hasOAuthCloudFLAC {
+                Toggle("Also update source files in pCloud (re-upload)", isOn: $syncToPCloud)
+                    .font(.system(size: 12))
+            }
+
+            if hasPubLinkCloud {
+                Label("Share Link tracks are read-only on pCloud — saved locally", systemImage: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
@@ -819,8 +939,9 @@ private struct ArtistNameEditSheet: View {
                 Button {
                     guard !isSaving else { return }
                     isSaving = true
+                    let shouldSyncToPCloud = syncToPCloud
                     Task { @MainActor in
-                        await onSave(name)
+                        await onSave(name, shouldSyncToPCloud)
                         isSaving = false
                         dismiss()
                     }
@@ -837,6 +958,6 @@ private struct ArtistNameEditSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 380)
+        .frame(width: 400)
     }
 }

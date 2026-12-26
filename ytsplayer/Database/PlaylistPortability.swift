@@ -51,7 +51,9 @@ enum PlaylistPortability {
 
             lines.append("#EXTINF:\(secondsInt),\(displayTitle)")
 
-            if useRelativePaths {
+            if track.isCloudTrack || CloudMediaURI.isCloudURI(track.filePath) {
+                lines.append(track.filePath)
+            } else if useRelativePaths {
                 let targetURL = URL(fileURLWithPath: track.filePath)
                 lines.append(relativePath(from: baseDir, to: targetURL))
             } else {
@@ -119,6 +121,16 @@ enum PlaylistPortability {
         var seenImportPaths = Set<String>()
 
         for rawEntry in parsed.entries {
+            let trimmedEntry = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if CloudMediaURI.isCloudURI(trimmedEntry) || trimmedEntry.lowercased().hasPrefix("ymcloud://") {
+                if let cloudTrackId = try lookupCloudTrackId(trimmedEntry, in: db) {
+                    entries.append(.matched(trackId: cloudTrackId))
+                } else {
+                    entries.append(.missing(path: trimmedEntry))
+                }
+                continue
+            }
+
             guard let resolvedURL = resolveEntryURL(rawEntry, relativeTo: playlistDir) else {
                 entries.append(.missing(path: rawEntry))
                 continue
@@ -258,6 +270,9 @@ enum PlaylistPortability {
     private static func resolveEntryURL(_ rawEntry: String, relativeTo playlistDir: URL) -> URL? {
         let trimmed = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if CloudMediaURI.isCloudURI(trimmed) || trimmed.lowercased().hasPrefix("ymcloud://") {
+            return nil
+        }
 
         if trimmed.lowercased().hasPrefix("file://") {
             if let parsed = URL(string: trimmed), parsed.isFileURL {
@@ -297,6 +312,25 @@ enum PlaylistPortability {
             return URL(fileURLWithPath: expanded).standardizedFileURL
         }
         return URL(fileURLWithPath: path, relativeTo: baseDir).standardizedFileURL
+    }
+
+    private static func lookupCloudTrackId(_ virtualPath: String, in db: DatabasePool) throws -> Int64? {
+        var candidates = [virtualPath]
+        if virtualPath.contains("%"), let decoded = virtualPath.removingPercentEncoding, decoded != virtualPath {
+            candidates.append(decoded)
+        }
+        return try db.read { dbConn in
+            for path in candidates {
+                if let trackId = try Int64.fetchOne(
+                    dbConn,
+                    sql: "SELECT id FROM tracks WHERE filePath = ? LIMIT 1",
+                    arguments: [path]
+                ) {
+                    return trackId
+                }
+            }
+            return nil
+        }
     }
 
     private static func lookupTrackId(for url: URL, in db: DatabasePool) throws -> Int64? {

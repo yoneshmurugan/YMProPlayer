@@ -3,6 +3,7 @@
 
 import SwiftUI
 import AppKit
+import GRDB
 
 struct HierarchyItem: Identifiable, Equatable {
     let id: String
@@ -12,6 +13,60 @@ struct HierarchyItem: Identifiable, Equatable {
     let artworkPath: String?
     let trackId: Int64?
     var track: TrackViewModel? = nil
+    var isCloud: Bool = false
+    var cloudSource: CloudSourceRecord? = nil
+}
+
+private func makeCloudURL(fromVirtualPath virtualPath: String) -> URL {
+    CloudMediaURI.folderURL(fromVirtualPath: virtualPath)
+}
+
+private func virtualPath(from url: URL) -> String? {
+    CloudMediaURI.virtualPath(from: url)
+}
+
+private func folderKeyPath(for url: URL) -> String {
+    virtualPath(from: url) ?? url.standardizedFileURL.path
+}
+
+private func formatHierarchyDuration(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "" }
+    let total = Int(seconds.rounded())
+    return String(format: "%d:%02d", total / 60, total % 60)
+}
+
+@MainActor
+private func openCloudItemInPCloudWeb(
+    _ item: HierarchyItem,
+    libraryVM: LibraryViewModel,
+    playbackVM: PlaybackViewModel
+) {
+    if let track = item.track {
+        playbackVM.openInPCloudWeb(for: track)
+        return
+    }
+    let keyPath = folderKeyPath(for: item.url)
+    if let firstTrack = libraryVM.fetchFirstTrackInFolder(path: keyPath) {
+        playbackVM.openInPCloudWeb(for: firstTrack)
+        return
+    }
+    let source: CloudSourceRecord? = item.cloudSource ?? {
+        guard let parsed = CloudMediaURI.parse(keyPath) else { return nil }
+        return try? AppEnvironment.shared.db.fetchCloudSource(id: parsed.sourceId)
+    }()
+    guard let source else { return }
+    let webURL: URL?
+    switch source.providerKind {
+    case .pcloudPubLink:
+        webURL = PCloudAPIClient.shared.webPubLinkURL(targetOrCode: source.rootIdentifier, apiHost: source.apiHost)
+    case .pcloudOAuth:
+        webURL = PCloudAPIClient.shared.webFolderURL(apiHost: source.apiHost, folderId: source.rootIdentifier)
+    case .none:
+        webURL = nil
+    }
+    if let webURL {
+        NSWorkspace.shared.open(webURL)
+    }
 }
 
 struct HierarchyView: View {
@@ -35,7 +90,7 @@ struct HierarchyView: View {
     private let gridColumns = [GridItem(.adaptive(minimum: 185, maximum: 235), spacing: 18)]
     
     var body: some View {
-        let segments = breadcrumbSegments
+        let segments = breadcrumbItems
         VStack(spacing: 0) {
             // Header
             HStack(spacing: 10) {
@@ -67,7 +122,7 @@ struct HierarchyView: View {
                             }
                             .buttonStyle(.plain)
 
-                            ForEach(Array(segments.enumerated()), id: \.offset) { idx, segmentURL in
+                            ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
                                 let isLast = idx == segments.count - 1
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10, weight: .semibold))
@@ -75,9 +130,9 @@ struct HierarchyView: View {
 
                                 Button(action: {
                                     guard !isLast else { return }
-                                    navigateToBreadcrumb(segmentURL)
+                                    navigateToBreadcrumb(segment.url)
                                 }) {
-                                    Text(segmentURL.lastPathComponent)
+                                    Text(segment.title)
                                         .font(.system(size: 15, weight: isLast ? .bold : .regular))
                                         .foregroundStyle(isLast ? Color.primary : Color.primary.opacity(0.6))
                                         .lineLimit(1)
@@ -85,7 +140,7 @@ struct HierarchyView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isLast)
-                                .help(segmentURL.path)
+                                .help(segment.helpText)
                             }
                         }
                         .padding(.vertical, 2)
@@ -95,6 +150,7 @@ struct HierarchyView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let current = currentPath {
+                    let currentTitle = segments.last?.title ?? current.lastPathComponent
                     Button {
                         shuffleFolder(current, libraryVM: libraryVM, playbackVM: playbackVM)
                     } label: {
@@ -109,7 +165,7 @@ struct HierarchyView: View {
                             .foregroundStyle(.primary.opacity(0.9))
                     }
                     .buttonStyle(.plain)
-                    .help("Shuffle all tracks in \(current.lastPathComponent)")
+                    .help("Shuffle all tracks in \(currentTitle)")
                 }
 
                 if let onSearchTapped = onSearchTapped {
@@ -253,6 +309,16 @@ struct HierarchyView: View {
                 scanCurrentFolder()
             }
         }
+        .onChange(of: libraryVM.cloudSources) { _, newSources in
+            if let current = currentPath,
+               let vPath = virtualPath(from: current),
+               let parsed = CloudMediaURI.parse(vPath),
+               !newSources.contains(where: { $0.id == parsed.sourceId }) {
+                navigateToBreadcrumb(nil)
+            } else if currentPath == nil {
+                scanCurrentFolder()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
             scanCurrentFolder(showSpinner: false)
         }
@@ -273,8 +339,41 @@ struct HierarchyView: View {
     
     // MARK: - Navigation
 
-    private var breadcrumbSegments: [URL] {
+    private struct BreadcrumbSegment {
+        let url: URL
+        let title: String
+        let helpText: String
+    }
+
+    private var breadcrumbItems: [BreadcrumbSegment] {
         guard let currentPath else { return [] }
+
+        if let vPath = virtualPath(from: currentPath),
+           let parsed = CloudMediaURI.parse(vPath) {
+            let source = libraryVM.cloudSources.first(where: { $0.id == parsed.sourceId })
+                ?? (try? AppEnvironment.shared.db.fetchCloudSource(id: parsed.sourceId))
+            let rootVPath = CloudMediaURI.virtualRoot(sourceId: parsed.sourceId)
+            var segments = [
+                BreadcrumbSegment(
+                    url: makeCloudURL(fromVirtualPath: rootVPath),
+                    title: source?.displayName ?? parsed.sourceId,
+                    helpText: rootVPath
+                )
+            ]
+            var runningPath = rootVPath
+            for part in parsed.relativePath.split(separator: "/").map(String.init) where !part.isEmpty {
+                runningPath += "/\(part)"
+                segments.append(
+                    BreadcrumbSegment(
+                        url: makeCloudURL(fromVirtualPath: runningPath),
+                        title: part,
+                        helpText: runningPath
+                    )
+                )
+            }
+            return segments
+        }
+
         let current = currentPath.standardizedFileURL
         let currentComponents = current.pathComponents
 
@@ -288,21 +387,23 @@ struct HierarchyView: View {
             .max { $0.pathComponents.count < $1.pathComponents.count }
 
         if let root = matchingRoot {
-            var segments: [URL] = [root]
+            var segments: [BreadcrumbSegment] = [
+                BreadcrumbSegment(url: root, title: root.lastPathComponent, helpText: root.path)
+            ]
             var cursor = root
             for component in currentComponents.dropFirst(root.pathComponents.count) {
                 cursor = cursor.appendingPathComponent(component)
-                segments.append(cursor)
+                segments.append(BreadcrumbSegment(url: cursor, title: cursor.lastPathComponent, helpText: cursor.path))
             }
             return segments
         }
 
         // Fallback for folders outside configured library roots: history + currentPath.
-        var fallback: [URL] = []
+        var fallback: [BreadcrumbSegment] = []
         var seenPaths = Set<String>()
         for url in history.compactMap({ $0?.standardizedFileURL }) + [current] {
             if seenPaths.insert(url.path).inserted {
-                fallback.append(url)
+                fallback.append(BreadcrumbSegment(url: url, title: url.lastPathComponent, helpText: url.path))
             }
         }
         return fallback
@@ -317,14 +418,14 @@ struct HierarchyView: View {
             return
         }
 
-        let targetStandardized = targetURL.standardizedFileURL
-        let segments = breadcrumbSegments
-        if let idx = segments.firstIndex(where: { $0.standardizedFileURL.path == targetStandardized.path }) {
-            history = [nil] + segments.prefix(idx).map { Optional($0) }
+        let targetKey = folderKeyPath(for: targetURL)
+        let segments = breadcrumbItems
+        if let idx = segments.firstIndex(where: { folderKeyPath(for: $0.url) == targetKey }) {
+            history = [nil] + segments.prefix(idx).map { Optional($0.url) }
         } else {
             history = [nil]
         }
-        currentPath = targetStandardized
+        currentPath = virtualPath(from: targetURL) != nil ? makeCloudURL(fromVirtualPath: targetKey) : targetURL.standardizedFileURL
         scanCurrentFolder()
     }
     
@@ -356,30 +457,45 @@ struct HierarchyView: View {
     private func scanCurrentFolder(showSpinner: Bool = true) {
         folderLoadTask?.cancel()
         guard let url = currentPath else {
-            // Root level: show all configured library folders (resolving a song cover inside each)
+            // Root level: show local configured library folders AND synced pCloud virtual sources
             isScanning = false
-            let initialRootItems = libraryVM.libraryFolders.map { folderURL in
+            let localRootItems = libraryVM.libraryFolders.map { folderURL in
                 HierarchyItem(
                     id: folderURL.path,
                     url: folderURL,
                     name: folderURL.lastPathComponent,
                     isDirectory: true,
                     artworkPath: nil,
-                    trackId: nil
+                    trackId: nil,
+                    isCloud: false
                 )
             }
+            let cloudRootItems = libraryVM.cloudSources.map { source in
+                HierarchyItem(
+                    id: source.virtualRoot,
+                    url: makeCloudURL(fromVirtualPath: source.virtualRoot),
+                    name: source.displayName,
+                    isDirectory: true,
+                    artworkPath: nil,
+                    trackId: nil,
+                    isCloud: true,
+                    cloudSource: source
+                )
+            }
+            let initialRootItems = localRootItems + cloudRootItems
             items = initialRootItems
             if columnLevels.isEmpty {
                 columnLevels = [initialRootItems]
             } else {
                 columnLevels[0] = initialRootItems
             }
+            let db = AppEnvironment.shared.db
             folderLoadTask = Task.detached(priority: .userInitiated) {
                 var enriched = initialRootItems
                 for idx in enriched.indices {
                     if Task.isCancelled { return }
-                    let path = enriched[idx].url.path
-                    if let firstTrack = await libraryVM.fetchFirstTrackInFolder(path: path),
+                    let lookupPath = enriched[idx].isCloud ? enriched[idx].id : enriched[idx].url.path
+                    if let firstTrack = try? db.fetchFirstTrackInFolder(path: lookupPath),
                        let art = firstTrack.albumArtworkPath {
                         let old = enriched[idx]
                         enriched[idx] = HierarchyItem(
@@ -388,19 +504,22 @@ struct HierarchyView: View {
                             name: old.name,
                             isDirectory: true,
                             artworkPath: art,
-                            trackId: firstTrack.id,
-                            track: firstTrack
+                            trackId: nil,
+                            track: firstTrack,
+                            isCloud: old.isCloud,
+                            cloudSource: old.cloudSource
                         )
                     }
                 }
                 if Task.isCancelled { return }
+                let enrichedSnapshot = enriched
                 await MainActor.run {
                     guard !Task.isCancelled, self.currentPath == nil else { return }
-                    self.items = enriched
+                    self.items = enrichedSnapshot
                     if self.columnLevels.isEmpty {
-                        self.columnLevels = [enriched]
+                        self.columnLevels = [enrichedSnapshot]
                     } else {
-                        self.columnLevels[0] = enriched
+                        self.columnLevels[0] = enrichedSnapshot
                     }
                 }
             }
@@ -410,67 +529,16 @@ struct HierarchyView: View {
         if showSpinner {
             isScanning = true
         }
+        let targetKey = folderKeyPath(for: url)
+        let db = AppEnvironment.shared.db
         folderLoadTask = Task.detached(priority: .userInitiated) {
-            var newItems: [HierarchyItem] = []
-            
-            let fm = FileManager.default
-            
-            // Try to access security scoped resource if this is a bookmark
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessing {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-            
-            if let urls = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
-                for fileURL in urls {
-                    if Task.isCancelled { return }
-                    let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-                    
-                    if isDir || supportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) {
-                        var artworkPath: String? = nil
-                        var trackId: Int64? = nil
-                        var resolvedTrack: TrackViewModel? = nil
-                        
-                        if isDir {
-                            // Find first track in this directory to use its artwork
-                            if let track = await libraryVM.fetchFirstTrackInFolder(path: fileURL.path) {
-                                artworkPath = track.albumArtworkPath
-                            }
-                        } else {
-                            if let track = await libraryVM.fetchTrack(byPath: fileURL.path) {
-                                artworkPath = track.albumArtworkPath
-                                trackId = track.id
-                                resolvedTrack = track
-                            }
-                        }
-                        
-                        newItems.append(HierarchyItem(
-                            id: fileURL.path,
-                            url: fileURL,
-                            name: isDir ? fileURL.lastPathComponent : fileURL.deletingPathExtension().lastPathComponent,
-                            isDirectory: isDir,
-                            artworkPath: artworkPath,
-                            trackId: trackId,
-                            track: resolvedTrack
-                        ))
-                    }
-                }
-            }
-            
+            let newItems = Self.loadDirectoryItems(for: url, db: db)
             if Task.isCancelled { return }
 
-            // Sort: Folders first, then alphabetically
-            newItems.sort { a, b in
-                if a.isDirectory == b.isDirectory {
-                    return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-                }
-                return a.isDirectory && !b.isDirectory
-            }
-            
             await MainActor.run {
-                guard !Task.isCancelled, self.currentPath == url else { return }
+                guard !Task.isCancelled,
+                      let activePath = self.currentPath,
+                      folderKeyPath(for: activePath) == targetKey else { return }
                 self.items = newItems
                 self.isScanning = false
             }
@@ -509,7 +577,7 @@ struct HierarchyView: View {
                                 }
                                 .simultaneousGesture(TapGesture(count: 2).onEnded {
                                     if !item.isDirectory {
-                                        playTrack(at: item.url)
+                                        playTrack(at: item.url, siblingItems: colItems)
                                     }
                                 })
                             }
@@ -543,8 +611,9 @@ struct HierarchyView: View {
         }
         if item.isDirectory {
             previewItem = nil
+            let db = AppEnvironment.shared.db
             Task.detached(priority: .userInitiated) {
-                let children = await self.loadDirectoryItems(at: item.url)
+                let children = Self.loadDirectoryItems(for: item.url, db: db)
                 await MainActor.run {
                     if self.columnSelectedItem.indices.contains(colIndex),
                        self.columnSelectedItem[colIndex].id == item.id {
@@ -561,8 +630,50 @@ struct HierarchyView: View {
         }
     }
 
-    private func loadDirectoryItems(at url: URL) async -> [HierarchyItem] {
+    private nonisolated static func loadDirectoryItems(for url: URL, db: DatabasePool) -> [HierarchyItem] {
         var newItems: [HierarchyItem] = []
+
+        if let virtualPrefix = virtualPath(from: url), CloudMediaURI.isCloudURI(virtualPrefix) {
+            let children = (try? db.fetchCloudVirtualChildren(virtualPrefix: virtualPrefix)) ?? []
+            for child in children {
+                if Task.isCancelled { return [] }
+                let childURL = makeCloudURL(fromVirtualPath: child.fullVirtualPath)
+                if child.isDirectory {
+                    let firstTrack = try? db.fetchFirstTrackInFolder(path: child.fullVirtualPath)
+                    newItems.append(HierarchyItem(
+                        id: child.fullVirtualPath,
+                        url: childURL,
+                        name: child.name,
+                        isDirectory: true,
+                        artworkPath: firstTrack?.albumArtworkPath,
+                        trackId: nil,
+                        track: firstTrack,
+                        isCloud: true
+                    ))
+                } else {
+                    let stem = (child.name as NSString).deletingPathExtension
+                    let displayName = stem.isEmpty ? child.name : stem
+                    newItems.append(HierarchyItem(
+                        id: child.fullVirtualPath,
+                        url: childURL,
+                        name: displayName,
+                        isDirectory: false,
+                        artworkPath: child.track?.albumArtworkPath,
+                        trackId: child.track?.id,
+                        track: child.track,
+                        isCloud: true
+                    ))
+                }
+            }
+            newItems.sort { a, b in
+                if a.isDirectory == b.isDirectory {
+                    return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                }
+                return a.isDirectory && !b.isDirectory
+            }
+            return newItems
+        }
+
         let fm = FileManager.default
         let accessing = url.startAccessingSecurityScopedResource()
         defer {
@@ -570,16 +681,17 @@ struct HierarchyView: View {
         }
         if let urls = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
             for fileURL in urls {
+                if Task.isCancelled { return [] }
                 let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
                 if isDir || supportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) {
                     var artworkPath: String? = nil
                     var trackId: Int64? = nil
                     var resolvedTrack: TrackViewModel? = nil
                     if isDir {
-                        if let track = await libraryVM.fetchFirstTrackInFolder(path: fileURL.path) {
+                        if let track = try? db.fetchFirstTrackInFolder(path: fileURL.path) {
                             artworkPath = track.albumArtworkPath
                         }
-                    } else if let track = await libraryVM.fetchTrack(byPath: fileURL.path) {
+                    } else if let track = try? db.fetchTrack(byPath: fileURL.path) {
                         artworkPath = track.albumArtworkPath
                         trackId = track.id
                         resolvedTrack = track
@@ -591,7 +703,8 @@ struct HierarchyView: View {
                         isDirectory: isDir,
                         artworkPath: artworkPath,
                         trackId: trackId,
-                        track: resolvedTrack
+                        track: resolvedTrack,
+                        isCloud: false
                     ))
                 }
             }
@@ -645,7 +758,7 @@ struct HierarchyView: View {
 
             if let track = item.track {
                 HStack(spacing: 6) {
-                    Text(URL(fileURLWithPath: track.filePath).pathExtension.uppercased())
+                    Text((track.filePath as NSString).pathExtension.uppercased())
                     if track.sampleRate > 0 {
                         Text("·")
                         Text(String(format: "%.1f kHz", Double(track.sampleRate) / 1000.0))
@@ -653,6 +766,10 @@ struct HierarchyView: View {
                     if track.bitDepth > 0 {
                         Text("·")
                         Text("\(track.bitDepth)-bit")
+                    }
+                    if track.duration > 0 {
+                        Text("·")
+                        Text(formatHierarchyDuration(track.duration))
                     }
                 }
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -671,15 +788,40 @@ struct HierarchyView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.accentColor)
 
-                Button {
-                    PlaybackViewModel.showInFinder(path: item.url.path)
-                } label: {
-                    Image(systemName: "folder")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(6)
+                if item.isCloud {
+                    Button {
+                        openCloudItemInPCloudWeb(item, libraryVM: libraryVM, playbackVM: playbackVM)
+                    } label: {
+                        Image(systemName: "safari")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(6)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Open Folder in pCloud Web")
+
+                    if let track = item.track,
+                       let cachedURL = playbackVM.cachedCloudAudioURL(for: track) {
+                        Button {
+                            PlaybackViewModel.showInFinder(path: cachedURL.path)
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(6)
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Reveal Cached Audio in Finder")
+                    }
+                } else {
+                    Button {
+                        PlaybackViewModel.showInFinder(path: item.url.path)
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(6)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Show in Finder")
                 }
-                .buttonStyle(.bordered)
-                .help("Show in Finder")
             }
 
             Spacer(minLength: 0)
@@ -687,12 +829,18 @@ struct HierarchyView: View {
         .padding(20)
     }
 
-    private func playTrack(at url: URL) {
-        if let track = libraryVM.fetchTrack(byPath: url.path) {
-            let trackItems = items.filter { !$0.isDirectory && $0.trackId != nil }
-            let allFolderTracks = trackItems.compactMap { item -> TrackViewModel? in
-                guard let tId = item.trackId else { return nil }
-                return try? AppEnvironment.shared.db.fetchTrack(byId: tId)
+    private func playTrack(at url: URL, siblingItems: [HierarchyItem]? = nil) {
+        let lookupPath = folderKeyPath(for: url)
+        let sourceItems = siblingItems ?? items
+        if let track = libraryVM.fetchTrack(byPath: lookupPath) ?? sourceItems.first(where: { $0.id == lookupPath })?.track {
+            let trackItems = sourceItems.filter { !$0.isDirectory }
+            var allFolderTracks: [TrackViewModel] = []
+            for item in trackItems {
+                if let tId = item.trackId, let fetched = try? AppEnvironment.shared.db.fetchTrack(byId: tId) {
+                    allFolderTracks.append(fetched)
+                } else if let t = item.track {
+                    allFolderTracks.append(t)
+                }
             }
             
             if allFolderTracks.isEmpty {
@@ -701,8 +849,10 @@ struct HierarchyView: View {
                 let startIndex = allFolderTracks.firstIndex(where: { $0.id == track.id }) ?? 0
                 playbackVM.play(track: track, queue: allFolderTracks, startIndex: startIndex, context: .hierarchy(folderUrl: url.deletingLastPathComponent()))
             }
+        } else if CloudMediaURI.isCloudURI(lookupPath) {
+            return
         } else {
-            // Fallback for unscanned files
+            // Fallback for unscanned local files
             let track = TrackViewModel(
                 id: Int64(url.hashValue),
                 filePath: url.path,
@@ -824,15 +974,52 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
                 }
 
                 Divider()
-                Button {
-                    let paths = activeItems.map(\.url.path)
-                    if paths.count == 1, let single = paths.first {
-                        PlaybackViewModel.showInFinder(path: single)
-                    } else if !paths.isEmpty {
-                        PlaybackViewModel.showInFinder(paths: paths)
+                if activeItems.allSatisfy({ $0.isCloud || CloudMediaURI.isCloudURI($0.id) }) {
+                    if activeItems.count == 1, let single = activeItems.first {
+                        Button {
+                            openCloudItemInPCloudWeb(single, libraryVM: libraryVM, playbackVM: playbackVM)
+                        } label: {
+                            Label("Open Folder in pCloud Web", systemImage: "safari")
+                        }
+
+                        if !single.isDirectory,
+                           let track = single.track,
+                           let cachedURL = playbackVM.cachedCloudAudioURL(for: track) {
+                            Button {
+                                PlaybackViewModel.showInFinder(path: cachedURL.path)
+                            } label: {
+                                Label("Reveal Cached Audio in Finder", systemImage: "folder")
+                            }
+                        }
                     }
-                } label: {
-                    Label("Show in Finder", systemImage: "folder")
+
+                    Button {
+                        if activeItems.count == 1, let single = activeItems.first, !single.isDirectory, let track = single.track {
+                            playbackVM.copyCloudURI(for: track)
+                        } else {
+                            let uris = activeItems.map { folderKeyPath(for: $0.url) }.joined(separator: "\n")
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(uris, forType: .string)
+                        }
+                    } label: {
+                        Label("Copy Cloud URI", systemImage: "doc.on.doc")
+                    }
+                } else {
+                    let localPaths = activeItems
+                        .filter { !$0.isCloud && !CloudMediaURI.isCloudURI($0.id) }
+                        .map(\.url.path)
+                    if !localPaths.isEmpty {
+                        Button {
+                            if localPaths.count == 1, let single = localPaths.first {
+                                PlaybackViewModel.showInFinder(path: single)
+                            } else {
+                                PlaybackViewModel.showInFinder(paths: localPaths)
+                            }
+                        } label: {
+                            Label("Show in Finder", systemImage: "folder")
+                        }
+                    }
                 }
             }
         }
@@ -845,8 +1032,18 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
         var seenPaths = Set<String>()
 
         for target in targets {
+            let targetKey = folderKeyPath(for: target.url)
+            let isCloudTarget = target.isCloud || CloudMediaURI.isCloudURI(targetKey)
             if target.isDirectory {
-                let folderTracks = await libraryVM.collectTracksForFolderAction(folderURL: target.url)
+                let folderTracks: [TrackViewModel]
+                if isCloudTarget {
+                    let db = AppEnvironment.shared.db
+                    folderTracks = await Task.detached(priority: .userInitiated) {
+                        (try? db.fetchTracksRecursively(inFolder: targetKey)) ?? []
+                    }.value
+                } else {
+                    folderTracks = await libraryVM.collectTracksForFolderAction(folderURL: target.url)
+                }
                 for track in folderTracks where seenPaths.insert(track.filePath).inserted {
                     collected.append(track)
                 }
@@ -854,11 +1051,11 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
                 if seenPaths.insert(track.filePath).inserted {
                     collected.append(track)
                 }
-            } else if let track = libraryVM.fetchTrack(byPath: target.url.path) {
+            } else if let track = target.track ?? libraryVM.fetchTrack(byPath: targetKey) {
                 if seenPaths.insert(track.filePath).inserted {
                     collected.append(track)
                 }
-            } else {
+            } else if !isCloudTarget {
                 let extracted = await LibraryScanner.shared.extractTracks(from: [target.url])
                 for track in extracted.tracks where seenPaths.insert(track.filePath).inserted {
                     collected.append(track)
@@ -921,7 +1118,9 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
             let tracks = await collectActionTracks()
             guard !tracks.isEmpty else { return }
 
-            let unindexedURLs = tracks.filter { $0.id <= 0 }.map { URL(fileURLWithPath: $0.filePath) }
+            let unindexedURLs = tracks
+                .filter { $0.id <= 0 && !$0.isCloudTrack }
+                .map { URL(fileURLWithPath: $0.filePath) }
             if !unindexedURLs.isEmpty {
                 _ = try? await LibraryScanner.shared.importExternalURLsForPlaylist(unindexedURLs, intoPlaylistId: -1)
             }
@@ -955,7 +1154,15 @@ private func shuffleFolder(
     playbackVM: PlaybackViewModel
 ) {
     Task { @MainActor in
-        let tracks = await libraryVM.collectTracksForFolderAction(folderURL: folderURL)
+        let tracks: [TrackViewModel]
+        if let vPath = virtualPath(from: folderURL) {
+            let db = AppEnvironment.shared.db
+            tracks = await Task.detached(priority: .userInitiated) {
+                (try? db.fetchTracksRecursively(inFolder: vPath)) ?? []
+            }.value
+        } else {
+            tracks = await libraryVM.collectTracksForFolderAction(folderURL: folderURL)
+        }
         if !tracks.isEmpty {
             playbackVM.playShuffled(tracks: tracks)
         }
@@ -975,11 +1182,11 @@ private func hierarchyActiveTrackIds(
         : [item]
 
     for i in activeItems {
-        if let tId = i.trackId {
-            trackIds.append(tId)
-        } else if i.isDirectory {
-            let matching = libraryVM.fetchTracksRecursively(inFolder: i.url.path).map(\.id)
+        if i.isDirectory {
+            let matching = libraryVM.fetchTracksRecursively(inFolder: folderKeyPath(for: i.url)).map(\.id)
             trackIds.append(contentsOf: matching)
+        } else if let tId = i.trackId {
+            trackIds.append(tId)
         }
     }
     return trackIds
@@ -996,11 +1203,7 @@ struct HierarchyGridItem: View, Equatable {
     let onToggleSelection: () -> Void
     
     static func == (lhs: HierarchyGridItem, rhs: HierarchyGridItem) -> Bool {
-        lhs.item.id == rhs.item.id &&
-        lhs.item.name == rhs.item.name &&
-        lhs.item.artworkPath == rhs.item.artworkPath &&
-        lhs.item.trackId == rhs.item.trackId &&
-        lhs.item.track?.isFavorite == rhs.item.track?.isFavorite &&
+        lhs.item == rhs.item &&
         lhs.isSelected == rhs.isSelected &&
         lhs.selectedItemIds == rhs.selectedItemIds
     }
@@ -1032,6 +1235,17 @@ struct HierarchyGridItem: View, Equatable {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
             )
+            .overlay(alignment: .topLeading) {
+                if item.isCloud && item.isDirectory && item.artworkPath != nil {
+                    Image(systemName: "icloud")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .background(Circle().fill(Color.black.opacity(0.55)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75))
+                        .padding(8)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if item.isDirectory && isHovered {
                     Button {
@@ -1051,12 +1265,19 @@ struct HierarchyGridItem: View, Equatable {
                 }
             }
             
-            Text(item.name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 4)
+            VStack(spacing: 3) {
+                Text(item.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                if !item.isDirectory, let duration = item.track?.duration, duration > 0 {
+                    Text(formatHierarchyDuration(duration))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 4)
         }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
@@ -1085,11 +1306,11 @@ struct HierarchyGridItem: View, Equatable {
     
     private var fallbackIcon: some View {
         RoundedRectangle(cornerRadius: 12)
-            .fill(item.isDirectory ? Color.blue.opacity(0.15) : Color.primary.opacity(0.05))
+            .fill(item.isDirectory ? (item.isCloud ? Color.cyan.opacity(0.15) : Color.blue.opacity(0.15)) : Color.primary.opacity(0.05))
             .overlay(
-                Image(systemName: item.isDirectory ? "folder.fill" : "music.note")
+                Image(systemName: item.isDirectory ? (item.isCloud ? "icloud" : "folder.fill") : "music.note")
                     .font(.system(size: 40))
-                    .foregroundStyle(item.isDirectory ? Color.blue.opacity(0.8) : Color.primary.opacity(0.3))
+                    .foregroundStyle(item.isDirectory ? (item.isCloud ? Color.cyan.opacity(0.85) : Color.blue.opacity(0.8)) : Color.primary.opacity(0.3))
             )
     }
 }
@@ -1105,11 +1326,7 @@ struct HierarchyListItem: View, Equatable {
     let onToggleSelection: () -> Void
     
     static func == (lhs: HierarchyListItem, rhs: HierarchyListItem) -> Bool {
-        lhs.item.id == rhs.item.id &&
-        lhs.item.name == rhs.item.name &&
-        lhs.item.artworkPath == rhs.item.artworkPath &&
-        lhs.item.trackId == rhs.item.trackId &&
-        lhs.item.track?.isFavorite == rhs.item.track?.isFavorite &&
+        lhs.item == rhs.item &&
         lhs.isSelected == rhs.isSelected &&
         lhs.selectedItemIds == rhs.selectedItemIds
     }
@@ -1133,10 +1350,17 @@ struct HierarchyListItem: View, Equatable {
             .frame(width: 40, height: 40)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             
-            Text(item.name)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(item.name)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if item.isCloud && item.isDirectory {
+                    Image(systemName: "icloud")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.cyan.opacity(0.85))
+                }
+            }
             
             Spacer()
             
@@ -1159,6 +1383,10 @@ struct HierarchyListItem: View, Equatable {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(.primary.opacity(0.2))
+            } else if let duration = item.track?.duration, duration > 0 {
+                Text(formatHierarchyDuration(duration))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 12)
@@ -1195,11 +1423,11 @@ struct HierarchyListItem: View, Equatable {
     
     private var fallbackIcon: some View {
         RoundedRectangle(cornerRadius: 6)
-            .fill(item.isDirectory ? Color.blue.opacity(0.15) : Color.primary.opacity(0.05))
+            .fill(item.isDirectory ? (item.isCloud ? Color.cyan.opacity(0.15) : Color.blue.opacity(0.15)) : Color.primary.opacity(0.05))
             .overlay(
-                Image(systemName: item.isDirectory ? "folder.fill" : "music.note")
+                Image(systemName: item.isDirectory ? (item.isCloud ? "icloud" : "folder.fill") : "music.note")
                     .font(.system(size: 18))
-                    .foregroundStyle(item.isDirectory ? Color.blue.opacity(0.8) : Color.primary.opacity(0.3))
+                    .foregroundStyle(item.isDirectory ? (item.isCloud ? Color.cyan.opacity(0.85) : Color.blue.opacity(0.8)) : Color.primary.opacity(0.3))
             )
     }
 }
@@ -1240,11 +1468,11 @@ struct HierarchyDragPreview: View {
     
     private var fallbackIcon: some View {
         RoundedRectangle(cornerRadius: 8)
-            .fill(item.isDirectory ? Color.blue.opacity(0.15) : Color.primary.opacity(0.05))
+            .fill(item.isDirectory ? (item.isCloud ? Color.cyan.opacity(0.15) : Color.blue.opacity(0.15)) : Color.primary.opacity(0.05))
             .overlay(
-                Image(systemName: item.isDirectory ? "folder.fill" : "music.note")
+                Image(systemName: item.isDirectory ? (item.isCloud ? "icloud" : "folder.fill") : "music.note")
                     .font(.system(size: 30))
-                    .foregroundStyle(item.isDirectory ? Color.blue.opacity(0.8) : Color.primary.opacity(0.3))
+                    .foregroundStyle(item.isDirectory ? (item.isCloud ? Color.cyan.opacity(0.85) : Color.blue.opacity(0.8)) : Color.primary.opacity(0.3))
             )
     }
 }

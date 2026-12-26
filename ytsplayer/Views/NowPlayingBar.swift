@@ -881,6 +881,13 @@ private struct NowPlayingCenterStrip: View {
                             )
                             .frame(height: trackHeight)
 
+                        if progressState.bufferProgress < 0.999 && progressState.bufferProgress > 0 {
+                            Capsule()
+                                .fill(Color.primary.opacity(isScrubberExpanded ? 0.30 : 0.20))
+                                .frame(width: max(0, width * min(1.0, progressState.bufferProgress)), height: trackHeight)
+                                .animation(.easeOut(duration: 0.18), value: progressState.bufferProgress)
+                        }
+
                         Capsule()
                             .fill(
                                 LinearGradient(
@@ -1007,11 +1014,7 @@ private struct NowPlayingCenterStrip: View {
             Label("Copy Info", systemImage: "doc.on.doc")
         }
 
-        Button {
-            PlaybackViewModel.showInFinder(path: track.filePath)
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
+        TrackLocationMenuItems(track: track, playbackVM: vm)
     }
 
     // MARK: - Error Banner

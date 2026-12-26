@@ -213,13 +213,10 @@ struct PlaylistEditorView: View {
             )
             .shadow(color: .black.opacity(colorScheme == .light ? 0.16 : 0.42), radius: 18, y: 10)
             .contextMenu {
-                if let firstPath = tracks.first?.filePath {
-                    Button {
-                        PlaybackViewModel.showInFinder(path: firstPath)
-                    } label: {
-                        Label("Show in Finder", systemImage: "folder")
-                    }
-                }
+                CloudTrackCollectionLocationMenuItems(
+                    tracks: tracks,
+                    playbackVM: playbackVM
+                )
             }
 
             VStack(alignment: .leading, spacing: 10) {

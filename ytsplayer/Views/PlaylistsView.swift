@@ -181,11 +181,10 @@ struct PlaylistsView: View {
                                     PlaylistExportImportUI.exportPlaylist(name: "Favorites", playlistId: -1)
                                 }
                                 Divider()
-                                Button {
-                                    LibraryFinderHelper.revealFirstTrack(forPlaylistId: -1)
-                                } label: {
-                                    Label("Show in Finder", systemImage: "folder")
-                                }
+                                AsyncCloudCollectionLocationMenuItems(
+                                    target: .playlist(id: -1),
+                                    playbackVM: AppEnvironment.shared.playbackVM
+                                )
                             }
                         SmartPlaylistCard(title: "Top 50 Heavy Rotation", systemImage: "flame.fill", color: .orange)
                             .onTapGesture { openWindow(id: "PlaylistEditor", value: Int64(-2)) }
@@ -204,11 +203,10 @@ struct PlaylistsView: View {
                                     PlaylistExportImportUI.exportPlaylist(name: "Top 50 Heavy Rotation", playlistId: -2)
                                 }
                                 Divider()
-                                Button {
-                                    LibraryFinderHelper.revealFirstTrack(forPlaylistId: -2)
-                                } label: {
-                                    Label("Show in Finder", systemImage: "folder")
-                                }
+                                AsyncCloudCollectionLocationMenuItems(
+                                    target: .playlist(id: -2),
+                                    playbackVM: AppEnvironment.shared.playbackVM
+                                )
                             }
                         SmartPlaylistCard(title: "Hi-Res Audio", systemImage: "waveform", color: .purple)
                             .onTapGesture { openWindow(id: "PlaylistEditor", value: Int64(-3)) }
@@ -227,11 +225,10 @@ struct PlaylistsView: View {
                                     PlaylistExportImportUI.exportPlaylist(name: "Hi-Res Audio", playlistId: -3)
                                 }
                                 Divider()
-                                Button {
-                                    LibraryFinderHelper.revealFirstTrack(forPlaylistId: -3)
-                                } label: {
-                                    Label("Show in Finder", systemImage: "folder")
-                                }
+                                AsyncCloudCollectionLocationMenuItems(
+                                    target: .playlist(id: -3),
+                                    playbackVM: AppEnvironment.shared.playbackVM
+                                )
                             }
 
                         ForEach(customSmartPlaylists) { smartPlaylist in
@@ -261,11 +258,10 @@ struct PlaylistsView: View {
                                     editingSmartPlaylist = smartPlaylist
                                 }
                                 Divider()
-                                Button {
-                                    LibraryFinderHelper.revealFirstTrack(forPlaylistId: smartPlaylist.id)
-                                } label: {
-                                    Label("Show in Finder", systemImage: "folder")
-                                }
+                                AsyncCloudCollectionLocationMenuItems(
+                                    target: .playlist(id: smartPlaylist.id),
+                                    playbackVM: AppEnvironment.shared.playbackVM
+                                )
                                 Divider()
                                 Button("Delete", role: .destructive) {
                                     playlistManager.deletePlaylist(id: smartPlaylist.id)
@@ -317,11 +313,10 @@ struct PlaylistsView: View {
                                             PlaylistExportImportUI.exportPlaylist(name: playlist.name, playlistId: playlist.id)
                                         }
                                         Divider()
-                                        Button {
-                                            LibraryFinderHelper.revealFirstTrack(forPlaylistId: playlist.id)
-                                        } label: {
-                                            Label("Show in Finder", systemImage: "folder")
-                                        }
+                                        AsyncCloudCollectionLocationMenuItems(
+                                            target: .playlist(id: playlist.id),
+                                            playbackVM: AppEnvironment.shared.playbackVM
+                                        )
                                         Divider()
                                         Button("Delete Playlist", role: .destructive) {
                                             playlistManager.deletePlaylist(id: playlist.id)

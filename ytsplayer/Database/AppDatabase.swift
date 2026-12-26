@@ -39,7 +39,7 @@ struct AlbumRecord: Codable, FetchableRecord, PersistableRecord {
     var metadataUpdatedAt: Double? = nil
 }
 
-struct TrackRecord: Codable, FetchableRecord, PersistableRecord {
+struct TrackRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "tracks"
     var id: Int64?
     var filePath: String            // Absolute path on disk / pCloud
@@ -68,11 +68,86 @@ struct TrackRecord: Codable, FetchableRecord, PersistableRecord {
     var codecName: String? = nil
     var channelLayout: String? = nil
     var isAtmosJOC: Bool = false
+    var cloudSourceId: String? = nil
+    var cloudFileId: String? = nil
+    var cloudHash: String? = nil
+    var cloudModifiedAt: Double? = nil
+
+    var isCloudTrack: Bool {
+        cloudSourceId != nil || CloudMediaURI.isCloudURI(filePath)
+    }
+}
+
+enum CloudProviderKind: String, Codable, Sendable {
+    case pcloudOAuth = "pcloud_oauth"
+    case pcloudPubLink = "pcloud_publink"
+}
+
+struct CloudSourceRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable, Sendable {
+    static let databaseTableName = "cloud_sources"
+    var id: String
+    var provider: String
+    var accountId: String? = nil
+    var apiHost: String
+    var rootIdentifier: String
+    var displayName: String
+    var virtualRoot: String
+    var lastSyncedAt: Double? = nil
+
+    var providerKind: CloudProviderKind? {
+        CloudProviderKind(rawValue: provider)
+    }
+}
+
+enum CloudMediaURI: Sendable {
+    static let pcloudPrefix = "ymcloud://pcloud/"
+
+    static func isCloudURI(_ path: String) -> Bool {
+        path.hasPrefix(pcloudPrefix)
+    }
+
+    static func virtualRoot(sourceId: String) -> String {
+        let cleanSourceId = sourceId
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .replacingOccurrences(of: "/", with: "_")
+        return "\(pcloudPrefix)\(cleanSourceId)"
+    }
+
+    static func virtualPath(sourceId: String, relativePath: String, fileName: String) -> String {
+        let root = virtualRoot(sourceId: sourceId)
+        let folderSegments = relativePath
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty && $0 != "." }
+        let cleanFileName = fileName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        var components = [root]
+        components.append(contentsOf: folderSegments)
+        if !cleanFileName.isEmpty {
+            components.append(cleanFileName)
+        }
+        return components.joined(separator: "/")
+    }
+
+    static func parse(_ path: String) -> (sourceId: String, relativePath: String)? {
+        guard isCloudURI(path) else { return nil }
+        let remainder = String(path.dropFirst(pcloudPrefix.count))
+        guard !remainder.isEmpty else { return nil }
+        if let slashIndex = remainder.firstIndex(of: "/") {
+            let sourceId = String(remainder[..<slashIndex])
+            guard !sourceId.isEmpty else { return nil }
+            let rawRel = String(remainder[remainder.index(after: slashIndex)...])
+            let trimmedRel = rawRel.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return (sourceId: sourceId, relativePath: trimmedRel)
+        } else {
+            return (sourceId: remainder, relativePath: "")
+        }
+    }
 }
 
 // MARK: - Rich DTO for UI display
 
-struct TrackViewModel: Identifiable, Equatable {
+struct TrackViewModel: Identifiable, Equatable, Sendable {
     let id: Int64
     let filePath: String
     let title: String
@@ -100,6 +175,14 @@ struct TrackViewModel: Identifiable, Equatable {
     var codecName: String? = nil
     var channelLayout: String? = nil
     var isAtmosJOC: Bool = false
+    var cloudSourceId: String? = nil
+    var cloudFileId: String? = nil
+    var cloudHash: String? = nil
+    var cloudModifiedAt: Double? = nil
+
+    var isCloudTrack: Bool {
+        cloudSourceId != nil || CloudMediaURI.isCloudURI(filePath)
+    }
     
     // Computed properties for Table sorting (Optionals are not Comparable in Swift)
     var sortArtist: String { artistName ?? "" }
@@ -339,6 +422,7 @@ struct SmartPlaylistDefinition: Codable, Equatable, Hashable {
 struct ClearDatabaseOptions: Equatable, Sendable {
     // Library Index
     var clearLibraryIndex: Bool = false
+    var clearCloudSources: Bool = false
 
     // User Data (preserved by default for diagnostics)
     var clearPlayCounts: Bool = false
@@ -359,6 +443,7 @@ struct ClearDatabaseOptions: Equatable, Sendable {
 
     var hasAnySelection: Bool {
         clearLibraryIndex
+            || clearCloudSources
             || clearPlayCounts
             || clearFavorites
             || clearManualPlaylists
@@ -391,6 +476,7 @@ struct ClearDatabaseOptions: Equatable, Sendable {
 
     static let fullWipe = ClearDatabaseOptions(
         clearLibraryIndex: true,
+        clearCloudSources: true,
         clearPlayCounts: true,
         clearFavorites: true,
         clearManualPlaylists: true,
@@ -702,6 +788,25 @@ enum AppDatabase {
             }
         }
 
+        m.registerMigration("v13_cloud_sources") { db in
+            try db.create(table: "cloud_sources") { t in
+                t.primaryKey("id", .text)
+                t.column("provider", .text).notNull()
+                t.column("accountId", .text)
+                t.column("apiHost", .text).notNull()
+                t.column("rootIdentifier", .text).notNull()
+                t.column("displayName", .text).notNull()
+                t.column("virtualRoot", .text).notNull()
+                t.column("lastSyncedAt", .double)
+            }
+            try db.alter(table: "tracks") { t in
+                t.add(column: "cloudSourceId", .text).references("cloud_sources", column: "id", onDelete: .cascade)
+                t.add(column: "cloudFileId", .text)
+                t.add(column: "cloudHash", .text)
+                t.add(column: "cloudModifiedAt", .double)
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_tracks_cloudSourceId ON tracks(cloudSourceId)")
+        }
 
         return m
     }
@@ -1753,7 +1858,14 @@ extension DatabasePool {
     }
 
     func fetchTracksRecursively(inFolder path: String) throws -> [TrackViewModel] {
-        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let normalized: String
+        if CloudMediaURI.isCloudURI(path) || path == "ymcloud://pcloud" {
+            var trimmed = path
+            while trimmed.hasSuffix("/") { trimmed.removeLast() }
+            normalized = trimmed
+        } else {
+            normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        }
         let pattern = escapedFolderLikePattern(normalized)
         return try read { db in
             let rows = try Row.fetchAll(db, sql: """
@@ -1767,6 +1879,200 @@ extension DatabasePool {
             return mapTrackRows(rows).sorted {
                 $0.filePath.localizedStandardCompare($1.filePath) == .orderedAscending
             }
+        }
+    }
+
+    // MARK: - Cloud Sources & Virtual Hierarchy
+
+    func upsertCloudSource(_ source: CloudSourceRecord) throws {
+        try write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO cloud_sources (
+                        id, provider, accountId, apiHost, rootIdentifier, displayName, virtualRoot, lastSyncedAt
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        provider = excluded.provider,
+                        accountId = excluded.accountId,
+                        apiHost = excluded.apiHost,
+                        rootIdentifier = excluded.rootIdentifier,
+                        displayName = excluded.displayName,
+                        virtualRoot = excluded.virtualRoot,
+                        lastSyncedAt = excluded.lastSyncedAt
+                    """,
+                arguments: [
+                    source.id,
+                    source.provider,
+                    source.accountId,
+                    source.apiHost,
+                    source.rootIdentifier,
+                    source.displayName,
+                    source.virtualRoot,
+                    source.lastSyncedAt
+                ]
+            )
+        }
+    }
+
+    func fetchCloudSources() throws -> [CloudSourceRecord] {
+        try read { db in
+            try CloudSourceRecord
+                .order(Column("displayName").collating(.nocase), Column("id"))
+                .fetchAll(db)
+        }
+    }
+
+    func fetchCloudSource(id: String) throws -> CloudSourceRecord? {
+        try read { db in
+            try CloudSourceRecord
+                .filter(Column("id") == id)
+                .fetchOne(db)
+        }
+    }
+
+    func updateCloudSourceSyncTimestamp(id: String, syncedAt: Double) throws {
+        try write { db in
+            try db.execute(
+                sql: "UPDATE cloud_sources SET lastSyncedAt = ? WHERE id = ?",
+                arguments: [syncedAt, id]
+            )
+        }
+    }
+
+    func deleteCloudSource(id: String) throws {
+        try write { db in
+            try db.execute(
+                sql: "DELETE FROM playlist_tracks WHERE trackId IN (SELECT id FROM tracks WHERE cloudSourceId = ?)",
+                arguments: [id]
+            )
+            try db.execute(sql: "DELETE FROM tracks WHERE cloudSourceId = ?", arguments: [id])
+            try db.execute(sql: "DELETE FROM cloud_sources WHERE id = ?", arguments: [id])
+            try cleanupOrphanedAlbumsAndArtists(in: db)
+        }
+    }
+
+    func fetchCloudTrackIndex(
+        forSourceId sourceId: String
+    ) throws -> [String: (trackId: Int64, fileSize: Int64?, cloudHash: String?, cloudModifiedAt: Double?)] {
+        try read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, cloudFileId, fileSize, cloudHash, cloudModifiedAt
+                    FROM tracks
+                    WHERE cloudSourceId = ? AND cloudFileId IS NOT NULL AND cloudFileId != ''
+                    """,
+                arguments: [sourceId]
+            )
+            var index: [String: (trackId: Int64, fileSize: Int64?, cloudHash: String?, cloudModifiedAt: Double?)] = [:]
+            index.reserveCapacity(rows.count)
+            for row in rows {
+                guard let trackId = row["id"] as Int64?,
+                      let cloudFileId = row["cloudFileId"] as String? else {
+                    continue
+                }
+                index[cloudFileId] = (
+                    trackId: trackId,
+                    fileSize: row["fileSize"],
+                    cloudHash: row["cloudHash"],
+                    cloudModifiedAt: row["cloudModifiedAt"]
+                )
+            }
+            return index
+        }
+    }
+
+    func updateTrackCloudMetadata(
+        trackId: Int64,
+        fileSize: Int64?,
+        cloudHash: String?,
+        modifiedAt: Double?
+    ) throws {
+        try write { db in
+            try db.execute(
+                sql: """
+                    UPDATE tracks
+                    SET fileSize = COALESCE(?, fileSize),
+                        cloudHash = ?,
+                        cloudModifiedAt = ?
+                    WHERE id = ?
+                    """,
+                arguments: [fileSize, cloudHash, modifiedAt, trackId]
+            )
+        }
+    }
+
+    func fetchCloudVirtualChildren(
+        virtualPrefix: String
+    ) throws -> [(name: String, isDirectory: Bool, fullVirtualPath: String, track: TrackViewModel?)] {
+        var basePrefix = virtualPrefix
+        while basePrefix.hasSuffix("/") {
+            basePrefix.removeLast()
+        }
+        guard basePrefix == "ymcloud://pcloud" || CloudMediaURI.isCloudURI(basePrefix) else {
+            return []
+        }
+
+        let childPrefix = basePrefix + "/"
+        let pattern = "\(escapeSQLLike(childPrefix))%"
+
+        return try read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT tracks.*, artists.name AS artistName,
+                           albums.title AS albumTitle, albums.artworkCachePath
+                    FROM tracks
+                    LEFT JOIN artists ON artists.id = tracks.artistId
+                    LEFT JOIN albums  ON albums.id  = tracks.albumId
+                    WHERE tracks.filePath LIKE ? ESCAPE '\\'
+                    """,
+                arguments: [pattern]
+            )
+
+            var directoriesByName: [String: String] = [:]
+            var fileEntries: [(name: String, isDirectory: Bool, fullVirtualPath: String, track: TrackViewModel?)] = []
+
+            for row in rows {
+                let track = mapTrackRow(row)
+                guard track.filePath.hasPrefix(childPrefix) else { continue }
+                let remainder = String(track.filePath.dropFirst(childPrefix.count))
+                guard !remainder.isEmpty else { continue }
+
+                if let slashIndex = remainder.firstIndex(of: "/") {
+                    let dirName = String(remainder[..<slashIndex])
+                    guard !dirName.isEmpty else { continue }
+                    if directoriesByName[dirName] == nil {
+                        directoriesByName[dirName] = "\(basePrefix)/\(dirName)"
+                    }
+                } else {
+                    fileEntries.append((
+                        name: remainder,
+                        isDirectory: false,
+                        fullVirtualPath: track.filePath,
+                        track: track
+                    ))
+                }
+            }
+
+            var results: [(name: String, isDirectory: Bool, fullVirtualPath: String, track: TrackViewModel?)] = []
+            results.reserveCapacity(directoriesByName.count + fileEntries.count)
+            for (dirName, fullPath) in directoriesByName {
+                results.append((name: dirName, isDirectory: true, fullVirtualPath: fullPath, track: nil))
+            }
+            results.append(contentsOf: fileEntries)
+
+            results.sort { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory {
+                    return lhs.isDirectory && !rhs.isDirectory
+                }
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.fullVirtualPath < rhs.fullVirtualPath
+            }
+            return results
         }
     }
 
@@ -1951,6 +2257,7 @@ extension DatabasePool {
             try db.execute(sql: "DELETE FROM tracks")
             try db.execute(sql: "DELETE FROM albums")
             try db.execute(sql: "DELETE FROM artists")
+            try db.execute(sql: "DELETE FROM cloud_sources")
         }
     }
 
@@ -1968,12 +2275,12 @@ extension DatabasePool {
         let fm = FileManager.default
         let snapshotURL = preservedUserDataSnapshotURL()
 
-        if options.clearLibraryIndex {
-            let preserveTracksState = !options.clearPlayCounts || !options.clearFavorites
-            let preserveManual = !options.clearManualPlaylists
-            let preserveSmart = !options.clearSmartPlaylists
-            let shouldSnapshot = preserveTracksState || preserveManual || preserveSmart
+        let preserveTracksState = !options.clearPlayCounts || !options.clearFavorites
+        let preserveManual = !options.clearManualPlaylists
+        let preserveSmart = !options.clearSmartPlaylists
+        let shouldSnapshot = preserveTracksState || preserveManual || preserveSmart
 
+        if options.clearLibraryIndex {
             if shouldSnapshot {
                 var snapshot = (try? Data(contentsOf: snapshotURL))
                     .flatMap { try? JSONDecoder().decode(PreservedUserDataSnapshot.self, from: $0) }
@@ -2109,7 +2416,20 @@ extension DatabasePool {
                 if options.clearSmartPlaylists {
                     try db.execute(sql: "DELETE FROM playlists WHERE isSmart = 1")
                 }
+                if options.clearCloudSources || !shouldSnapshot {
+                    try db.execute(sql: "DELETE FROM cloud_sources")
+                } else {
+                    try db.execute(sql: "UPDATE cloud_sources SET lastSyncedAt = NULL")
+                }
             } else {
+                if options.clearCloudSources {
+                    try db.execute(
+                        sql: "DELETE FROM playlist_tracks WHERE trackId IN (SELECT id FROM tracks WHERE cloudSourceId IS NOT NULL)"
+                    )
+                    try db.execute(sql: "DELETE FROM tracks WHERE cloudSourceId IS NOT NULL")
+                    try db.execute(sql: "DELETE FROM cloud_sources")
+                    try cleanupOrphanedAlbumsAndArtists(in: db)
+                }
                 if options.clearPlayCounts {
                     try db.execute(sql: "UPDATE tracks SET playCount = 0, lastPlayedAt = NULL")
                 }
@@ -2774,7 +3094,11 @@ extension DatabasePool {
             bpm:              r["bpm"],
             codecName:        r["codecName"],
             channelLayout:    r["channelLayout"],
-            isAtmosJOC:       r["isAtmosJOC"] ?? false
+            isAtmosJOC:       r["isAtmosJOC"] ?? false,
+            cloudSourceId:    r["cloudSourceId"],
+            cloudFileId:      r["cloudFileId"],
+            cloudHash:        r["cloudHash"],
+            cloudModifiedAt:  r["cloudModifiedAt"]
         )
     }
 

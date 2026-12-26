@@ -51,7 +51,27 @@ typedef struct {
 /// Returns true on success. On success, caller MUST call ExtractedMetadata_FreeArtwork.
 bool ExtractFLACMetadata(const char *filePath, ExtractedTrackMetadata *outMetadata);
 
-/// Free the artwork buffer allocated by ExtractFLACMetadata.
+/// Callback invoked by TagLib's streaming IOStream bridge to read a byte range.
+/// Returns the number of bytes written to outBuffer (0 on EOF, < 0 on I/O error).
+typedef int64_t (*MetadataStreamReadCallback)(
+    void *context,
+    uint64_t offset,
+    size_t requestedLength,
+    uint8_t *outBuffer
+);
+
+/// Extract all metadata from a virtual byte stream (e.g. HTTP Range requests)
+/// using virtualFileName (for TagLib extension detection) and totalLength.
+/// Returns true on success. On success, caller MUST call ExtractedMetadata_FreeArtwork.
+bool ExtractMetadataFromStream(
+    const char *virtualFileName,
+    uint64_t totalLength,
+    MetadataStreamReadCallback readCallback,
+    void *callbackContext,
+    ExtractedTrackMetadata *outMetadata
+);
+
+/// Free the artwork buffer allocated by ExtractFLACMetadata or ExtractMetadataFromStream.
 void ExtractedMetadata_FreeArtwork(ExtractedTrackMetadata *metadata);
 
 /// Updates the metadata of a FLAC file on disk using TagLib.

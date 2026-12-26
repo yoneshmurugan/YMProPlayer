@@ -214,6 +214,12 @@ struct SignalPathDetails: Equatable, Sendable {
                 return "ITU-R BS.775 2.0 downmix with soft peak limiter"
             }()
             let outputChannelLabel = isDiscrete ? "\(layout) LPCM" : "Stereo"
+            let baseDecoderName = isAtmosAV
+                ? "AVPlayer System Atmos Decoder"
+                : (ext == "flac" ? "libFLAC Multichannel Decoder" : "CoreAudio Multichannel Decoder")
+            let multichannelDecoderName = track.isCloudTrack
+                ? "pCloud Stream → \(isAtmosAV ? "AVPlayer Atmos" : (ext == "flac" ? "libFLAC Multichannel" : "CoreAudio Multichannel"))"
+                : baseDecoderName
 
             return SignalPathDetails(
                 qualityTitle: qualityTitle,
@@ -226,9 +232,7 @@ struct SignalPathDetails: Equatable, Sendable {
                 sourceFormat: sourceLine,
                 trackDetail: sourceLine,
                 gaplessLabel: track.isAtmosJOC ? "ATMOS JOC · Bed Core Decode" : "Multichannel Stream",
-                decoderName: isAtmosAV
-                    ? "AVPlayer System Atmos Decoder"
-                    : (ext == "flac" ? "libFLAC Multichannel Decoder" : "CoreAudio Multichannel Decoder"),
+                decoderName: multichannelDecoderName,
                 resamplerLabel: resamplerLine,
                 halRateSummary: isResampling ? rateTransition : "Native \(outRateStr)",
                 ratioBadge: ratioBadge,
@@ -309,7 +313,10 @@ struct SignalPathDetails: Equatable, Sendable {
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
             isHiRes = track.bitDepth >= 24 || track.sampleRate >= 96000
-            decoderName = ext == "flac" ? "libFLAC Native Decoder" : "CoreAudio ExtAudioFile"
+            let baseDecoderName = ext == "flac" ? "libFLAC Native Decoder" : "CoreAudio ExtAudioFile"
+            decoderName = track.isCloudTrack
+                ? "pCloud Stream → \(ext == "flac" ? "libFLAC" : "CoreAudio Decoder")"
+                : baseDecoderName
         } else {
             sourceFormat = "No track playing"
             trackDetail = "No track playing"
@@ -527,6 +534,17 @@ struct SignalPathCardSnapshot {
     let outputDeviceName: String
     let isMultichannel: Bool
     let isAtmosJOC: Bool
+    let codecName: String?
+    let channelLayout: String?
+    let spatialMode: String?
+    let sampleRateHz: Double
+    let bitDepth: Int
+    let channels: Int
+    let eqEnabled: Bool
+    let crossfeedEnabled: Bool
+    let bufferFrames: UInt32
+    let isSpatialActive: Bool
+    let isAppleAtmosActive: Bool
 
     init(
         trackTitle: String,
@@ -561,7 +579,18 @@ struct SignalPathCardSnapshot {
         gaplessLabel: String = "Gapless Enabled",
         outputDeviceName: String = "MacBook Pro Speakers",
         isMultichannel: Bool = false,
-        isAtmosJOC: Bool = false
+        isAtmosJOC: Bool = false,
+        codecName: String? = nil,
+        channelLayout: String? = nil,
+        spatialMode: String? = nil,
+        sampleRateHz: Double = 0,
+        bitDepth: Int = 0,
+        channels: Int = 2,
+        eqEnabled: Bool = false,
+        crossfeedEnabled: Bool = false,
+        bufferFrames: UInt32 = 0,
+        isSpatialActive: Bool = false,
+        isAppleAtmosActive: Bool = false
     ) {
         self.trackTitle = trackTitle
         self.artistName = artistName
@@ -596,6 +625,17 @@ struct SignalPathCardSnapshot {
         self.outputDeviceName = outputDeviceName
         self.isMultichannel = isMultichannel
         self.isAtmosJOC = isAtmosJOC
+        self.codecName = codecName
+        self.channelLayout = channelLayout
+        self.spatialMode = spatialMode
+        self.sampleRateHz = sampleRateHz
+        self.bitDepth = bitDepth
+        self.channels = channels
+        self.eqEnabled = eqEnabled
+        self.crossfeedEnabled = crossfeedEnabled
+        self.bufferFrames = bufferFrames
+        self.isSpatialActive = isSpatialActive
+        self.isAppleAtmosActive = isAppleAtmosActive
     }
 
     @MainActor
@@ -614,21 +654,19 @@ struct SignalPathCardSnapshot {
             statusColor = .secondary
         } else if details.isMultichannel {
             statusIcon = playbackVM.activeAudioPlaybackMode == .spatialBinaural ? "headphones" : "hifispeaker.2.fill"
-            statusColor = playbackVM.activeAudioPlaybackMode == .spatialBinaural
-                ? Color(red: 0.56, green: 0.78, blue: 1.0)
-                : .cyan
+            statusColor = Color(red: 0.78, green: 0.52, blue: 1.0)
         } else if playbackVM.currentDownsampleRatio > 1 {
             statusIcon = "arrow.down.right.circle.fill"
-            statusColor = .orange
+            statusColor = Color(red: 0.78, green: 0.52, blue: 1.0)
         } else if details.dspActive {
             statusIcon = "slider.horizontal.3"
-            statusColor = .blue
+            statusColor = Color(red: 0.78, green: 0.52, blue: 1.0)
         } else if details.isBitPerfect {
             statusIcon = "checkmark.seal.fill"
             statusColor = Color(red: 0.78, green: 0.52, blue: 1.0)
         } else {
             statusIcon = "checkmark.seal.fill"
-            statusColor = .cyan
+            statusColor = Color(red: 0.78, green: 0.52, blue: 1.0)
         }
 
         let sourceBadge: String?
@@ -641,6 +679,23 @@ struct SignalPathCardSnapshot {
         } else {
             sourceBadge = details.isHiRes ? "HI-RES" : "LOSSLESS"
         }
+
+        let effectiveRateHz: Double = {
+            if let track {
+                let active = playbackVM.activeSampleRateValue > 0 ? playbackVM.activeSampleRateValue : track.sampleRate
+                return Double(active)
+            }
+            return playbackVM.currentHardwareSampleRate
+        }()
+        let hwRateForTel = effectiveRateHz > 0 ? effectiveRateHz : 48_000
+        let telemetry = playbackVM.halEngine.currentOutputTelemetry(sampleRateHz: hwRateForTel)
+        let ext = track.map { ($0.filePath as NSString).pathExtension.uppercased() } ?? nil
+        let resolvedCodec: String? = {
+            if let c = details.codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+                return c.uppercased()
+            }
+            return (ext?.isEmpty == false) ? ext : nil
+        }()
 
         return SignalPathCardSnapshot(
             trackTitle: track?.title ?? "YM Pro Audio Engine",
@@ -675,7 +730,18 @@ struct SignalPathCardSnapshot {
             gaplessLabel: details.gaplessLabel,
             outputDeviceName: details.deviceName,
             isMultichannel: details.isMultichannel,
-            isAtmosJOC: details.isAtmosJOC
+            isAtmosJOC: details.isAtmosJOC,
+            codecName: resolvedCodec,
+            channelLayout: details.channelLayout,
+            spatialMode: details.spatialMode,
+            sampleRateHz: effectiveRateHz,
+            bitDepth: playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : (track?.bitDepth ?? 0),
+            channels: track?.channels ?? 2,
+            eqEnabled: playbackVM.eqEnabled,
+            crossfeedEnabled: playbackVM.crossfeedEnabled,
+            bufferFrames: telemetry.bufferFrameSize,
+            isSpatialActive: playbackVM.isSpatialActive,
+            isAppleAtmosActive: playbackVM.isAppleAtmosActive
         )
     }
 }
@@ -684,104 +750,84 @@ struct SignalPathCardSnapshot {
 struct SignalPathCardView: View {
     let snapshot: SignalPathCardSnapshot
 
-    private var effectiveAccent: Color {
-        snapshot.statusColor == .secondary ? .cyan : snapshot.statusColor
+    // Single restrained studio accent; all other chrome uses matte graphite & silver-white
+    private let singleAccent = Color(red: 0.78, green: 0.56, blue: 1.0)
+    private let cardSurface = Color.white.opacity(0.032)
+    private let cardBorder = Color.white.opacity(0.10)
+    private let hairline = Color.white.opacity(0.08)
+
+    private var isIdle: Bool {
+        snapshot.trackTitle == "YM Pro Audio Engine" && snapshot.sourceFormat.localizedCaseInsensitiveContains("No track")
+    }
+
+    private var isSpatialHighlighted: Bool {
+        snapshot.isSpatialActive || snapshot.isAppleAtmosActive || (snapshot.isMultichannel && snapshot.dspActive)
     }
 
     var body: some View {
         ZStack {
-            // Opaque deep dark backdrop so PNG exports have clean, edge-to-edge contrast
+            // Matte studio obsidian backdrop (no multi-color neon blobs)
             LinearGradient(
                 colors: [
-                    Color(red: 0.055, green: 0.060, blue: 0.105),
-                    Color(red: 0.030, green: 0.034, blue: 0.062)
+                    Color(red: 0.055, green: 0.057, blue: 0.072),
+                    Color(red: 0.038, green: 0.040, blue: 0.052)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
 
-            // Ambient lighting tuned to the active signal quality
-            Circle()
-                .fill(effectiveAccent.opacity(0.24))
-                .frame(width: 360, height: 360)
-                .blur(radius: 100)
-                .offset(x: -170, y: -200)
-
-            Circle()
-                .fill(Color.cyan.opacity(0.14))
-                .frame(width: 320, height: 320)
-                .blur(radius: 105)
-                .offset(x: 190, y: 210)
-
-            // Frosted-glass inner card surface (explicit gradients/strokes for crisp ImageRenderer output)
-            VStack(alignment: .leading, spacing: 12) {
+            // Main instrumentation chassis
+            VStack(alignment: .leading, spacing: 15) {
                 headerRow
-                pipelineChainCard
+                schematicSummaryCard
+                specTableSection
+                modePillsRow
                 Spacer(minLength: 0)
+                rowDivider
                 footerRow
             }
-            .padding(18)
+            .padding(22)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.085),
-                        Color.white.opacity(0.035)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                Color(red: 0.082, green: 0.085, blue: 0.106),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.24),
-                                Color.white.opacity(0.06)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1
-                    )
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
             )
-            .padding(16)
+            .padding(14)
         }
         .frame(width: SignalPathCardExporter.cardSize.width, height: SignalPathCardExporter.cardSize.height)
     }
 
+    // MARK: - Header
+
     private var headerRow: some View {
-        HStack(alignment: .center, spacing: 16) {
+        HStack(alignment: .center, spacing: 14) {
             artworkThumbnail
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 7) {
-                    statusPill
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("AUDIO SIGNAL PATH")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(Color.white.opacity(0.52))
 
-                    if snapshot.isHiRes {
-                        Text("HI-RES")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Color(red: 0.90, green: 0.78, blue: 1.0))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color(red: 0.78, green: 0.52, blue: 1.0).opacity(0.18), in: Capsule())
-                            .overlay(Capsule().stroke(Color(red: 0.78, green: 0.52, blue: 1.0).opacity(0.45), lineWidth: 0.75))
-                    }
+                    Spacer(minLength: 4)
 
-                    Spacer(minLength: 0)
+                    statusChip
                 }
 
                 Text(snapshot.trackTitle)
-                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                    .font(.system(size: 17.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Text(subtitleLine)
-                    .font(.system(size: 13, weight: .medium, design: .rounded))
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.62))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -805,245 +851,222 @@ struct SignalPathCardView: View {
                 Image("Logo")
                     .resizable()
                     .scaledToFit()
+                    .padding(10)
             }
         }
-        .frame(width: 74, height: 74)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(width: 66, height: 66)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.9)
         )
-        .shadow(color: Color.black.opacity(0.45), radius: 10, y: 5)
     }
 
-    private var statusPill: some View {
-        HStack(spacing: 5) {
-            Image(systemName: snapshot.statusIcon)
-                .font(.system(size: 10, weight: .bold))
-            Text(snapshot.statusTitle)
-                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+    private var statusChip: some View {
+        let active = !isIdle
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(active ? singleAccent : Color.white.opacity(0.35))
+                .frame(width: 5.5, height: 5.5)
+            Text(snapshot.statusTitle.uppercased())
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(0.45)
+                .foregroundStyle(active ? Color.white.opacity(0.92) : Color.white.opacity(0.55))
         }
-        .foregroundStyle(effectiveAccent)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(effectiveAccent.opacity(0.16), in: Capsule())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(
+            (active ? singleAccent.opacity(0.14) : cardSurface),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
         .overlay(
-            Capsule()
-                .stroke(effectiveAccent.opacity(0.45), lineWidth: 0.85)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(active ? singleAccent.opacity(0.38) : cardBorder, lineWidth: 0.75)
         )
     }
 
-    private var pipelineChainCard: some View {
-        let trackAccent = Color(red: 0.78, green: 0.52, blue: 1.0)
-        let decoderAccent = Color(red: 0.65, green: 0.55, blue: 1.0)
-        let resamplerAccent: Color = (snapshot.halRatioBadge ?? "1:1") == "1:1" ? .cyan : .orange
-        let dspAccent: Color = snapshot.dspActive ? .blue : .mint
-        let outAccent: Color = snapshot.isHogMode ? .orange : .cyan
+    // MARK: - Top Telemetry & Node Schematic Card
 
-        return VStack(alignment: .leading, spacing: 0) {
-            cardStageRow(
-                icon: "music.note",
-                title: "Track",
-                badge: snapshot.sourceBadge,
-                accent: trackAccent,
-                lines: [snapshot.sourceFormat, snapshot.gaplessLabel],
-                showArrow: true
-            )
+    private var schematicSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(primarySampleRateText)
+                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
 
-            cardStageRow(
-                icon: "cpu",
-                title: "Decoder",
-                badge: nil,
-                accent: decoderAccent,
-                lines: [snapshot.decoderName],
-                showArrow: true
-            )
+                if let bitText = primaryBitDepthText {
+                    Text(bitText)
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.56))
+                }
 
-            cardStageRow(
-                icon: "waveform.path",
-                title: "Resampler",
-                badge: snapshot.halRatioBadge,
-                accent: resamplerAccent,
-                lines: [snapshot.resamplerLabel],
-                showArrow: true
-            )
+                Text(primaryChannelText)
+                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.76))
 
-            cardDSPStageRow(accent: dspAccent)
+                Spacer(minLength: 4)
 
-            cardStageRow(
-                icon: "dot.radiowaves.left.and.right",
-                title: "Output",
-                badge: snapshot.isMultichannel ? "STEREO" : (snapshot.isHogMode ? "EXCLUSIVE" : "SHARED HAL"),
-                accent: outAccent,
-                lines: [
-                    "\(snapshot.outputModeLabel) · \(snapshot.outputFormatSummary)",
-                    snapshot.latencyLabel == "–" ? nil : "Latency: \(snapshot.latencyLabel)"
-                ].compactMap { $0 },
-                showArrow: true
-            )
+                clockStatusView
+            }
 
-            cardStageRow(
-                icon: "hifispeaker.2.fill",
-                title: "Output Device",
-                badge: snapshot.transportLabel,
-                accent: snapshot.isHogMode ? .orange : trackAccent,
-                lines: [snapshot.outputDeviceName],
-                showArrow: false
-            )
+            schematicNodeChain
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.vertical, 13)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(cardBorder, lineWidth: 0.85)
         )
     }
 
-    private func cardStageRow(
-        icon: String,
-        title: String,
-        badge: String?,
-        accent: Color,
-        lines: [String],
-        showArrow: Bool
-    ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(accent.opacity(0.18))
-                        .frame(width: 22, height: 22)
-                    Image(systemName: icon)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-
-                if showArrow {
-                    cardArrowStem(height: lines.count > 1 ? 26 : 16)
-                }
-            }
-            .frame(width: 22)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-
-                    if let badge, !badge.isEmpty {
-                        cardBadgePill(badge, accent: accent)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-
-                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                    Text(line)
-                        .font(.system(size: 10.5, weight: idx == 0 ? .medium : .regular, design: .monospaced))
-                        .foregroundStyle(idx == 0 ? Color.white.opacity(0.90) : Color.white.opacity(0.62))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(.bottom, showArrow ? 6 : 0)
-        }
-    }
-
-    private func cardDSPStageRow(accent: Color) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(accent.opacity(0.18))
-                        .frame(width: 22, height: 22)
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.22))
-                    .frame(width: 1.5)
-                    .frame(maxHeight: .infinity)
-                    .padding(.vertical, 2)
-
-                Image(systemName: "arrowtriangle.down.fill")
-                    .font(.system(size: 6))
-                    .foregroundStyle(Color.white.opacity(0.38))
-                    .padding(.bottom, 2)
-            }
-            .frame(width: 22)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(snapshot.isMultichannel ? "Renderer" : "DSP")
-                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-
-                    cardBadgePill(snapshot.isMultichannel ? (snapshot.dspActive ? "SPATIAL" : "DOWNMIX") : (snapshot.dspActive ? "FLOAT32" : "BYPASS"), accent: accent)
-
-                    Text("· \(snapshot.dspFormatLabel)")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 0)
-                }
-
-                HStack(alignment: .top, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        cardDSPSubParam("Equalizer", value: snapshot.equalizerDetail)
-                        cardDSPSubParam("ReplayGain", value: snapshot.replayGainDetail)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        cardDSPSubParam("Crossfeed", value: snapshot.crossfeedDetail)
-                        cardDSPSubParam("Volume Control", value: snapshot.volumeDetail)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                cardDSPSubParam("Buffers", value: snapshot.buffersLabel)
-            }
-            .padding(.bottom, 6)
-        }
-    }
-
-    private func cardDSPSubParam(_ label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+    private var clockStatusView: some View {
+        let isResampled = !isIdle && snapshot.halRatioBadge != nil && snapshot.halRatioBadge != "1:1"
+        let dotColor: Color = isIdle ? Color.white.opacity(0.35) : singleAccent
+        let label: String = isIdle ? "STANDBY" : (isResampled ? "RESAMPLED" : "CLOCK LOCK")
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
             Text(label)
-                .font(.system(size: 9, weight: .semibold, design: .rounded))
-                .foregroundStyle(Color.white.opacity(0.55))
-            Text(value)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.90))
-                .fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(0.45)
+                .foregroundStyle(isIdle ? Color.white.opacity(0.52) : Color.white.opacity(0.84))
         }
     }
 
-    private func cardArrowStem(height: CGFloat) -> some View {
+    private var schematicNodeChain: some View {
+        let eqBypassed = snapshot.isMultichannel || (!snapshot.eqEnabled && !snapshot.crossfeedEnabled)
+        let nodes: [(label: String, highlighted: Bool, dashed: Bool)] = [
+            (codecNodeLabel, false, isIdle),
+            (ratioNodeLabel, false, isIdle),
+            (pipelineNodeLabel, !isIdle && (snapshot.isBitPerfect || isSpatialHighlighted), isIdle),
+            (eqNodeLabel, !eqBypassed, eqBypassed),
+            (outputShortLabel, false, isIdle)
+        ]
+
+        return HStack(spacing: 0) {
+            ForEach(Array(nodes.enumerated()), id: \.offset) { idx, node in
+                schematicNode(node.label, isHighlighted: node.highlighted, isDashed: node.dashed)
+                if idx < nodes.count - 1 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(height: 1)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func schematicNode(_ text: String, isHighlighted: Bool, isDashed: Bool) -> some View {
+        let borderColor: Color = isDashed
+            ? Color.white.opacity(0.18)
+            : (isHighlighted ? singleAccent.opacity(0.50) : Color.white.opacity(0.28))
+        let fillColor: Color = isDashed
+            ? .clear
+            : (isHighlighted ? singleAccent.opacity(0.12) : Color.white.opacity(0.045))
+
+        return Text(text)
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .tracking(0.3)
+            .foregroundStyle(isDashed ? Color.white.opacity(0.46) : Color.white.opacity(0.92))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(fillColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay {
+                if isDashed {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(borderColor, style: StrokeStyle(lineWidth: 0.9, dash: [3, 2.2]))
+                } else {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 0.9)
+                }
+            }
+    }
+
+    // MARK: - Key-Value Audiophile Spec Table
+
+    private var specTableSection: some View {
         VStack(spacing: 0) {
-            Rectangle()
-                .fill(Color.white.opacity(0.22))
-                .frame(width: 1.5, height: max(6, height - 6))
-            Image(systemName: "arrowtriangle.down.fill")
-                .font(.system(size: 6))
-                .foregroundStyle(Color.white.opacity(0.38))
+            specRow("FORMAT", value: snapshot.sourceFormat)
+            rowDivider
+            specRow("DECODER", value: snapshot.decoderName)
+            rowDivider
+            specRow("RESAMPLER", value: resamplerRowValue)
+            rowDivider
+            specRow("PROCESSING", value: processingRowValue)
+            rowDivider
+            specRow("GAIN / TRIM", value: gainRowValue)
+            rowDivider
+            specRow("BUFFER", value: bufferRowValue)
+            rowDivider
+            specRow("OUTPUT", value: outputRowValue)
         }
-        .padding(.top, 2)
     }
 
-    private func cardBadgePill(_ text: String, accent: Color) -> some View {
-        Text(text)
-            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-            .foregroundStyle(accent)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(accent.opacity(0.16), in: Capsule())
-            .fixedSize()
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(hairline)
+            .frame(height: 0.75)
     }
+
+    private func specRow(_ key: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(key)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .tracking(0.55)
+                .foregroundStyle(Color.white.opacity(0.48))
+                .fixedSize()
+
+            Spacer(minLength: 8)
+
+            Text(value)
+                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.vertical, 8.5)
+    }
+
+    // MARK: - Mode Status Pills
+
+    private var modePillsRow: some View {
+        HStack(spacing: 8) {
+            modePill("BIT-PERFECT", isOn: snapshot.isBitPerfect && !snapshot.isMultichannel)
+            modePill("HOG MODE", isOn: snapshot.isHogMode && !snapshot.isMultichannel)
+            modePill("SPATIAL", isOn: isSpatialHighlighted)
+        }
+    }
+
+    private func modePill(_ title: String, isOn: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(isOn ? singleAccent : Color.white.opacity(0.32))
+                .frame(width: 5.5, height: 5.5)
+            Text(title)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .tracking(0.45)
+                .foregroundStyle(isOn ? Color.white.opacity(0.95) : Color.white.opacity(0.52))
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 32)
+        .background(
+            isOn ? singleAccent.opacity(0.12) : cardSurface,
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isOn ? singleAccent.opacity(0.40) : cardBorder, lineWidth: 0.85)
+        )
+    }
+
+    // MARK: - Footer
 
     private var footerRow: some View {
         HStack(spacing: 10) {
@@ -1051,34 +1074,164 @@ struct SignalPathCardView: View {
                 Image("Logo")
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 20, height: 20)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .frame(width: 18, height: 18)
+                    .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                             .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
                     )
 
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("YM Pro")
-                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                    Text(snapshot.isMultichannel ? "Spatial CoreAudio" : "Bit-Perfect CoreAudio")
-                        .font(.system(size: 8.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.55))
-                }
+                Text("YM Pro")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+
+                Text("·")
+                    .foregroundStyle(Color.white.opacity(0.35))
+
+                Text(snapshot.isMultichannel ? "Spatial CoreAudio" : (snapshot.isBitPerfect ? "Bit-Perfect CoreAudio" : "CoreAudio HAL"))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.55))
             }
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 6) {
-                if let ratio = snapshot.halRatioBadge, !ratio.isEmpty {
-                    cardBadgePill(ratio, accent: ratio == "1:1" ? .cyan : .orange)
+            HStack(spacing: 8) {
+                if let badge = snapshot.sourceBadge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2.5)
+                        .background(cardSurface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(cardBorder, lineWidth: 0.75))
                 }
+
                 Text(snapshot.clockRateLabel)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Color.green)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.88))
             }
         }
+        .padding(.top, 2)
+    }
+
+    // MARK: - Derivation Helpers
+
+    private var primarySampleRateText: String {
+        if snapshot.sampleRateHz > 0 {
+            return String(format: "%.1f kHz", snapshot.sampleRateHz / 1000.0)
+        }
+        if !isIdle, !snapshot.clockRateLabel.isEmpty, snapshot.clockRateLabel != "Standby", snapshot.clockRateLabel != "–" {
+            return snapshot.clockRateLabel
+        }
+        return isIdle ? "Standby" : snapshot.halRateSummary
+    }
+
+    private var primaryBitDepthText: String? {
+        if snapshot.bitDepth > 0 {
+            return "\(snapshot.bitDepth)-BIT"
+        }
+        for token in snapshot.sourceFormat.components(separatedBy: "·") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasSuffix("-bit") {
+                return trimmed.uppercased()
+            }
+        }
+        return nil
+    }
+
+    private var primaryChannelText: String {
+        if isIdle { return "2.0 CH" }
+        if snapshot.isMultichannel, let layout = snapshot.channelLayout, !layout.isEmpty {
+            return "\(layout) CH"
+        }
+        return snapshot.channels == 2 ? "2.0 CH" : "\(snapshot.channels) CH"
+    }
+
+    private var codecNodeLabel: String {
+        if isIdle { return "IDLE" }
+        if let codec = snapshot.codecName, !codec.isEmpty {
+            return codec.uppercased()
+        }
+        if let first = snapshot.sourceFormat.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !first.isEmpty {
+            return first.uppercased()
+        }
+        return "PCM"
+    }
+
+    private var ratioNodeLabel: String {
+        if isIdle { return "–" }
+        return snapshot.halRatioBadge?.replacingOccurrences(of: " kHz", with: "") ?? "1:1"
+    }
+
+    private var pipelineNodeLabel: String {
+        if isIdle { return "STANDBY" }
+        if snapshot.isMultichannel {
+            return isSpatialHighlighted ? "SPATIAL" : "DOWNMIX"
+        }
+        if snapshot.isBitPerfect { return "BIT-PERF" }
+        if snapshot.dspActive { return "DSP 32F" }
+        return "DIRECT"
+    }
+
+    private var eqNodeLabel: String {
+        if snapshot.isMultichannel { return "EQ OFF" }
+        if snapshot.eqEnabled && snapshot.crossfeedEnabled { return "EQ+CF" }
+        if snapshot.eqEnabled { return "EQ ON" }
+        if snapshot.crossfeedEnabled { return "XFEED" }
+        return "EQ OFF"
+    }
+
+    private var outputShortLabel: String {
+        let lower = snapshot.outputDeviceName.lowercased()
+        let transport = snapshot.transportLabel.lowercased()
+        if lower.contains("headphone") || lower.contains("airpod") || lower.contains("ear") { return "EXT HP" }
+        if transport.contains("hdmi") || lower.contains("hdmi") { return "HDMI" }
+        if transport.contains("bluetooth") { return "BT" }
+        if transport.contains("usb") || lower.contains("dac") { return "USB DAC" }
+        if lower.contains("speaker") { return "SPKR" }
+        return "DAC"
+    }
+
+    private var resamplerRowValue: String {
+        if isIdle { return "Standby" }
+        if snapshot.halRatioBadge == "1:1" {
+            return snapshot.resamplerLabel.localizedCaseInsensitiveContains("Disabled")
+                ? snapshot.resamplerLabel
+                : "Disabled (\(snapshot.resamplerLabel))"
+        }
+        return snapshot.resamplerLabel
+    }
+
+    private var processingRowValue: String {
+        if isIdle { return "Standby" }
+        if snapshot.isMultichannel { return snapshot.dspFormatLabel }
+        if snapshot.isBitPerfect { return "Bypassed (Bit-Transparent)" }
+        return snapshot.dspSummary
+    }
+
+    private var gainRowValue: String {
+        if isIdle { return "Standby" }
+        return snapshot.isMultichannel
+            ? "\(snapshot.volumeDetail) · EQ/RG Bypassed"
+            : snapshot.volumeDetail
+    }
+
+    private var bufferRowValue: String {
+        if snapshot.bufferFrames > 0 && snapshot.latencyLabel != "–" {
+            return "\(snapshot.bufferFrames) spl · \(snapshot.latencyLabel) total"
+        }
+        if snapshot.latencyLabel != "–" {
+            return "\(snapshot.buffersLabel) · \(snapshot.latencyLabel)"
+        }
+        return snapshot.buffersLabel
+    }
+
+    private var outputRowValue: String {
+        let shortMode = snapshot.isHogMode && !snapshot.isMultichannel
+            ? "Exclusive Hog"
+            : (snapshot.isMultichannel ? snapshot.transportLabel : "Shared HAL")
+        return "\(snapshot.outputDeviceName) · \(shortMode)"
     }
 }
 

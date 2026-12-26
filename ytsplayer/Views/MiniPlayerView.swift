@@ -121,15 +121,7 @@ struct MiniPlayerView: View {
                     }
                     .padding(.horizontal, 16)
                     .contentShape(Rectangle())
-                    .contextMenu {
-                        if let path = vm.currentTrack?.filePath, !path.isEmpty {
-                            Button {
-                                PlaybackViewModel.showInFinder(path: path)
-                            } label: {
-                                Label("Show in Finder", systemImage: "folder")
-                            }
-                        }
-                    }
+                    .contextMenu { trackLocationContextMenu }
                     
                     Spacer(minLength: 6)
                     
@@ -201,15 +193,7 @@ struct MiniPlayerView: View {
         }
         .frame(width: 260, height: 260)
         .cornerRadius(16) // Smooth rounded corners for the entire window
-        .contextMenu {
-            if let path = vm.currentTrack?.filePath, !path.isEmpty {
-                Button {
-                    PlaybackViewModel.showInFinder(path: path)
-                } label: {
-                    Label("Show in Finder", systemImage: "folder")
-                }
-            }
-        }
+        .contextMenu { trackLocationContextMenu }
         .onHover { h in
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
                 isHovered = h
@@ -223,6 +207,13 @@ struct MiniPlayerView: View {
                     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var trackLocationContextMenu: some View {
+        if let track = vm.currentTrack {
+            TrackLocationMenuItems(track: track, playbackVM: vm)
         }
     }
 }

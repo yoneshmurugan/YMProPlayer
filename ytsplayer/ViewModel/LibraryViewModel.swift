@@ -5,6 +5,7 @@ import Foundation
 import SwiftUI
 import GRDB
 import Combine
+import CryptoKit
 
 extension Notification.Name {
     static let libraryDidUpdate = Notification.Name("ytsplayer.libraryDidUpdate")
@@ -59,6 +60,9 @@ final class LibraryViewModel: ObservableObject {
     @Published var libraryFolders: [URL]    = [] {
         didSet { updateWatcherStatus() }
     }
+    @Published var cloudSources: [CloudSourceRecord] = []
+    @Published var syncingCloudSourceId: String? = nil
+    @Published var cloudErrorMessage: String? = nil
 
     let scanner: LibraryScanner
     private let db: DatabasePool
@@ -87,6 +91,7 @@ final class LibraryViewModel: ObservableObject {
         }
         self.albumsOnlyFavorites = UserDefaults.standard.bool(forKey: Self.albumsOnlyFavoritesDefaultsKey)
         loadFoldersFromUserDefaults()
+        loadCloudSources()
         loadAlbums()
         observeScanner()
         observeWatcher()
@@ -431,6 +436,7 @@ final class LibraryViewModel: ObservableObject {
             .sink { [weak self] _ in
                 self?.refreshTracksTotals()
                 self?.refreshArtists()
+                self?.loadCloudSources()
             }
             .store(in: &scannerCancellables)
 
@@ -493,6 +499,313 @@ final class LibraryViewModel: ObservableObject {
             NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
         }
     }
+
+    // MARK: - Cloud Sources (Direct pCloud API)
+
+    func loadCloudSources() {
+        cloudSources = (try? db.fetchCloudSources()) ?? []
+    }
+
+    @discardableResult
+    func addCloudOAuthFolder(
+        credentials: PCloudAccountCredentials,
+        folderId: String,
+        folderName: String
+    ) async throws -> CloudSourceRecord {
+        let trimmedFolderId = folderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedFolderId = trimmedFolderId.isEmpty ? "0" : trimmedFolderId
+        let trimmedName = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = trimmedName.isEmpty
+            ? (normalizedFolderId == "0" ? "pCloud" : "pCloud Folder \(normalizedFolderId)")
+            : trimmedName
+
+        let existingMatch = ((try? db.fetchCloudSources()) ?? cloudSources).first {
+            $0.providerKind == .pcloudOAuth
+                && $0.accountId == credentials.userId
+                && $0.rootIdentifier == normalizedFolderId
+        }
+        let sourceId = existingMatch?.id ?? Self.makeCloudSourceId(
+            prefix: "pcloud-oauth",
+            components: [credentials.userId, normalizedFolderId]
+        )
+
+        if (try? PCloudTokenStore.shared.loadCredentials(userId: credentials.userId)) == nil {
+            try? PCloudTokenStore.shared.saveCredentials(credentials)
+        }
+
+        let source = CloudSourceRecord(
+            id: sourceId,
+            provider: CloudProviderKind.pcloudOAuth.rawValue,
+            accountId: credentials.userId,
+            apiHost: credentials.apiHost,
+            rootIdentifier: normalizedFolderId,
+            displayName: displayName,
+            virtualRoot: CloudMediaURI.virtualRoot(sourceId: sourceId),
+            lastSyncedAt: existingMatch?.lastSyncedAt
+        )
+
+        cloudErrorMessage = nil
+        try db.upsertCloudSource(source)
+        loadCloudSources()
+
+        syncingCloudSourceId = source.id
+        defer {
+            if syncingCloudSourceId == source.id {
+                syncingCloudSourceId = nil
+            }
+        }
+
+        do {
+            _ = try await scanner.syncCloudSource(source)
+            loadCloudSources()
+            return (try? db.fetchCloudSource(id: source.id)) ?? source
+        } catch {
+            if !(error is CancellationError) {
+                cloudErrorMessage = error.localizedDescription
+            }
+            loadCloudSources()
+            throw error
+        }
+    }
+
+    @discardableResult
+    func addCloudPublicLink(_ rawInput: String) async throws -> CloudSourceRecord {
+        cloudErrorMessage = nil
+        do {
+            let target = try PCloudPubLinkTarget.parse(rawInput)
+            let resolved = try await PCloudAPIClient.shared.showPubLink(target: target)
+
+            let existingMatch = ((try? db.fetchCloudSources()) ?? cloudSources).first {
+                $0.providerKind == .pcloudPubLink
+                    && $0.rootIdentifier == resolved.code
+            }
+            let sourceId = existingMatch?.id ?? Self.makeCloudSourceId(
+                prefix: "pcloud-pub",
+                components: [resolved.code]
+            )
+            let trimmedRootName = resolved.rootName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = trimmedRootName.isEmpty ? "pCloud Share (\(resolved.code))" : trimmedRootName
+
+            let source = CloudSourceRecord(
+                id: sourceId,
+                provider: CloudProviderKind.pcloudPubLink.rawValue,
+                accountId: nil,
+                apiHost: resolved.apiHost,
+                rootIdentifier: resolved.code,
+                displayName: displayName,
+                virtualRoot: CloudMediaURI.virtualRoot(sourceId: sourceId),
+                lastSyncedAt: existingMatch?.lastSyncedAt
+            )
+
+            try db.upsertCloudSource(source)
+            loadCloudSources()
+
+            syncingCloudSourceId = source.id
+            defer {
+                if syncingCloudSourceId == source.id {
+                    syncingCloudSourceId = nil
+                }
+            }
+
+            _ = try await scanner.syncCloudSource(
+                source,
+                prefetchedEntries: resolved.entries,
+                resolvedAPIHost: resolved.apiHost
+            )
+            loadCloudSources()
+            return (try? db.fetchCloudSource(id: source.id)) ?? source
+        } catch {
+            if !(error is CancellationError) {
+                cloudErrorMessage = error.localizedDescription
+            }
+            loadCloudSources()
+            throw error
+        }
+    }
+
+    func syncCloudSource(id: String) async {
+        guard !isScanning, !scanner.isScanning, syncingCloudSourceId == nil else { return }
+        guard let source = try? db.fetchCloudSource(id: id) else {
+            cloudErrorMessage = "Cloud source not found."
+            return
+        }
+
+        cloudErrorMessage = nil
+        syncingCloudSourceId = id
+        defer {
+            if syncingCloudSourceId == id {
+                syncingCloudSourceId = nil
+            }
+        }
+
+        do {
+            _ = try await scanner.syncCloudSource(source)
+            loadCloudSources()
+        } catch is CancellationError {
+            loadCloudSources()
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    func syncAllCloudSources() async {
+        guard !isScanning, !scanner.isScanning, syncingCloudSourceId == nil else { return }
+        loadCloudSources()
+        guard !cloudSources.isEmpty else { return }
+
+        cloudErrorMessage = nil
+        syncingCloudSourceId = "__all__"
+        defer {
+            if syncingCloudSourceId == "__all__" {
+                syncingCloudSourceId = nil
+            }
+        }
+
+        do {
+            _ = try await scanner.syncAllCloudSources()
+            loadCloudSources()
+        } catch is CancellationError {
+            loadCloudSources()
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+            loadCloudSources()
+        }
+    }
+
+    func removeCloudSource(id: String) {
+        removeCloudSources(ids: [id])
+    }
+
+    func disconnectPCloudAccount(userId: String) {
+        let trimmedUserId = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUserId.isEmpty else { return }
+
+        do {
+            try PCloudTokenStore.shared.deleteCredentials(userId: trimmedUserId)
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+
+        let remainingCredentials = (try? PCloudTokenStore.shared.listAllCredentials()) ?? []
+        let allSources = (try? db.fetchCloudSources()) ?? cloudSources
+        let matchingIds = allSources
+            .filter { source in
+                guard source.providerKind == .pcloudOAuth else { return false }
+                if source.accountId == trimmedUserId {
+                    return true
+                }
+                return (source.accountId?.isEmpty ?? true) && remainingCredentials.isEmpty
+            }
+            .map(\.id)
+
+        if !matchingIds.isEmpty {
+            removeCloudSources(ids: matchingIds)
+        } else {
+            loadCloudSources()
+        }
+    }
+
+    private func removeCloudSources(ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let idSet = Set(ids)
+
+        if let activeSyncId = syncingCloudSourceId, idSet.contains(activeSyncId) || activeSyncId == "__all__" {
+            scanner.cancelScan()
+            syncingCloudSourceId = nil
+        }
+
+        var cacheEntriesToClean: [(sourceId: String, fileId: String, filePath: String)] = []
+        for sourceId in ids {
+            let entries = fetchCloudCacheTargets(forSourceId: sourceId)
+            for entry in entries {
+                let cacheKey = "\(sourceId)_\(entry.fileId)"
+                CloudAudioCacheManager.shared.cancelPrefetch(cacheKey: cacheKey)
+                CloudAudioCacheManager.shared.unpinKeys([cacheKey])
+                cacheEntriesToClean.append((sourceId: sourceId, fileId: entry.fileId, filePath: entry.filePath))
+            }
+        }
+
+        cloudSources.removeAll { idSet.contains($0.id) }
+        cloudErrorMessage = nil
+
+        for sourceId in ids {
+            do {
+                try db.deleteCloudSource(id: sourceId)
+            } catch {
+                cloudErrorMessage = error.localizedDescription
+            }
+        }
+
+        cachedTracks = nil
+        cachedTrackOffset = 0
+        cachedHasMoreTracks = true
+        cachedFolderPaths = nil
+        loadCloudSources()
+        loadAlbums()
+        NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+
+        if !cacheEntriesToClean.isEmpty {
+            Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                for item in cacheEntriesToClean {
+                    let cacheKey = "\(item.sourceId)_\(item.fileId)"
+                    let ext = (item.filePath as NSString).pathExtension
+                    let fileURL = CloudAudioCacheManager.shared.cachedFileURL(
+                        forCacheKey: cacheKey,
+                        fileExtension: ext
+                    )
+                    if fm.fileExists(atPath: fileURL.path) {
+                        try? fm.removeItem(at: fileURL)
+                    }
+                }
+            }
+        }
+    }
+
+    private func fetchCloudCacheTargets(forSourceId sourceId: String) -> [(fileId: String, filePath: String)] {
+        (try? db.read { dbConn in
+            let rows = try Row.fetchAll(
+                dbConn,
+                sql: """
+                    SELECT cloudFileId, filePath
+                    FROM tracks
+                    WHERE cloudSourceId = ? AND cloudFileId IS NOT NULL AND cloudFileId != ''
+                    """,
+                arguments: [sourceId]
+            )
+            return rows.compactMap { row in
+                guard let fileId = row["cloudFileId"] as String?,
+                      let filePath = row["filePath"] as String? else {
+                    return nil
+                }
+                return (fileId: fileId, filePath: filePath)
+            }
+        }) ?? []
+    }
+
+    private static func makeCloudSourceId(prefix: String, components: [String]) -> String {
+        let joined = components.joined(separator: ":")
+        let digest = SHA256.hash(data: Data(joined.utf8))
+            .prefix(8)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let readable = components
+            .map { segment in
+                String(segment.unicodeScalars.filter {
+                    ($0.value >= 48 && $0.value <= 57)
+                        || ($0.value >= 65 && $0.value <= 90)
+                        || ($0.value >= 97 && $0.value <= 122)
+                        || $0 == "_"
+                        || $0 == "-"
+                })
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        if readable.isEmpty || readable.count > 40 {
+            return "\(prefix)-\(digest)"
+        }
+        return "\(prefix)-\(readable)-\(digest)"
+    }
     
     func startScan() {
         guard !libraryFolders.isEmpty, !isScanning, !scanner.isScanning else { return }
@@ -537,6 +850,12 @@ final class LibraryViewModel: ObservableObject {
             await scanner.clearDatabase(options: options)
 
             await MainActor.run {
+                if options.clearCloudSources {
+                    cloudErrorMessage = nil
+                    syncingCloudSourceId = nil
+                }
+                loadCloudSources()
+
                 if options.clearLibraryIndex {
                     cachedTracks = nil
                     cachedTrackOffset = 0
@@ -654,6 +973,13 @@ final class LibraryViewModel: ObservableObject {
     }
 
     func collectTracksForFolderAction(folderURL: URL) async -> [TrackViewModel] {
+        if CloudMediaURI.isCloudURI(folderURL.absoluteString) || folderURL.absoluteString == "ymcloud://pcloud" {
+            let virtualFolder = folderURL.absoluteString
+            return await Task.detached(priority: .userInitiated) { [db] in
+                (try? db.fetchTracksRecursively(inFolder: virtualFolder)) ?? []
+            }.value
+        }
+
         let standardizedFolder = folderURL.standardizedFileURL
         let resolvedFolder = standardizedFolder.resolvingSymlinksInPath().standardizedFileURL
 
@@ -730,6 +1056,9 @@ final class LibraryViewModel: ObservableObject {
             
             await MainActor.run {
                 libraryFolders.removeAll()
+                cloudSources.removeAll()
+                cloudErrorMessage = nil
+                syncingCloudSourceId = nil
                 UserDefaults.standard.removeObject(forKey: "libraryRootPaths")
                 UserDefaults.standard.removeObject(forKey: "libraryBookmarks")
                 cachedTracks = nil

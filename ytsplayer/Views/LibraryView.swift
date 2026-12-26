@@ -4,6 +4,77 @@
 import SwiftUI
 import GRDB
 
+// MARK: - Shared Cloud & Finder Location Helpers
+
+extension CloudMediaURI {
+    static func folderURL(fromVirtualPath virtualPath: String) -> URL {
+        var trimmed = virtualPath
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if let parsed = parse(trimmed) {
+            var comps = URLComponents()
+            comps.scheme = "ymcloud"
+            comps.host = "pcloud"
+            comps.path = parsed.relativePath.isEmpty ? "/\(parsed.sourceId)" : "/\(parsed.sourceId)/\(parsed.relativePath)"
+            if let url = comps.url {
+                return url
+            }
+        }
+        return URL(string: trimmed) ?? URL(fileURLWithPath: trimmed)
+    }
+
+    static func virtualPath(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == "ymcloud" else { return nil }
+        let host = url.host ?? "pcloud"
+        let trimmedPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let full = trimmedPath.isEmpty ? "ymcloud://\(host)" : "ymcloud://\(host)/\(trimmedPath)"
+        return isCloudURI(full) ? full : nil
+    }
+}
+
+struct TrackLocationMenuItems: View {
+    let track: TrackViewModel
+    let playbackVM: PlaybackViewModel
+    var finderPaths: [String]? = nil
+
+    var body: some View {
+        if track.isCloudTrack {
+            Button {
+                playbackVM.openInPCloudWeb(for: track)
+            } label: {
+                Label("Open Folder in pCloud Web", systemImage: "safari")
+            }
+
+            if let cachedURL = playbackVM.cachedCloudAudioURL(for: track) {
+                Button {
+                    PlaybackViewModel.showInFinder(path: cachedURL.path)
+                } label: {
+                    Label("Reveal Cached Audio in Finder", systemImage: "folder")
+                }
+            }
+
+            Button {
+                playbackVM.copyCloudURI(for: track)
+            } label: {
+                Label("Copy Cloud URI", systemImage: "doc.on.doc")
+            }
+        } else {
+            let localPaths = (finderPaths ?? [track.filePath])
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !CloudMediaURI.isCloudURI($0) }
+            if !localPaths.isEmpty {
+                Button {
+                    if localPaths.count == 1, let single = localPaths.first {
+                        PlaybackViewModel.showInFinder(path: single)
+                    } else {
+                        PlaybackViewModel.showInFinder(paths: localPaths)
+                    }
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Shared Finder Reveal Helpers
 
 enum LibraryFinderHelper {
@@ -115,14 +186,14 @@ enum LibraryFinderHelper {
 
     @MainActor
     static func revealFirstTrack(forAlbumId albumId: Int64) {
-        if let path = firstTrackPath(forAlbumId: albumId) {
+        if let path = firstTrackPath(forAlbumId: albumId), !CloudMediaURI.isCloudURI(path) {
             PlaybackViewModel.showInFinder(path: path)
         }
     }
 
     @MainActor
     static func revealFirstTrack(forArtistId artistId: Int64) {
-        if let path = firstTrackPath(forArtistId: artistId) {
+        if let path = firstTrackPath(forArtistId: artistId), !CloudMediaURI.isCloudURI(path) {
             PlaybackViewModel.showInFinder(path: path)
         }
     }
@@ -130,7 +201,8 @@ enum LibraryFinderHelper {
     @MainActor
     static func revealFirstTrack(forPlaylistId playlistId: Int64) {
         Task.detached(priority: .userInitiated) {
-            guard let path = firstTrackPath(forPlaylistId: playlistId) else { return }
+            guard let path = firstTrackPath(forPlaylistId: playlistId),
+                  !CloudMediaURI.isCloudURI(path) else { return }
             await MainActor.run {
                 PlaybackViewModel.showInFinder(path: path)
             }
@@ -718,15 +790,11 @@ struct TrackAppleContextMenuItems: View {
             Label("Copy Info", systemImage: "doc.on.doc")
         }
 
-        Button {
-            if targetPaths.count == 1, let single = targetPaths.first {
-                PlaybackViewModel.showInFinder(path: single)
-            } else if !targetPaths.isEmpty {
-                PlaybackViewModel.showInFinder(paths: targetPaths)
-            }
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
-        }
+        TrackLocationMenuItems(
+            track: track,
+            playbackVM: playbackVM,
+            finderPaths: targetPaths
+        )
     }
 }
 
@@ -817,10 +885,38 @@ struct AlbumContextMenu: View {
         } label: {
             Label("Go to Artist", systemImage: "person")
         }
-        Button {
-            LibraryFinderHelper.revealFirstTrack(forAlbumId: album.id)
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
+        let albumTracks = libraryVM.fetchTracks(for: album)
+        let allCloudTracks = !albumTracks.isEmpty && albumTracks.allSatisfy(\.isCloudTrack)
+        if allCloudTracks, let firstCloud = albumTracks.first {
+            Button {
+                playbackVM.openInPCloudWeb(for: firstCloud)
+            } label: {
+                Label("Open Folder in pCloud Web", systemImage: "safari")
+            }
+            if let cachedURL = playbackVM.cachedCloudAudioURL(for: firstCloud) {
+                Button {
+                    PlaybackViewModel.showInFinder(path: cachedURL.path)
+                } label: {
+                    Label("Reveal Cached Audio in Finder", systemImage: "folder")
+                }
+            }
+            Button {
+                playbackVM.copyCloudURI(for: firstCloud)
+            } label: {
+                Label("Copy Cloud URI", systemImage: "doc.on.doc")
+            }
+        } else if let firstLocal = albumTracks.first(where: { !$0.isCloudTrack }) {
+            Button {
+                PlaybackViewModel.showInFinder(path: firstLocal.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        } else if albumTracks.isEmpty {
+            Button {
+                LibraryFinderHelper.revealFirstTrack(forAlbumId: album.id)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
         }
     }
 }

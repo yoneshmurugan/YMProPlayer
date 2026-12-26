@@ -538,12 +538,8 @@ struct FullScreenPlayerContent: View {
 
     @ViewBuilder
     private var showInFinderMenuItems: some View {
-        if let path = track?.filePath, !path.isEmpty {
-            Button {
-                PlaybackViewModel.showInFinder(path: path)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
+        if let track {
+            TrackLocationMenuItems(track: track, playbackVM: playbackVM)
         }
         if let artPath = track?.albumArtworkPath,
            let cacheDir = ImageDownsampler.artworkCacheDirectory() {
@@ -631,6 +627,13 @@ private struct FullScreenScrubberControl: View {
                     Capsule()
                         .fill(colorScheme == .light ? Color.black.opacity(0.12) : Color.white.opacity(0.16))
                         .frame(height: 4)
+
+                    if progressState.bufferProgress < 0.999 && progressState.bufferProgress > 0 {
+                        Capsule()
+                            .fill(colorScheme == .light ? Color.black.opacity(0.22) : Color.white.opacity(0.28))
+                            .frame(width: max(0, width * min(1.0, progressState.bufferProgress)), height: 4)
+                            .animation(.easeOut(duration: 0.18), value: progressState.bufferProgress)
+                    }
 
                     Capsule()
                         .fill(

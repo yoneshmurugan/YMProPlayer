@@ -52,7 +52,7 @@ struct ContentView: View {
     @AppStorage("lastSeenWhatsNewVersion") private var lastSeenWhatsNewVersion = ""
 
     private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1"
     }
 
     private var currentBuildNumber: String {
@@ -466,6 +466,47 @@ struct ContentView: View {
                 }
             }
         case .hierarchy(let folderUrl):
+            if let currentVirtual = CloudMediaURI.virtualPath(from: folderUrl),
+               let parsed = CloudMediaURI.parse(currentVirtual) {
+                let nextDirPath: String? = {
+                    let relParts = parsed.relativePath.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+                    if relParts.isEmpty {
+                        let roots = libraryVM.cloudSources
+                        guard let idx = roots.firstIndex(where: { $0.virtualRoot == currentVirtual }),
+                              idx + 1 < roots.count else {
+                            return nil
+                        }
+                        return roots[idx + 1].virtualRoot
+                    } else {
+                        let sourceRoot = CloudMediaURI.virtualRoot(sourceId: parsed.sourceId)
+                        let parentPrefix = relParts.count > 1
+                            ? "\(sourceRoot)/\(relParts.dropLast().joined(separator: "/"))"
+                            : sourceRoot
+                        let siblingDirs = ((try? db.fetchCloudVirtualChildren(virtualPrefix: parentPrefix)) ?? [])
+                            .filter(\.isDirectory)
+                        guard let idx = siblingDirs.firstIndex(where: { $0.fullVirtualPath == currentVirtual }),
+                              idx + 1 < siblingDirs.count else {
+                            return nil
+                        }
+                        return siblingDirs[idx + 1].fullVirtualPath
+                    }
+                }()
+
+                if let nextDirPath {
+                    let directTracks = ((try? db.fetchCloudVirtualChildren(virtualPrefix: nextDirPath)) ?? [])
+                        .filter { !$0.isDirectory }
+                        .compactMap(\.track)
+                    let tracks = !directTracks.isEmpty
+                        ? directTracks
+                        : ((try? db.fetchTracksRecursively(inFolder: nextDirPath)) ?? [])
+                    if let first = tracks.first {
+                        let nextURL = CloudMediaURI.folderURL(fromVirtualPath: nextDirPath)
+                        playbackVM.play(track: first, queue: tracks, startIndex: 0, context: .hierarchy(folderUrl: nextURL))
+                    }
+                }
+                return
+            }
+
             let fm = FileManager.default
             let parent = folderUrl.deletingLastPathComponent()
             if let urls = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
@@ -509,6 +550,7 @@ private struct SidebarOutputStatusCard: View {
     @State private var isSpatialEnabled: Bool = false
     @State private var currentTrackChannels: Int = 0
     @State private var currentChannelLayout: String? = nil
+    @State private var currentTrackIsAtmosJOC: Bool = false
 
     private var activeRateText: String {
         let activeHz = sampleRate > 0 ? Double(sampleRate) : hardwareSampleRate
@@ -536,6 +578,16 @@ private struct SidebarOutputStatusCard: View {
 
     private var spatialHighlighted: Bool {
         isSpatialActive || isAppleAtmosActive || (isSpatialEnabled && currentTrackChannels > 2)
+    }
+
+    private var atmosJOCHighlighted: Bool {
+        spatialHighlighted && currentTrackIsAtmosJOC
+    }
+
+    private var atmosJOCColor: Color {
+        colorScheme == .light
+            ? Color(red: 0.72, green: 0.49, blue: 0.05)
+            : Color(red: 0.90, green: 0.70, blue: 0.25)
     }
 
     private var bpColor: Color {
@@ -573,11 +625,19 @@ private struct SidebarOutputStatusCard: View {
                     Spacer(minLength: 0)
                 }
 
-                HStack(spacing: 10) {
-                    statusDotPill("BP", isOn: isBitPerfect && !spatialHighlighted, color: bpColor)
-                    statusDotPill("HOG", isOn: isHogMode && !spatialHighlighted, color: hogColor)
-                    statusDotPill("SPATIAL", isOn: spatialHighlighted, color: spatialColor)
-                    Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 4.5) {
+                    HStack(spacing: 0) {
+                        statusDotPill("BP", isOn: isBitPerfect && !spatialHighlighted, color: bpColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        statusDotPill("HOG", isOn: isHogMode && !spatialHighlighted, color: hogColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(spacing: 0) {
+                        statusDotPill("SPATIAL", isOn: spatialHighlighted, color: spatialColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        statusDotPill("ATMOS JOC", isOn: atmosJOCHighlighted, color: atmosJOCColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
             .padding(.horizontal, 11)
@@ -657,6 +717,7 @@ private struct SidebarOutputStatusCard: View {
         isSpatialEnabled = playbackVM.isSpatialAudioEnabled
         currentTrackChannels = playbackVM.currentTrack?.channels ?? 0
         currentChannelLayout = playbackVM.currentTrack?.channelLayout
+        currentTrackIsAtmosJOC = playbackVM.currentTrack?.isAtmosJOC ?? false
     }
 }
 

@@ -264,14 +264,20 @@ struct AlbumDetailView: View {
             }
         }
         .sheet(isPresented: $showEditAlbumSheet) {
-            AlbumMetadataEditSheet(album: displayAlbum) { title, genre, year, releaseDate, recordLabel, summary in
+            let summary = cloudSyncSummary(for: tracks)
+            AlbumMetadataEditSheet(
+                album: displayAlbum,
+                hasOAuthCloudFLAC: summary.hasOAuthFLAC,
+                hasPubLinkCloud: summary.hasPubLink
+            ) { title, genre, year, releaseDate, recordLabel, summaryText, syncToPCloud in
                 await saveEditedAlbum(
                     title: title,
                     genre: genre,
                     year: year,
                     releaseDate: releaseDate,
                     recordLabel: recordLabel,
-                    summary: summary
+                    summary: summaryText,
+                    syncToPCloud: syncToPCloud
                 )
             }
         }
@@ -400,6 +406,33 @@ struct AlbumDetailView: View {
         }
     }
 
+    private func cloudSyncSummary(for tracks: [TrackViewModel]) -> (hasOAuthFLAC: Bool, hasPubLink: Bool) {
+        var hasOAuthFLAC = false
+        var hasPubLink = false
+        var kindCache: [String: CloudProviderKind?] = [:]
+        for track in tracks where track.isCloudTrack {
+            let ext = (track.filePath as NSString).pathExtension.lowercased()
+            if ext == "flac" && playbackVM.canSyncTagsToPCloud(for: track) {
+                hasOAuthFLAC = true
+            }
+            if let sourceId = track.cloudSourceId ?? CloudMediaURI.parse(track.filePath)?.sourceId,
+               !sourceId.isEmpty {
+                let kind: CloudProviderKind?
+                if let cached = kindCache[sourceId] {
+                    kind = cached
+                } else {
+                    let fetched = (try? AppDatabase.shared.fetchCloudSource(id: sourceId))?.providerKind
+                    kindCache[sourceId] = fetched
+                    kind = fetched
+                }
+                if kind == .pcloudPubLink {
+                    hasPubLink = true
+                }
+            }
+        }
+        return (hasOAuthFLAC, hasPubLink)
+    }
+
     @MainActor
     private func saveEditedAlbum(
         title: String,
@@ -407,7 +440,8 @@ struct AlbumDetailView: View {
         year: Int?,
         releaseDate: String?,
         recordLabel: String?,
-        summary: String?
+        summary: String?,
+        syncToPCloud: Bool
     ) async {
         let targetId = displayAlbum.id
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -422,27 +456,24 @@ struct AlbumDetailView: View {
             newSummary: summary
         ) else { return }
 
-        // Write updated album/genre/year tags to FLAC files on disk off the main thread.
-        let affectedTracks = result.affectedTracks
+        let effectiveGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveYear = UInt32(max(0, year ?? 0))
+
+        // Write updated album/genre/year tags to local FLAC files on disk off the main thread.
+        // Skip ymcloud:// paths since they are virtual URIs, not POSIX file paths.
+        let localFLACTracks = result.affectedTracks.filter {
+            !$0.isCloudTrack &&
+            !CloudMediaURI.isCloudURI($0.filePath) &&
+            ($0.filePath as NSString).pathExtension.lowercased() == "flac"
+        }
         await Task.detached(priority: .utility) {
-            for track in affectedTracks where (track.filePath as NSString).pathExtension.lowercased() == "flac" {
-                let effectiveGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let effectiveYear = UInt32(max(0, year ?? 0))
-                _ = UpdateFLACMetadata(
-                    track.filePath,
-                    track.title.isEmpty ? nil : track.title,
-                    (track.artistName?.isEmpty == false) ? track.artistName : nil,
-                    cleanTitle,
-                    nil,
-                    effectiveYear,
-                    UInt32(max(0, track.trackNumber ?? 0)),
-                    UInt32(max(0, track.discNumber ?? 0)),
-                    (effectiveGenre?.isEmpty == false) ? effectiveGenre : nil,
-                    (track.composer?.isEmpty == false) ? track.composer : nil,
-                    (track.comment?.isEmpty == false) ? track.comment : nil,
-                    (track.publisher?.isEmpty == false) ? track.publisher : nil,
-                    (track.isrc?.isEmpty == false) ? track.isrc : nil,
-                    UInt32(max(0, track.bpm ?? 0))
+            for track in localFLACTracks {
+                _ = Self.writeAlbumTrackFLACTags(
+                    toPath: track.filePath,
+                    track: track,
+                    albumTitle: cleanTitle,
+                    genre: effectiveGenre,
+                    year: effectiveYear
                 )
             }
         }.value
@@ -459,6 +490,61 @@ struct AlbumDetailView: View {
             userInfo: ["albumId": result.updatedAlbumId]
         )
         NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+
+        if syncToPCloud {
+            let oauthCloudFLACTracks = result.affectedTracks.filter {
+                ($0.isCloudTrack || CloudMediaURI.isCloudURI($0.filePath)) &&
+                ($0.filePath as NSString).pathExtension.lowercased() == "flac" &&
+                playbackVM.canSyncTagsToPCloud(for: $0)
+            }
+            if !oauthCloudFLACTracks.isEmpty {
+                let vm = playbackVM
+                Task(priority: .utility) {
+                    for track in oauthCloudFLACTracks {
+                        do {
+                            try await vm.syncTrackTagsToPCloud(track: track) { tempPath in
+                                Self.writeAlbumTrackFLACTags(
+                                    toPath: tempPath,
+                                    track: track,
+                                    albumTitle: cleanTitle,
+                                    genre: effectiveGenre,
+                                    year: effectiveYear
+                                )
+                            }
+                        } catch {
+                            await MainActor.run {
+                                vm.errorMessage = "pCloud tag sync failed for \(track.title): \(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func writeAlbumTrackFLACTags(
+        toPath filePath: String,
+        track: TrackViewModel,
+        albumTitle: String,
+        genre: String?,
+        year: UInt32
+    ) -> Bool {
+        UpdateFLACMetadata(
+            filePath,
+            track.title.isEmpty ? nil : track.title,
+            (track.artistName?.isEmpty == false) ? track.artistName : nil,
+            albumTitle,
+            nil,
+            year,
+            UInt32(max(0, track.trackNumber ?? 0)),
+            UInt32(max(0, track.discNumber ?? 0)),
+            (genre?.isEmpty == false) ? genre : nil,
+            (track.composer?.isEmpty == false) ? track.composer : nil,
+            (track.comment?.isEmpty == false) ? track.comment : nil,
+            (track.publisher?.isEmpty == false) ? track.publisher : nil,
+            (track.isrc?.isEmpty == false) ? track.isrc : nil,
+            UInt32(max(0, track.bpm ?? 0))
+        )
     }
 
     @MainActor
@@ -628,12 +714,39 @@ struct AlbumDetailContextMenu: View {
         } label: {
             Label("Go to Artist", systemImage: "person")
         }
-        Button {
-            if let path = tracks.first?.filePath ?? LibraryFinderHelper.firstTrackPath(forAlbumId: album.id) {
-                PlaybackViewModel.showInFinder(path: path)
+        let allCloudTracks = !tracks.isEmpty && tracks.allSatisfy(\.isCloudTrack)
+        if allCloudTracks, let firstCloud = tracks.first {
+            Button {
+                playbackVM.openInPCloudWeb(for: firstCloud)
+            } label: {
+                Label("Open Folder in pCloud Web", systemImage: "safari")
             }
-        } label: {
-            Label("Show in Finder", systemImage: "folder")
+            if let cachedURL = playbackVM.cachedCloudAudioURL(for: firstCloud) {
+                Button {
+                    PlaybackViewModel.showInFinder(path: cachedURL.path)
+                } label: {
+                    Label("Reveal Cached Audio in Finder", systemImage: "folder")
+                }
+            }
+            Button {
+                playbackVM.copyCloudURI(for: firstCloud)
+            } label: {
+                Label("Copy Cloud URI", systemImage: "doc.on.doc")
+            }
+        } else if let firstLocal = tracks.first(where: { !$0.isCloudTrack }) {
+            Button {
+                PlaybackViewModel.showInFinder(path: firstLocal.filePath)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+        } else if tracks.isEmpty,
+                  let path = LibraryFinderHelper.firstTrackPath(forAlbumId: album.id),
+                  !CloudMediaURI.isCloudURI(path) {
+            Button {
+                PlaybackViewModel.showInFinder(path: path)
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
         }
     }
 }
@@ -811,7 +924,9 @@ private struct AlbumDetailRepeatButton: View {
 
 private struct AlbumMetadataEditSheet: View {
     let album: AlbumViewModel
-    let onSave: (String, String?, Int?, String?, String?, String?) async -> Void
+    let hasOAuthCloudFLAC: Bool
+    let hasPubLinkCloud: Bool
+    let onSave: (String, String?, Int?, String?, String?, String?, Bool) async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
@@ -820,10 +935,18 @@ private struct AlbumMetadataEditSheet: View {
     @State private var releaseDate: String
     @State private var recordLabel: String
     @State private var summary: String
+    @State private var syncToPCloud = false
     @State private var isSaving = false
 
-    init(album: AlbumViewModel, onSave: @escaping (String, String?, Int?, String?, String?, String?) async -> Void) {
+    init(
+        album: AlbumViewModel,
+        hasOAuthCloudFLAC: Bool = false,
+        hasPubLinkCloud: Bool = false,
+        onSave: @escaping (String, String?, Int?, String?, String?, String?, Bool) async -> Void
+    ) {
         self.album = album
+        self.hasOAuthCloudFLAC = hasOAuthCloudFLAC
+        self.hasPubLinkCloud = hasPubLinkCloud
         self.onSave = onSave
         self._title = State(initialValue: album.title)
         self._genre = State(initialValue: album.genre ?? "")
@@ -857,6 +980,19 @@ private struct AlbumMetadataEditSheet: View {
                         .frame(minHeight: 80)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.14), lineWidth: 1))
                 }
+
+                if hasOAuthCloudFLAC || hasPubLinkCloud {
+                    Section("pCloud Sync") {
+                        if hasOAuthCloudFLAC {
+                            Toggle("Also update source files in pCloud (re-upload)", isOn: $syncToPCloud)
+                        }
+                        if hasPubLinkCloud {
+                            Label("Share Link tracks are read-only on pCloud — saved locally", systemImage: "info.circle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
 
@@ -871,6 +1007,7 @@ private struct AlbumMetadataEditSheet: View {
                     guard !isSaving else { return }
                     isSaving = true
                     let parsedYear = Int(yearText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let shouldSyncToPCloud = syncToPCloud
                     Task { @MainActor in
                         await onSave(
                             title,
@@ -878,7 +1015,8 @@ private struct AlbumMetadataEditSheet: View {
                             parsedYear,
                             releaseDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : releaseDate,
                             recordLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : recordLabel,
-                            summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : summary
+                            summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : summary,
+                            shouldSyncToPCloud
                         )
                         isSaving = false
                         dismiss()
@@ -896,6 +1034,6 @@ private struct AlbumMetadataEditSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 440, height: 480)
+        .frame(width: 440, height: (hasOAuthCloudFLAC || hasPubLinkCloud) ? 545 : 480)
     }
 }

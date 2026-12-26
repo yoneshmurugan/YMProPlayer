@@ -721,13 +721,7 @@ private struct InspectorTrackContextMenuItems: View {
             Label("Copy Info", systemImage: "doc.on.doc")
         }
 
-        if !track.filePath.isEmpty {
-            Button {
-                PlaybackViewModel.showInFinder(path: track.filePath)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
-        }
+        TrackLocationMenuItems(track: track, playbackVM: playbackVM)
 
         if let onRemove {
             Divider()

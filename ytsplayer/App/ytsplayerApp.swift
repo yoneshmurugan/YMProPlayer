@@ -194,6 +194,12 @@ struct ytsplayerApp: App {
                 .tint(themeManager.accentColor.color)
                 .background(MainWindowChromeConfigurator())
                 .onOpenURL { url in
+                    // Ignore OAuth redirects (ympro://oauth...) and any non-file URLs.
+                    if url.scheme?.lowercased() == PCloudOAuthManager.callbackScheme {
+                        return
+                    }
+                    guard url.isFileURL else { return }
+
                     // Start accessing the secure URL provided by Finder
                     _ = url.startAccessingSecurityScopedResource()
                     
@@ -238,7 +244,7 @@ struct ytsplayerApp: App {
             // Ensure "About YM Pro" is in the app menu
             CommandGroup(replacing: .appInfo) {
                 Button("About YM Pro") {
-                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
+                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1"
                     NSApplication.shared.orderFrontStandardAboutPanel(options: [
                         .applicationName: "YM Pro",
                         .applicationVersion: version

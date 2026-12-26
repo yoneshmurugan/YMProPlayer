@@ -9,14 +9,49 @@ struct MenuFolderNode: Identifiable, Hashable {
     let id: URL
     let name: String
     var children: [MenuFolderNode] = []
+
+    var isCloud: Bool {
+        CloudMediaURI.isCloudURI(id.absoluteString)
+    }
 }
 
-func buildFolderTree(paths: [String], roots: [URL]) -> [MenuFolderNode] {
-    var dirURLs = Set<URL>()
-    for path in paths {
-        dirURLs.insert(URL(fileURLWithPath: path).deletingLastPathComponent())
+private func folderFilterString(for url: URL) -> String {
+    CloudMediaURI.isCloudURI(url.absoluteString) ? url.absoluteString : url.path
+}
+
+private func cloudParentVirtualPath(of virtualPath: String) -> String? {
+    let trimmed = virtualPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard CloudMediaURI.isCloudURI(trimmed) else { return nil }
+    guard let lastSlash = trimmed.lastIndex(of: "/") else { return nil }
+    let parent = String(trimmed[..<lastSlash])
+    guard CloudMediaURI.isCloudURI(parent),
+          parent.count > CloudMediaURI.pcloudPrefix.count else {
+        return nil
     }
-    
+    return parent
+}
+
+private func cloudFolderDisplayName(for virtualPath: String, cloudSources: [CloudSourceRecord]) -> String {
+    if let rootSource = cloudSources.first(where: { $0.virtualRoot == virtualPath }) {
+        return rootSource.displayName
+    }
+    let trimmed = virtualPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    return trimmed.split(separator: "/").last.map(String.init) ?? virtualPath
+}
+
+func buildFolderTree(paths: [String], roots: [URL], cloudSources: [CloudSourceRecord] = []) -> [MenuFolderNode] {
+    var dirURLs = Set<URL>()
+    var cloudDirPaths = Set<String>()
+    for path in paths {
+        if CloudMediaURI.isCloudURI(path) {
+            if let dir = cloudParentVirtualPath(of: path) {
+                cloudDirPaths.insert(dir)
+            }
+        } else {
+            dirURLs.insert(URL(fileURLWithPath: path).deletingLastPathComponent())
+        }
+    }
+
     var allDirs = Set<URL>()
     for var dir in dirURLs {
         while dir.path.count > 1 {
@@ -25,15 +60,15 @@ func buildFolderTree(paths: [String], roots: [URL]) -> [MenuFolderNode] {
             dir = dir.deletingLastPathComponent()
         }
     }
-    
+
     let validDirs = allDirs.filter { dir in roots.contains(where: { dir.path.hasPrefix($0.path) }) }
-    
+
     var childrenByParent = [URL: [URL]]()
     for dir in validDirs {
         let parent = dir.deletingLastPathComponent()
         childrenByParent[parent, default: []].append(dir)
     }
-    
+
     func assembleNode(for url: URL) -> MenuFolderNode {
         let kids = childrenByParent[url] ?? []
         let sortedKids = kids.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
@@ -43,8 +78,53 @@ func buildFolderTree(paths: [String], roots: [URL]) -> [MenuFolderNode] {
             children: sortedKids.map { assembleNode(for: $0) }
         )
     }
-    
-    return roots.map { assembleNode(for: $0) }
+
+    var rootNodes = roots.map { assembleNode(for: $0) }
+
+    // Build virtual tree for cloud sources
+    let cloudRootStrings = cloudSources.map(\.virtualRoot)
+    var allCloudDirs = Set<String>()
+    for var dir in cloudDirPaths {
+        while CloudMediaURI.isCloudURI(dir) {
+            allCloudDirs.insert(dir)
+            if cloudRootStrings.contains(dir) { break }
+            guard let parent = cloudParentVirtualPath(of: dir) else { break }
+            dir = parent
+        }
+    }
+
+    let validCloudDirs = allCloudDirs.filter { dir in
+        cloudRootStrings.contains(where: { root in dir == root || dir.hasPrefix(root + "/") })
+    }
+
+    var cloudChildrenByParent = [String: [String]]()
+    for dir in validCloudDirs {
+        if let parent = cloudParentVirtualPath(of: dir), validCloudDirs.contains(parent) {
+            cloudChildrenByParent[parent, default: []].append(dir)
+        }
+    }
+
+    func assembleCloudNode(for virtualPath: String) -> MenuFolderNode? {
+        guard let url = URL(string: virtualPath) else { return nil }
+        let kids = cloudChildrenByParent[virtualPath] ?? []
+        let sortedKids = kids.sorted {
+            cloudFolderDisplayName(for: $0, cloudSources: cloudSources)
+                .localizedCaseInsensitiveCompare(cloudFolderDisplayName(for: $1, cloudSources: cloudSources)) == .orderedAscending
+        }
+        return MenuFolderNode(
+            id: url,
+            name: cloudFolderDisplayName(for: virtualPath, cloudSources: cloudSources),
+            children: sortedKids.compactMap { assembleCloudNode(for: $0) }
+        )
+    }
+
+    for source in cloudSources {
+        if let cloudNode = assembleCloudNode(for: source.virtualRoot) {
+            rootNodes.append(cloudNode)
+        }
+    }
+
+    return rootNodes
 }
 
 func flatten(_ nodes: [MenuFolderNode]) -> [MenuFolderNode] {
@@ -99,8 +179,8 @@ struct ExpandableFolderRow: View {
                     onSelect(node.id)
                 }) {
                     HStack {
-                        Image(systemName: "folder.fill")
-                            .foregroundStyle(.purple.opacity(0.8))
+                        Image(systemName: node.isCloud ? "icloud" : "folder.fill")
+                            .foregroundStyle(node.isCloud ? .cyan : .purple.opacity(0.8))
                         Text(node.name)
                             .font(.system(size: 13, weight: isSelected ? .bold : .regular))
                             .foregroundStyle(isSelected ? .purple : .primary)
@@ -127,10 +207,23 @@ struct ExpandableFolderRow: View {
             }
         }
         .contextMenu {
-            Button {
-                PlaybackViewModel.showInFinder(path: node.id.path)
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
+            if node.isCloud {
+                Button {
+                    CloudLocationHelper.openFolderInPCloudWeb(forVirtualPath: node.id.absoluteString)
+                } label: {
+                    Label("Open Folder in pCloud Web", systemImage: "safari")
+                }
+                Button {
+                    CloudLocationHelper.copyCloudURI(node.id.absoluteString)
+                } label: {
+                    Label("Copy Cloud URI", systemImage: "doc.on.doc")
+                }
+            } else {
+                Button {
+                    PlaybackViewModel.showInFinder(path: node.id.path)
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }
             }
         }
     }
@@ -203,15 +296,23 @@ struct TracksView: View {
             // Header (standardized to match LibraryView / Albums)
             HStack(spacing: 12) {
                 // Left: Location Folder Filter / Selection Control
-                if !libraryVM.libraryFolders.isEmpty {
+                if !libraryVM.libraryFolders.isEmpty || !libraryVM.cloudSources.isEmpty {
+                    let selectedLocationLabel: String = {
+                        guard let selected = selectedRootFolder.wrappedValue else { return "All Locations" }
+                        let str = selected.absoluteString
+                        if CloudMediaURI.isCloudURI(str) {
+                            return cloudFolderDisplayName(for: str, cloudSources: libraryVM.cloudSources)
+                        }
+                        return selected.lastPathComponent
+                    }()
                     Button(action: {
                         isShowingFolderPicker.toggle()
                     }) {
                         HStack(spacing: 6) {
-                            Image(systemName: "folder")
+                            Image(systemName: selectedRootFolder.wrappedValue.map { CloudMediaURI.isCloudURI($0.absoluteString) } == true ? "icloud" : "folder")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.primary.opacity(0.75))
-                            Text(selectedRootFolder.wrappedValue?.lastPathComponent ?? "All Locations")
+                                .foregroundStyle(selectedRootFolder.wrappedValue.map { CloudMediaURI.isCloudURI($0.absoluteString) } == true ? .cyan : .primary.opacity(0.75))
+                            Text(selectedLocationLabel)
                                 .font(.system(size: 12, weight: .medium))
                                 .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
@@ -274,8 +375,8 @@ struct TracksView: View {
                                                 isShowingFolderPicker = false
                                             }) {
                                                 HStack {
-                                                    Image(systemName: "folder.fill")
-                                                        .foregroundStyle(.purple.opacity(0.8))
+                                                    Image(systemName: node.isCloud ? "icloud" : "folder.fill")
+                                                        .foregroundStyle(node.isCloud ? .cyan : .purple.opacity(0.8))
                                                     Text(node.name)
                                                 }
                                                 .padding(.horizontal, 12)
@@ -872,18 +973,13 @@ struct TracksView: View {
                 Label("Add to Playlist", systemImage: "text.badge.plus")
             }
             Divider()
-            Button {
-                let paths = items.compactMap { id -> String? in
-                    allTracks.first(where: { $0.id == id })?.filePath
-                }
-                if paths.count == 1, let single = paths.first {
-                    PlaybackViewModel.showInFinder(path: single)
-                } else if !paths.isEmpty {
-                    PlaybackViewModel.showInFinder(paths: paths)
-                }
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
+            let selectedTrackObjects = items.compactMap { id in
+                allTracks.first(where: { $0.id == id })
             }
+            CloudTrackCollectionLocationMenuItems(
+                tracks: selectedTrackObjects,
+                playbackVM: playbackVM
+            )
         }
     }
     
@@ -919,7 +1015,11 @@ struct TracksView: View {
             self.trackOffset = libraryVM.cachedTrackOffset
             self.hasMoreTracks = libraryVM.cachedHasMoreTracks
             if let cachedPaths = libraryVM.cachedFolderPaths {
-                self.folderTree = buildFolderTree(paths: cachedPaths, roots: libraryVM.libraryFolders)
+                self.folderTree = buildFolderTree(
+                    paths: cachedPaths,
+                    roots: libraryVM.libraryFolders,
+                    cloudSources: libraryVM.cloudSources
+                )
             }
             self.isLoading = false
             return
@@ -942,7 +1042,7 @@ struct TracksView: View {
             if let first = sortOrder.first {
                 ascending = first.order == .forward
             }
-            let filterPath = root?.path
+            let filterPath = root.map { folderFilterString(for: $0) }
             
             let fetched = libraryVM.fetchTracksPage(limit: pageSize, offset: currentOffset, sortBy: field, ascending: ascending, filterPath: filterPath)
             let total = currentOffset == 0 ? libraryVM.countTotalTracks(filterPath: filterPath) : 0
@@ -953,7 +1053,11 @@ struct TracksView: View {
             if currentOffset == 0 {
                 let allPaths = libraryVM.fetchDistinctFilePaths()
                 fetchedPaths = allPaths
-                tree = buildFolderTree(paths: allPaths, roots: libraryVM.libraryFolders)
+                tree = buildFolderTree(
+                    paths: allPaths,
+                    roots: libraryVM.libraryFolders,
+                    cloudSources: libraryVM.cloudSources
+                )
             } else {
                 fetchedPaths = nil
                 tree = nil
@@ -1086,7 +1190,7 @@ struct TrackRow: View, Equatable {
             }
             
             if isVisible("Type") {
-                Text(URL(fileURLWithPath: track.filePath).pathExtension.uppercased())
+                Text((track.filePath as NSString).pathExtension.uppercased())
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.orange.opacity(0.8))
                     .frame(width: 60, alignment: .leading)

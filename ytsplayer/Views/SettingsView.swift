@@ -24,7 +24,6 @@ struct SettingsView: View {
     @AppStorage("replayGainMode") private var replayGainMode = "off"
     @AppStorage("autoFetchArtistMetadata") private var autoFetchArtistMetadata = true
     @AppStorage(ScanThrottleMode.userDefaultsKey) private var scanThrottleModeRaw: String = ScanThrottleMode.auto.rawValue
-    @AppStorage(ScanThrottleMode.lightweightCloudScanDefaultsKey) private var lightweightCloudScan = false
     @State private var isRefreshingArtistMetadata = false
     @Environment(\.dismiss) var dismiss
     
@@ -36,6 +35,12 @@ struct SettingsView: View {
     @State private var selectedTab: String
     @State private var showWhatsNew = false
     @State private var showClearDatabaseSheet = false
+    @State private var showPCloudOAuthSheet = false
+    @State private var showPCloudPubLinkSheet = false
+    @State private var activePCloudCredentials: PCloudAccountCredentials? = nil
+    @State private var cloudCacheSizeBytes: Int64 = 0
+    @AppStorage(CloudAudioCacheManager.maxCacheMBDefaultsKey)
+    private var cloudStreamCacheMaxMB: Int = CloudAudioCacheManager.defaultMaxCacheMB
     #if DIRECT_DISTRIBUTION
     @State private var isCheckingUpdates = false
     @State private var updateCheckResult: GitHubUpdateCheckResult? = nil
@@ -45,7 +50,7 @@ struct SettingsView: View {
     #endif
 
     private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1"
     }
 
     init(
@@ -131,6 +136,8 @@ struct SettingsView: View {
             if libraryVM.libraryFolders.isEmpty {
                 libraryVM.loadFoldersFromUserDefaults()
             }
+            refreshPCloudCredentials()
+            refreshCloudCacheSize()
         }
         .onReceive(NotificationCenter.default.publisher(for: .audioDeviceDidChange)) { _ in
             outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
@@ -174,6 +181,19 @@ struct SettingsView: View {
                 libraryVM: libraryVM,
                 playbackVM: playbackVM
             )
+        }
+        .sheet(isPresented: $showPCloudOAuthSheet, onDismiss: {
+            refreshPCloudCredentials()
+        }) {
+            PCloudOAuthConnectSheet(
+                libraryVM: libraryVM,
+                onCredentialsChanged: {
+                    refreshPCloudCredentials()
+                }
+            )
+        }
+        .sheet(isPresented: $showPCloudPubLinkSheet) {
+            PCloudPublicLinkSheet(libraryVM: libraryVM)
         }
     }
     
@@ -221,17 +241,19 @@ struct SettingsView: View {
                             let isCloud = LibraryScanner.isRemoteOrCloudVolume(url)
                             Image(systemName: isCloud ? "icloud" : "folder")
                                 .font(.system(size: 12))
-                                .foregroundStyle(isCloud ? .cyan : .secondary)
+                                .foregroundStyle(.secondary)
                             Text(url.path)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             if isCloud {
                                 Text("Cloud")
-                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.cyan)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
                                     .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                                    .padding(.vertical, 1)
+                                    .overlay(
+                                        Capsule().stroke(Color.primary.opacity(0.16), lineWidth: 0.75)
+                                    )
                             }
                             Spacer(minLength: 6)
                             Button {
@@ -248,7 +270,8 @@ struct SettingsView: View {
                                 libraryVM.removeFolder(url: url)
                             } label: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
                             .help("Remove folder from library")
@@ -257,11 +280,15 @@ struct SettingsView: View {
                 }
                 
                 Button("Add Folder…") { showFolderPicker = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 
                 HStack {
                     Button("Re-scan All") {
                         libraryVM.startScan()
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(libraryVM.libraryFolders.isEmpty || libraryVM.isScanning)
 
                     if libraryVM.isScanPaused {
@@ -277,12 +304,13 @@ struct SettingsView: View {
                     
                     Spacer()
                     
-                    Button(role: .destructive) {
+                    Button {
                         showClearDatabaseSheet = true
                     } label: {
                         Text("Reset / Clear Database…")
-                            .foregroundStyle(.red)
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 if libraryVM.isScanning {
@@ -293,11 +321,13 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                             if libraryVM.isCloudSafeScanActive {
                                 Text("Cloud-Safe 1x")
-                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.cyan)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
                                     .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                                    .padding(.vertical, 1)
+                                    .overlay(
+                                        Capsule().stroke(Color.primary.opacity(0.16), lineWidth: 0.75)
+                                    )
                             }
                             Spacer()
                             Button("Cancel", role: .destructive) {
@@ -355,6 +385,100 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Cloud Storage") {
+                if let creds = activePCloudCredentials {
+                    HStack(spacing: 10) {
+                        PCloudLogoMark(size: 15)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(creds.email ?? "pCloud Account")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(creds.region == .us ? "pCloud · US" : "pCloud · EU")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 6)
+                        Button("Add Folder…") {
+                            showPCloudOAuthSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("Sign Out") {
+                            libraryVM.disconnectPCloudAccount(userId: creds.userId)
+                            refreshPCloudCredentials()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Text("Connect pCloud to stream folders directly without installing pCloud Drive.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 6)
+                        Button {
+                            showPCloudOAuthSheet = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                PCloudLogoMark(size: 15)
+                                Text("pCloud")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Sign in with pCloud")
+                    }
+                }
+
+                if libraryVM.cloudSources.isEmpty {
+                    Text("No cloud folders added")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(libraryVM.cloudSources) { source in
+                        cloudSourceRow(source)
+                    }
+                }
+
+                HStack {
+                    Button("Add Share Link…") {
+                        showPCloudPubLinkSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Spacer()
+                }
+
+                if let cloudError = libraryVM.cloudErrorMessage, !cloudError.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 1)
+                        Text(cloudError)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            libraryVM.cloudErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss")
+                    }
+                    .padding(8)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+            }
+
             Section("Scan Speed & Cloud Safety") {
                 Picker(selection: $scanThrottleModeRaw) {
                     ForEach(ScanThrottleMode.allCases, id: \.rawValue) { mode in
@@ -369,15 +493,40 @@ struct SettingsView: View {
                         )
                     }
                 }
+            }
 
-                Toggle(isOn: $lightweightCloudScan) {
+            Section("Cloud Streaming Cache") {
+                Picker(selection: $cloudStreamCacheMaxMB) {
+                    Text("250 MB").tag(250)
+                    Text("500 MB").tag(500)
+                    Text("1 GB").tag(1024)
+                } label: {
                     HStack {
-                        Text("Lightweight / Header-Safe Cloud Scan")
+                        Text("Rolling Stream Cache Limit")
                         InfoButton(
-                            title: "Lightweight Cloud Scan",
-                            description: "When scanning cloud or remote folders, trusts TagLib's header read and skips extra AVFoundation/AudioToolbox container re-probes and sidecar .lrc checks whenever basic audio properties are already found.\n\nMinimizes FUSE downloads and pCloud cache growth."
+                            title: "Rolling Stream Cache Limit",
+                            description: "Direct pCloud API streams are cached locally in an LRU rolling cache for bit-perfect CoreAudio HAL and gapless playback.\n\nCurrently playing and queued next tracks stay pinned while playing; older streamed tracks are automatically trimmed to stay under this limit."
                         )
                     }
+                }
+                .onChange(of: cloudStreamCacheMaxMB) { _, _ in
+                    CloudAudioCacheManager.shared.trimCacheIfNeeded()
+                    refreshCloudCacheSize()
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cached Stream Storage")
+                        Text("Used: \(formattedByteSize(cloudCacheSizeBytes))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Clear Cache", role: .destructive) {
+                        try? CloudAudioCacheManager.shared.clearCache()
+                        refreshCloudCacheSize()
+                    }
+                    .disabled(cloudCacheSizeBytes == 0)
                 }
             }
 
@@ -421,6 +570,92 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            refreshPCloudCredentials()
+            refreshCloudCacheSize()
+        }
+    }
+
+    private func cloudSourceRow(_ source: CloudSourceRecord) -> some View {
+        let isOAuth = source.providerKind == .pcloudOAuth
+        let isSyncingThis = libraryVM.syncingCloudSourceId == source.id
+
+        return HStack(spacing: 10) {
+            Image(systemName: isOAuth ? "icloud" : "link")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(source.displayName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(cloudSourceSubtitle(source, isOAuth: isOAuth))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if isSyncingThis {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            Button {
+                Task {
+                    await libraryVM.syncCloudSource(id: source.id)
+                }
+            } label: {
+                Label(isSyncingThis ? "Syncing…" : "Sync", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(libraryVM.isScanning || libraryVM.syncingCloudSourceId != nil)
+            .help("Re-sync this folder")
+
+            Button {
+                libraryVM.removeCloudSource(id: source.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(isSyncingThis)
+            .help("Remove from library")
+        }
+        .padding(.vertical, 1)
+    }
+
+    private func cloudSourceSubtitle(_ source: CloudSourceRecord, isOAuth: Bool) -> String {
+        let base = isOAuth ? "pCloud" : "Share Link · Read-only"
+        if let syncedAt = source.lastSyncedAt {
+            let formatted = Date(timeIntervalSince1970: syncedAt)
+                .formatted(date: .abbreviated, time: .omitted)
+            return "\(base) · Synced \(formatted)"
+        }
+        return base
+    }
+
+    private func refreshPCloudCredentials() {
+        activePCloudCredentials = try? PCloudTokenStore.shared.loadActiveCredentials()
+    }
+
+    private func refreshCloudCacheSize() {
+        Task.detached(priority: .utility) {
+            let bytes = CloudAudioCacheManager.shared.currentCacheSizeBytes()
+            await MainActor.run {
+                cloudCacheSizeBytes = bytes
+            }
+        }
+    }
+
+    private func formattedByteSize(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
     
     private var audioTab: some View {
@@ -517,6 +752,27 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Equalizer") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Equalizer Studio")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("Parametric EQ, AutoEq headphone presets, and crossfeed.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open…") {
+                        dismiss()
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
             Section("Multichannel & Spatial") {
                 SpatialAudioControlsSection(vm: playbackVM, isCompact: false, initiallyExpanded: true)
             }
@@ -536,300 +792,219 @@ struct SettingsView: View {
     }
 
     private var aboutTab: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                
-                // ── Hero ──────────────────────────────────────────────────
-                ZStack {
-                    LinearGradient(
-                        colors: [
-                            themeManager.accentColor.color.opacity(0.3),
-                            themeManager.accentColor.color.opacity(0.05),
-                            Color.clear
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                    .frame(height: 220)
-                    
-                    VStack(spacing: 14) {
-                        if let icon = NSImage(named: "AppIcon") {
-                            Image(nsImage: icon)
-                                .resizable()
-                                .frame(width: 96, height: 96)
-                                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                                .shadow(color: themeManager.accentColor.color.opacity(0.5), radius: 20, x: 0, y: 8)
-                        }
-                        
-                        VStack(spacing: 4) {
-                            Text("YM Pro")
-                                .font(.system(size: 26, weight: .black, design: .rounded))
-                                .foregroundStyle(
-                                    LinearGradient(
-                                        colors: [.primary, .primary.opacity(0.7)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                            
-                            let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "16"
-                            Text("Version \(currentAppVersion)  ·  Build \(buildNumber)")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "17"
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                // ── Identity Header ───────────────────────────────────────
+                HStack(spacing: 16) {
+                    if let icon = NSImage(named: "AppIcon") {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 68, height: 68)
+                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.10), lineWidth: 0.75)
+                            )
                     }
-                    .padding(.top, 24)
-                }
-                
-                // ── Tagline ───────────────────────────────────────────────
-                Text("Bit-Perfect Audio. No Compromises.")
-                    .font(.system(size: 15, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-                    .padding(.top, 12)
-                    .padding(.bottom, 24)
-                
-                // ── Feature Cards ─────────────────────────────────────────
-                VStack(spacing: 10) {
-                    Text("What's Under the Hood")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 24)
-                    
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                        AboutFeatureCard(icon: "waveform",                         title: "CoreAudio HAL",    subtitle: "Direct hardware I/O",    accent: themeManager.accentColor.color)
-                        AboutFeatureCard(icon: "music.note",                       title: "FLAC + ALAC",      subtitle: "Lossless decoding",        accent: themeManager.accentColor.color)
-                        AboutFeatureCard(icon: "infinity",                         title: "Gapless Playback", subtitle: "Zero-gap transitions",     accent: themeManager.accentColor.color)
-                        AboutFeatureCard(icon: "slider.horizontal.3",              title: "Parametric EQ",    subtitle: "10-band precision",        accent: themeManager.accentColor.color)
-                        AboutFeatureCard(icon: "gauge.with.dots.needle.67percent", title: "ReplayGain",       subtitle: "Album & track gain",       accent: themeManager.accentColor.color)
-                        AboutFeatureCard(icon: "sparkles",                         title: "Liquid Glass UI",  subtitle: "Native macOS design",      accent: themeManager.accentColor.color)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("YM Pro")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.primary)
+
+                        Text("Version \(currentAppVersion) (Build \(buildNumber))")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+
+                        Text("Native macOS lossless and spatial audio player.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 1)
                     }
-                    .padding(.horizontal, 16)
+
+                    Spacer()
                 }
-                
+                .padding(.top, 6)
+
                 Divider()
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
-                
-                // ── Tech Stack ────────────────────────────────────────────
-                VStack(spacing: 10) {
-                    Text("Technologies")
+
+                // ── Core Features ─────────────────────────────────────────
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Capabilities")
                         .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        AboutFeatureCard(icon: "waveform",            title: "CoreAudio HAL",   subtitle: "Bit-perfect output & Hog Mode")
+                        AboutFeatureCard(icon: "headphones",          title: "Spatial & Atmos", subtitle: "5.1/7.1 binaural & Atmos JOC")
+                        AboutFeatureCard(icon: "icloud",              title: "Cloud Streaming", subtitle: "pCloud OAuth & share links")
+                        AboutFeatureCard(icon: "slider.horizontal.3", title: "Parametric EQ",   subtitle: "AutoEq presets & crossfeed")
+                        AboutFeatureCard(icon: "waveform.path.ecg",   title: "Signal Path",     subtitle: "Live pipeline & PNG export")
+                        AboutFeatureCard(icon: "iphone",              title: "Wi-Fi Remote",    subtitle: "Browser control on your LAN")
+                    }
+                }
+
+                // ── Stack ─────────────────────────────────────────────────
+                HStack(spacing: 8) {
+                    Text("Engine")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("SwiftUI · CoreAudio · libFLAC · TagLib · SQLite")
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 24)
-                    
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+
+                Divider()
+
+                // ── Actions & Updates ─────────────────────────────────────
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
-                        ForEach(["Swift 5", "SwiftUI", "CoreAudio", "GRDB", "libFLAC"], id: \.self) { tech in
-                            Text(tech)
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(themeManager.accentColor.color)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(themeManager.accentColor.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Button("What's New") {
+                            showWhatsNew = true
                         }
-                    }
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                
-                Divider()
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
-                
-                // ── Feedback & Support ────────────────────────────────────
-                HStack(spacing: 12) {
-                    Button(action: {
-                        showWhatsNew = true
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "doc.text")
-                            Text("What's New")
-                        }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.bordered)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                    #if DIRECT_DISTRIBUTION
-                    Button(action: {
-                        guard !isCheckingUpdates else { return }
-                        isCheckingUpdates = true
-                        let version = currentAppVersion
-                        Task {
-                            let result = await TipJarManager.checkForLatestRelease(currentVersion: version)
-                            updateCheckResult = result
-                            isCheckingUpdates = false
+                        #if DIRECT_DISTRIBUTION
+                        Button(isCheckingUpdates ? "Checking…" : "Check for Updates") {
+                            guard !isCheckingUpdates else { return }
+                            isCheckingUpdates = true
+                            let version = currentAppVersion
+                            Task {
+                                let result = await TipJarManager.checkForLatestRelease(currentVersion: version)
+                                updateCheckResult = result
+                                isCheckingUpdates = false
+                            }
                         }
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                            Text(isCheckingUpdates ? "Checking…" : "Check for Updates")
-                        }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(themeManager.accentColor.color)
-                    .disabled(isCheckingUpdates)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isCheckingUpdates)
 
-                    Button(action: {
-                        NSWorkspace.shared.open(TipJarManager.directRepoURL)
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "star.fill")
-                            Text("Star on GitHub")
+                        Button("GitHub") {
+                            NSWorkspace.shared.open(TipJarManager.directRepoURL)
                         }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.bordered)
-                    #else
-                    Button(action: {
-                        Task {
-                            await updateChecker.checkForUpdates(manual: true, currentVersion: currentAppVersion)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        #else
+                        Button(updateChecker.isChecking ? "Checking…" : "Check for Updates") {
+                            Task {
+                                await updateChecker.checkForUpdates(manual: true, currentVersion: currentAppVersion)
+                            }
                         }
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                            Text(updateChecker.isChecking ? "Checking…" : "Check for Updates")
-                        }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(themeManager.accentColor.color)
-                    .disabled(updateChecker.isChecking)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(updateChecker.isChecking)
 
-                    Button(action: {
-                        if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
-                            NSWorkspace.shared.open(url)
+                        Button("Rate on App Store") {
+                            if let url = URL(string: "macappstore://apps.apple.com/app/id6804453207?action=write-review") {
+                                NSWorkspace.shared.open(url)
+                            }
                         }
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "star.bubble.fill")
-                            Text("Rate on App Store")
-                        }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.bordered)
-                    #endif
-                    
-                    Button(action: {
-                        if let url = URL(string: "https://github.com/yoneshmurugan/YMProPlayer/issues/new") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "ladybug.fill")
-                            Text("Report Bug / Feedback")
-                        }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.secondary)
-                }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        #endif
 
-                #if !DIRECT_DISTRIBUTION
-                VStack(spacing: 10) {
-                    Toggle("Check automatically on launch", isOn: $autoCheckAppStoreUpdates)
+                        Button("Report Issue") {
+                            if let url = URL(string: "https://github.com/yoneshmurugan/YMProPlayer/issues/new") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    #if !DIRECT_DISTRIBUTION
+                    Toggle("Check for updates automatically", isOn: $autoCheckAppStoreUpdates)
                         .toggleStyle(.switch)
-                        .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                        .controlSize(.small)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
 
                     if let result = updateChecker.lastResult {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             switch result {
                             case .upToDate(let version):
-                                Label("You're up to date (v\(version))", systemImage: "checkmark.circle.fill")
-                                    .font(.system(size: 12, weight: .medium))
+                                Text("Up to date (v\(version)).")
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                             case .updateAvailable(let info):
-                                Label("YM Pro v\(info.version) is available", systemImage: "arrow.down.circle.fill")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(themeManager.accentColor.color)
+                                Text("Version \(info.version) is available.")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
                                 Button("View Update") {
                                     updateChecker.showUpdateSheet = true
                                 }
                                 .buttonStyle(.link)
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5))
                             case .failed(let message):
-                                Label(message, systemImage: "exclamationmark.triangle")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.orange)
+                                Text(message)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
                                 Button("Open App Store") {
                                     NSWorkspace.shared.open(AppStoreUpdateChecker.macAppStoreURL)
                                 }
                                 .buttonStyle(.link)
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5))
                             }
                         }
                     }
-                }
-                .padding(.top, 12)
-                #endif
+                    #endif
 
-                #if DIRECT_DISTRIBUTION
-                if let updateCheckResult {
-                    HStack(spacing: 10) {
-                        switch updateCheckResult {
-                        case .upToDate(let version):
-                            Label("You're up to date (v\(version))", systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        case .updateAvailable(let version, let url):
-                            Label("YM Pro v\(version) is available on GitHub", systemImage: "arrow.down.circle.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(themeManager.accentColor.color)
-                            Button("Download Release") {
-                                NSWorkspace.shared.open(url)
+                    #if DIRECT_DISTRIBUTION
+                    if let updateCheckResult {
+                        HStack(spacing: 8) {
+                            switch updateCheckResult {
+                            case .upToDate(let version):
+                                Text("Up to date (v\(version)).")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            case .updateAvailable(let version, let url):
+                                Text("Version \(version) is available.")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                Button("Download") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11.5))
+                            case .failed(let message):
+                                Text(message)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                Button("Releases") {
+                                    NSWorkspace.shared.open(TipJarManager.directLatestReleaseURL)
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11.5))
                             }
-                            .buttonStyle(.link)
-                            .font(.system(size: 12, weight: .semibold))
-                        case .failed(let message):
-                            Label(message, systemImage: "exclamationmark.triangle")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.orange)
-                            Button("Open Releases") {
-                                NSWorkspace.shared.open(TipJarManager.directLatestReleaseURL)
-                            }
-                            .buttonStyle(.link)
-                            .font(.system(size: 12, weight: .semibold))
                         }
                     }
-                    .padding(.top, 10)
+                    #endif
                 }
-                #endif
-                
-                Divider()
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
-                
+
                 // ── Footer ────────────────────────────────────────────────
-                VStack(spacing: 6) {
-                    Text("Crafted with love ♥")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    Text("© 2026 YM Pro. All rights reserved.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                    Text("Made for audiophiles, by an audiophile.")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(.quaternary)
-                        .padding(.top, 2)
-                }
-                .padding(.bottom, 28)
+                Text("© 2026 YM Pro  ·  Open Source (MIT License)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
             }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1269,35 +1444,32 @@ struct AboutFeatureCard: View {
     let icon: String
     let title: String
     let subtitle: String
-    let accent: Color
-    
+
     var body: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(accent.opacity(0.15))
-                    .frame(width: 38, height: 38)
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(accent)
-            }
-            
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 1.5) {
                 Text(title)
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            
+
             Spacer(minLength: 0)
         }
-        .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(accent.opacity(0.2), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
         )
     }
 }

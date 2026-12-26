@@ -100,7 +100,7 @@ final class AppStoreUpdateChecker: ObservableObject {
         }
 
         let currentVersion = TipJarManager.normalizedVersionString(
-            rawCurrentVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2")
+            rawCurrentVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1")
         )
 
         isChecking = true
