@@ -894,8 +894,18 @@ extension DatabasePool {
                     // SQLite doesn't natively support easy substring from end for file extension in a simple way
                     // But we can approximate by sorting by filePath for now, or just fallback to generic
                     sql += " ORDER BY tracks.filePath \(order)"
+                } else if field == "sortTrackNumber" {
+                    sql += " ORDER BY COALESCE(tracks.discNumber, 0) \(order), COALESCE(tracks.trackNumber, 0) \(order), tracks.title COLLATE NOCASE ASC"
+                } else if field == "playCount" {
+                    sql += " ORDER BY COALESCE(tracks.playCount, 0) \(order), tracks.title COLLATE NOCASE ASC"
+                } else if field == "sortFavorite" {
+                    sql += " ORDER BY COALESCE(tracks.isFavorite, 0) \(order), tracks.title COLLATE NOCASE ASC"
+                } else if field == "sortGenre" {
+                    sql += " ORDER BY COALESCE(tracks.genre, '') COLLATE NOCASE \(order), tracks.title COLLATE NOCASE ASC"
+                } else if field == "sortBitrate" {
+                    sql += " ORDER BY COALESCE(tracks.bitrate, 0) \(order), tracks.title COLLATE NOCASE ASC"
                 } else {
-                    sql += " ORDER BY tracks.\(field) \(order)"
+                    sql += " ORDER BY tracks.title COLLATE NOCASE \(order)"
                 }
             } else {
                 sql += " ORDER BY tracks.title COLLATE NOCASE ASC"

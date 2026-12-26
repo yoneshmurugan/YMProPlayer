@@ -1005,6 +1005,10 @@ struct TracksView: View {
         case \TrackViewModel.duration: return "duration"
         case \TrackViewModel.sampleRate: return "sampleRate"
         case \TrackViewModel.sortTrackNumber: return "sortTrackNumber"
+        case \TrackViewModel.playCount: return "playCount"
+        case \TrackViewModel.sortFavorite: return "sortFavorite"
+        case \TrackViewModel.sortGenre: return "sortGenre"
+        case \TrackViewModel.sortBitrate: return "sortBitrate"
         default: return "title"
         }
     }

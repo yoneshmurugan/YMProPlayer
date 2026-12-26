@@ -4,6 +4,39 @@ Concise log of shipped features and fixes by version.
 
 ---
 
+## Version 2.4.1
+
+### Cloud Storage & Progressive Streaming
+- **Direct pCloud OAuth 2.0 & Share Link REST API:** Stream and index pCloud folders (`my.pcloud.com` / `e.pcloud.com` OAuth and `u.pc.cd` / `u.pcloud.link` public share links) over HTTPS without mounting pCloud Drive.
+- **Progressive Chunked HTTP `Range` Streaming:** Added `CloudProgressiveStream`, `FLACStreamDecoderWorker`, and `AVStreamDecoderWorker` so uncached stereo cloud tracks start playback after the first 256 KB chunk (~0.5s prebuffer) and commit into a rolling LRU disk cache (`250 MB` / `500 MB` / `1 GB`).
+- **HTTP Byte-Range Tag Extraction:** Added `ExtractMetadataFromStream` (`CallbackRangeIOStream` 64 KB LRU chunk cache in `MetadataBridge.cpp`) to read tags, ReplayGain, lyrics, and artwork during scans without downloading full tracks.
+- **Cloud Library, Playback & Metadata Sync:** Isolated `ymcloud://` tracks from local pruning, preserved cloud tracks in `.m3u8` export/import, added virtual `Hierarchy` / `Tracks` browsing, cloud context menus (`Open Folder in pCloud Web`, `Reveal Cached Audio in Finder`, `Copy Cloud URI`), and optional background tag re-upload for OAuth FLAC tracks.
+
+### UI, Playback & Polish
+- **60 FPS Playback UI Polling:** Upgraded `PlaybackViewModel` progress polling to 60 Hz isolated in `PlaybackProgressState`, plus an inline streaming buffer indicator on Now Playing & Full-Screen progress bars.
+- **Monochrome Pro UI Refresh:** Unified `Settings → Library` (`Cloud Storage`), `Settings → About`, `What's New`, `Audio Signal Path`, and pCloud browser sheets into a clean single-tone macOS layout, plus an **Equalizer Studio** opener in `Settings → Audio` and an **`ATMOS JOC`** status indicator in the sidebar output card.
+- **Bug Fixes:** Fixed **Next → Play** resuming the previous track mid-load and fixed **Tracks** column sorting for **Plays**, **★**, **Genre**, **Bit Rate**, and **#**.
+
+---
+
+## Version 2.3.3
+
+### Multichannel & Spatial Audio
+- **Multichannel Engine & Spatial Binaural Modes:** Added 5.1 / 7.1 / 7.1.4 decoding (`MultichannelFLACDecoder`, `AVAssetReader` `MPEG_5_1_A`, `SpatialAudioEngine` + `SpatialMixerRenderer`), Dry Studio zero-reverb mode, discrete > 2ch HDMI/AVR LPCM output, and opt-in System Atmos (`AVPlayer`) support for Atmos JOC tracks with `ATMOS JOC` / Dolby-style badges.
+- **Cloud-Safe FUSE Scanning & Reliability:** Added automatic Cloud-Safe 1x sequential scanning with mount-drop pause/resume, FSEvents filtering for remote/FUSE volumes, selective Database Reset options, and startup spatial metadata backfill.
+
+### Community & UI Improvements
+- **Per-Output Auto-EQ Lock & Pre-Roll:** Saves/recalls EQ and crossfeed profiles per output device and adds configurable DAC sample-rate pre-roll (`0–1000 ms`).
+- **Apple Music-Style Navigation & Metadata Editing:** Compact Now Playing bar, static `Listen Now` with refresh, Finder-style `Hierarchy` column view with per-folder shuffle, album/artist metadata & artwork editing, synced Lyrics/Queue right panel, Light Mode contrast fixes, and menu bar **Open YM Pro** action.
+
+---
+
+## Version 2.3.2
+
+- **Local Wi-Fi Browser Remote:** Pair any phone or tablet browser via QR code or PIN (`Settings → Remote`) with DNS-rebinding guards, Keychain-backed pairing, Keep Mac Awake toggle, library search, queue reordering, DAC switching, and Signal Path PNG export.
+
+---
+
 ## Version 2.3.1
 
 ### Audio Engine & DSP
