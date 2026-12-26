@@ -53,8 +53,11 @@ struct FullScreenPlayerContent: View {
     var body: some View {
         GeometryReader { geo in
             let isCompactWidth = geo.size.width < 900
-            let artSize = min(max(geo.size.height * 0.42, 220), isCompactWidth ? 250 : 300)
-            let leftColumnWidth = max(artSize + 56, isCompactWidth ? 300 : 360)
+            let maxSafeArtHeight = max(220, geo.size.height - 405)
+            let desiredArtSize = min(geo.size.height * 0.45, geo.size.width * 0.28, maxSafeArtHeight)
+            let artSize = min(max(desiredArtSize, 230), isCompactWidth ? 285 : 370)
+            let controlWidth = max(270, min(artSize, 360))
+            let leftColumnWidth = max(artSize + 44, isCompactWidth ? 300 : 380)
 
             VStack(spacing: 0) {
                 topBar
@@ -122,12 +125,12 @@ struct FullScreenPlayerContent: View {
                             progressState: playbackVM.progressState,
                             accent: accentColor
                         )
-                        .frame(width: min(leftColumnWidth - 16, 330))
+                        .frame(width: controlWidth)
 
                         Spacer().frame(height: 16)
 
                         transportBar
-                            .frame(width: min(leftColumnWidth - 16, 330))
+                            .frame(width: controlWidth)
                     }
                     .frame(width: leftColumnWidth)
 
