@@ -248,23 +248,20 @@ struct HomeView: View {
             Button {
                 reloadQuickPicks()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                        .rotationEffect(.degrees(reloadRotation))
-                    Text("Reload")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .foregroundStyle(themeManager.accentColor.color)
-                .background(Capsule().fill(themeManager.accentColor.color.opacity(0.12)))
-                .overlay(Capsule().strokeBorder(themeManager.accentColor.color.opacity(0.28), lineWidth: 0.75))
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .rotationEffect(.degrees(reloadRotation))
+                    .frame(width: 24, height: 24)
+                    .foregroundStyle(themeManager.accentColor.color)
+                    .background(Circle().fill(themeManager.accentColor.color.opacity(0.12)))
+                    .overlay(Circle().strokeBorder(themeManager.accentColor.color.opacity(0.28), lineWidth: 0.75))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .focusable(false)
             .disabled(isReloadingQuickPicks)
             .help("Get new Quick Picks")
+            .accessibilityLabel("Reload Quick Picks")
         }
         .padding(.horizontal, 20)
     }
@@ -1199,6 +1196,15 @@ struct AlbumContextMenuHome: View {
         Divider()
         AddToPlaylistMenu {
             libraryVM.fetchTracks(for: album).map(\.id)
+        }
+        Divider()
+        Button {
+            _ = libraryVM.toggleAlbumFavorite(album)
+        } label: {
+            Label(
+                album.isFavorite ? "Undo Favorite Album" : "Favorite Album",
+                systemImage: album.isFavorite ? "heart.slash" : "heart"
+            )
         }
         Button {
             HomeViewFinderResolver.navigateToArtist(for: album, playbackVM: playbackVM)

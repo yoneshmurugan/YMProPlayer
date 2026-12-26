@@ -502,119 +502,105 @@ private struct SidebarOutputStatusCard: View {
     @State private var sampleRate: Int = 0
     @State private var bitDepth: Int = 0
     @State private var hardwareSampleRate: Double = 0
-    @State private var eqEnabled: Bool = false
-    @State private var crossfeedEnabled: Bool = false
+    @State private var isBitPerfect: Bool = false
+    @State private var isHogMode: Bool = false
     @State private var isSpatialActive: Bool = false
     @State private var isAppleAtmosActive: Bool = false
+    @State private var isSpatialEnabled: Bool = false
     @State private var currentTrackChannels: Int = 0
-    @State private var pipelineModeLabel: String = "Direct"
-    @State private var pipelineDotColorKey: String = "gray"
+    @State private var currentChannelLayout: String? = nil
 
-    private var isEQDisabledForSpatial: Bool {
-        isSpatialActive || isAppleAtmosActive || currentTrackChannels > 2
-    }
-
-    private var isEQBypassedBySpatial: Bool {
-        isEQDisabledForSpatial && (eqEnabled || crossfeedEnabled)
-    }
-
-    private var rateBadgeText: String {
+    private var activeRateText: String {
         let activeHz = sampleRate > 0 ? Double(sampleRate) : hardwareSampleRate
         guard activeHz > 0 else { return "Standby" }
-        let kHz = activeHz / 1000.0
-        let rateStr = abs(kHz - kHz.rounded()) < 0.01 ? "\(Int(kHz.rounded()))kHz" : String(format: "%.1fkHz", kHz)
-        if bitDepth > 0 && sampleRate > 0 {
-            return "\(rateStr) · \(bitDepth)bit"
-        }
-        return rateStr
+        return String(format: "%.1f kHz", activeHz / 1000.0)
     }
 
-    private var pipelineDotColor: Color {
-        switch pipelineDotColorKey {
-        case "purple":
-            return ThemePalette.accentHighlightPurple(for: colorScheme)
-        case "green":
-            return colorScheme == .light
-                ? Color(red: 0.11, green: 0.55, blue: 0.29)
-                : Color(red: 0.29, green: 0.87, blue: 0.50)
-        case "cyan":
-            return colorScheme == .light
-                ? Color(red: 0.0, green: 0.48, blue: 0.65)
-                : .cyan
-        case "orange":
-            return colorScheme == .light
-                ? Color(red: 0.78, green: 0.40, blue: 0.0)
-                : .orange
-        case "blue":
-            return colorScheme == .light
-                ? Color(red: 0.09, green: 0.39, blue: 0.85)
-                : .blue
-        default:
-            return .secondary
+    private var activeDetailText: String? {
+        guard sampleRate > 0 else { return nil }
+        let chLabel: String = {
+            if let layout = currentChannelLayout?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !layout.isEmpty {
+                return layout
+            }
+            if currentTrackChannels > 2 {
+                return "\(currentTrackChannels)ch"
+            }
+            return "2.0"
+        }()
+        if bitDepth > 0 {
+            return "\(bitDepth)-bit · \(chLabel)"
         }
+        return chLabel
+    }
+
+    private var spatialHighlighted: Bool {
+        isSpatialActive || isAppleAtmosActive || (isSpatialEnabled && currentTrackChannels > 2)
+    }
+
+    private var bpColor: Color {
+        colorScheme == .light
+            ? Color(red: 0.08, green: 0.56, blue: 0.30)
+            : Color(red: 0.27, green: 0.84, blue: 0.50)
+    }
+
+    private var hogColor: Color {
+        colorScheme == .light
+            ? Color(red: 0.78, green: 0.44, blue: 0.0)
+            : Color(red: 0.96, green: 0.66, blue: 0.22)
+    }
+
+    private var spatialColor: Color {
+        ThemePalette.accentHighlightPurple(for: colorScheme)
     }
 
     var body: some View {
         Button(action: { isSignalPathPresented.toggle() }) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(pipelineDotColor)
-                        .frame(width: 7, height: 7)
-
-                    Text(pipelineModeLabel)
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(activeRateText)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
 
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-
-                HStack(spacing: 6) {
-                    Text(rateBadgeText)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if isEQBypassedBySpatial {
-                        Text("EQ Bypassed")
-                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    if let detail = activeDetailText {
+                        Text(detail)
+                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                            .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
-                            .grayscale(1.0)
-                            .opacity(0.75)
                     }
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 10) {
+                    statusDotPill("BP", isOn: isBitPerfect && !spatialHighlighted, color: bpColor)
+                    statusDotPill("HOG", isOn: isHogMode && !spatialHighlighted, color: hogColor)
+                    statusDotPill("SPATIAL", isOn: spatialHighlighted, color: spatialColor)
+                    Spacer(minLength: 0)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 colorScheme == .light
-                    ? Color.white.opacity(0.72)
-                    : Color(NSColor.controlBackgroundColor).opacity(0.45),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    ? Color.white.opacity(0.76)
+                    : Color.white.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(ThemePalette.surfaceBorder(for: colorScheme), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        colorScheme == .light ? Color.black.opacity(0.10) : Color.white.opacity(0.09),
+                        lineWidth: 0.9
+                    )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
-        .help("Active Audio Pipeline — Click to Inspect Signal Path & Switch Output Device")
+        .help("Audio Signal Path — Click to inspect pipeline & switch output device")
         .popover(isPresented: $isSignalPathPresented, arrowEdge: .trailing) {
             SignalPathPopoverView(playbackVM: playbackVM)
         }
@@ -640,6 +626,19 @@ private struct SidebarOutputStatusCard: View {
         }
     }
 
+    private func statusDotPill(_ label: String, isOn: Bool, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(isOn ? color : Color.secondary.opacity(0.42))
+                .frame(width: 5.5, height: 5.5)
+            Text(label)
+                .font(.system(size: 9.5, weight: isOn ? .semibold : .medium, design: .monospaced))
+                .tracking(0.35)
+                .foregroundStyle(isOn ? Color.primary.opacity(0.95) : Color.secondary.opacity(0.62))
+                .lineLimit(1)
+        }
+    }
+
     private func scheduleSyncSnapshot() {
         // Defer one tick so @Published willSet publications have committed before reading computed labels.
         DispatchQueue.main.async {
@@ -651,13 +650,13 @@ private struct SidebarOutputStatusCard: View {
         sampleRate = playbackVM.currentSampleRate
         bitDepth = playbackVM.currentBitDepth
         hardwareSampleRate = halEngine.currentHardwareSampleRate
-        eqEnabled = playbackVM.eqEnabled
-        crossfeedEnabled = playbackVM.crossfeedEnabled
+        isBitPerfect = playbackVM.isBitPerfect
+        isHogMode = playbackVM.isHogMode
         isSpatialActive = playbackVM.isSpatialActive
         isAppleAtmosActive = playbackVM.isAppleAtmosActive
+        isSpatialEnabled = playbackVM.isSpatialAudioEnabled
         currentTrackChannels = playbackVM.currentTrack?.channels ?? 0
-        pipelineModeLabel = playbackVM.sidebarPipelineModeLabel
-        pipelineDotColorKey = playbackVM.sidebarPipelineDotColorKey
+        currentChannelLayout = playbackVM.currentTrack?.channelLayout
     }
 }
 

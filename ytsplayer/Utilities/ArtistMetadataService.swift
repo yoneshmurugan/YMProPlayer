@@ -12,6 +12,17 @@ import Foundation
 import AVFoundation
 import GRDB
 
+struct AlbumOnlineMetadata: Sendable, Equatable {
+    let releaseDate: String?
+    let recordLabel: String?
+    let summary: String?
+    let genre: String?
+}
+
+extension Notification.Name {
+    static let albumMetadataDidUpdate = Notification.Name("ytsplayer.albumMetadataDidUpdate")
+}
+
 enum ArtistMetadataError: Error, LocalizedError {
     case artistNotFound
     case invalidImageURL
@@ -203,6 +214,94 @@ actor ArtistMetadataService {
             ?? validWikimediaImageURL(summary.thumbnail?.source)
 
         return (bio: bio, description: description, imageURL: imageURL)
+    }
+
+    nonisolated static func parseiTunesAlbumJSON(
+        _ data: Data,
+        targetTitle: String,
+        targetArtist: String
+    ) -> AlbumOnlineMetadata? {
+        guard let response = try? JSONDecoder().decode(iTunesAlbumSearchResponse.self, from: data),
+              let results = response.results,
+              !results.isEmpty else {
+            return nil
+        }
+
+        let normTargetTitle = normalizeAlbumTitle(targetTitle)
+        let normTargetArtist = normalizeArtistName(targetArtist)
+        let hasArtistTarget = !normTargetArtist.isEmpty && !isGenericArtistName(targetArtist)
+
+        var best: (item: iTunesAlbumItem, score: Int)?
+        for item in results {
+            guard let name = cleanedNonEmpty(item.collectionName) else { continue }
+            let titleScore = albumTitleMatchScore(name, targetTitle: targetTitle, normalizedTarget: normTargetTitle)
+            guard titleScore > 0 else { continue }
+
+            var score = titleScore * 10
+            if hasArtistTarget, let artist = cleanedNonEmpty(item.artistName) {
+                let artistTier = artistNameMatchTier(artist, targetArtist)
+                if artistTier > 0 {
+                    score += artistTier * 8
+                } else {
+                    score -= 10
+                }
+            }
+
+            if let current = best {
+                if score > current.score {
+                    best = (item, score)
+                }
+            } else {
+                best = (item, score)
+            }
+        }
+
+        guard let winner = best?.item else { return nil }
+        let releaseDate = formatReleaseDate(winner.releaseDate)
+        let recordLabel = cleanedNonEmpty(winner.copyright)
+        let genre = cleanedNonEmpty(winner.primaryGenreName)
+
+        guard releaseDate != nil || recordLabel != nil || genre != nil else {
+            return nil
+        }
+        return AlbumOnlineMetadata(
+            releaseDate: releaseDate,
+            recordLabel: recordLabel,
+            summary: nil,
+            genre: genre
+        )
+    }
+
+    func fetchAlbumDetails(
+        title: String,
+        artist: String,
+        year: Int?
+    ) async -> AlbumOnlineMetadata? {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return nil }
+
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveArtist = Self.isGenericArtistName(cleanArtist) ? "" : cleanArtist
+
+        async let iTunesMeta = fetchiTunesAlbumDetails(title: trimmedTitle, artist: effectiveArtist)
+        async let wikiSummary = fetchAlbumWikipediaSummary(title: trimmedTitle, artist: effectiveArtist, year: year)
+
+        let itunes = await iTunesMeta
+        let summary = await wikiSummary
+
+        let releaseDate = itunes?.releaseDate
+        let recordLabel = itunes?.recordLabel
+        let genre = itunes?.genre
+
+        guard releaseDate != nil || recordLabel != nil || summary != nil || genre != nil else {
+            return nil
+        }
+        return AlbumOnlineMetadata(
+            releaseDate: releaseDate,
+            recordLabel: recordLabel,
+            summary: summary,
+            genre: genre
+        )
     }
 
     // MARK: - Public Async APIs
@@ -529,6 +628,97 @@ actor ArtistMetadataService {
     }
 
     // MARK: - Network Requests
+
+    private func fetchiTunesAlbumDetails(title: String, artist: String) async -> AlbumOnlineMetadata? {
+        let term = artist.isEmpty ? title : "\(title) \(artist)"
+        var components = URLComponents(string: "https://itunes.apple.com/search")
+        components?.queryItems = [
+            URLQueryItem(name: "term", value: term),
+            URLQueryItem(name: "entity", value: "album"),
+            URLQueryItem(name: "limit", value: "5")
+        ]
+        guard let url = components?.url else { return nil }
+        var request = makeRequest(url: url, includeUserAgent: false)
+        request.timeoutInterval = 6
+        guard let data = await fetchData(for: request) else { return nil }
+        return Self.parseiTunesAlbumJSON(data, targetTitle: title, targetArtist: artist)
+    }
+
+    private func fetchAlbumWikipediaSummary(title: String, artist: String, year: Int?) async -> String? {
+        let candidateTitles: [String] = [
+            "\(title) (album)",
+            artist.isEmpty ? nil : "\(title) (\(artist) album)",
+            title
+        ].compactMap { $0 }
+
+        var tried = Set<String>()
+        for candidate in candidateTitles {
+            if Task.isCancelled { return nil }
+            let key = candidate.lowercased()
+            guard tried.insert(key).inserted else { continue }
+            if let summary = await fetchAlbumSummaryByTitle(candidate, targetTitle: title, targetArtist: artist, year: year) {
+                return summary
+            }
+        }
+        return nil
+    }
+
+    private func fetchAlbumSummaryByTitle(
+        _ wikiTitle: String,
+        targetTitle: String,
+        targetArtist: String,
+        year: Int?
+    ) async -> String? {
+        let underscored = wikiTitle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "_")
+        guard !underscored.isEmpty else { return nil }
+
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        guard let encoded = underscored.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: "https://en.wikipedia.org/api/rest_v1/page/summary/\(encoded)") else {
+            return nil
+        }
+
+        var request = makeRequest(url: url, includeUserAgent: true)
+        request.timeoutInterval = 6
+        guard let data = await fetchData(for: request) else { return nil }
+        let parsed = Self.parseWikipediaSummary(
+            from: data,
+            targetArtist: targetArtist,
+            requireMusicSignal: true
+        )
+        guard let bio = parsed.bio else { return nil }
+
+        let combinedLower = "\(parsed.description ?? "") \(bio)".lowercased()
+        let hasAlbumHint = combinedLower.contains("album")
+            || combinedLower.contains("soundtrack")
+            || combinedLower.contains("extended play")
+            || combinedLower.contains("ep by")
+            || combinedLower.contains("mixtape")
+        guard hasAlbumHint else { return nil }
+
+        let normTargetTitle = Self.normalizeAlbumTitle(targetTitle)
+        if !normTargetTitle.isEmpty && !combinedLower.contains(normTargetTitle) {
+            // Check raw lowercase title if punctuation differs significantly.
+            if !combinedLower.contains(targetTitle.lowercased()) {
+                return nil
+            }
+        }
+
+        if !targetArtist.isEmpty {
+            let normArtist = Self.normalizeArtistName(targetArtist)
+            let normCombined = Self.normalizeArtistName(combinedLower)
+            if !normArtist.isEmpty && !normCombined.contains(normArtist) {
+                if let year, !combinedLower.contains("\(year)") {
+                    return nil
+                }
+            }
+        }
+
+        return bio
+    }
 
     private func makeRequest(url: URL, includeUserAgent: Bool) -> URLRequest {
         var request = URLRequest(url: url)
@@ -1151,6 +1341,73 @@ actor ArtistMetadataService {
         return !tokens.isDisjoint(with: musicTokens)
     }
 
+    private nonisolated static func normalizeAlbumTitle(_ title: String) -> String {
+        var working = title
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .lowercased()
+
+        // Strip common trailing edition/soundtrack parentheticals for resilient matching.
+        let patterns = [
+            "\\s*\\([^)]*(deluxe|expanded|remaster|edition|version|soundtrack|bonus|mono|stereo|atmos|anniversary|special|explicit|clean)[^)]*\\)$",
+            "\\s*\\[[^\\]]*(deluxe|expanded|remaster|edition|version|soundtrack|bonus|mono|stereo|atmos|anniversary|special|explicit|clean)[^\\]]*\\]$"
+        ]
+        for pattern in patterns {
+            working = working.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+
+        return normalizeArtistName(working)
+    }
+
+    private nonisolated static func albumTitleMatchScore(
+        _ candidate: String,
+        targetTitle: String,
+        normalizedTarget: String
+    ) -> Int {
+        let candTrim = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targTrim = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candTrim.isEmpty, !targTrim.isEmpty else { return 0 }
+
+        if candTrim.caseInsensitiveCompare(targTrim) == .orderedSame {
+            return 4
+        }
+
+        let normCand = normalizeAlbumTitle(candTrim)
+        if !normalizedTarget.isEmpty && normCand == normalizedTarget {
+            return 3
+        }
+
+        if !normalizedTarget.isEmpty && (normCand.hasPrefix(normalizedTarget + " ") || normalizedTarget.hasPrefix(normCand + " ")) {
+            return 2
+        }
+
+        return 0
+    }
+
+    private nonisolated static func formatReleaseDate(_ raw: String?) -> String? {
+        guard let trimmed = cleanedNonEmpty(raw) else { return nil }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoStd = ISO8601DateFormatter()
+        isoStd.formatOptions = [.withInternetDateTime]
+        let dayFmt = DateFormatter()
+        dayFmt.locale = Locale(identifier: "en_US_POSIX")
+        dayFmt.timeZone = TimeZone(secondsFromGMT: 0)
+        dayFmt.dateFormat = "yyyy-MM-dd"
+
+        guard let date = isoFrac.date(from: trimmed)
+            ?? isoStd.date(from: trimmed)
+            ?? dayFmt.date(from: String(trimmed.prefix(10))) else {
+            return trimmed
+        }
+
+        let outFmt = DateFormatter()
+        outFmt.locale = Locale(identifier: "en_US_POSIX")
+        outFmt.timeZone = TimeZone(secondsFromGMT: 0)
+        outFmt.dateFormat = "MMMM d, yyyy"
+        return outFmt.string(from: date)
+    }
+
     private nonisolated static func cleanedNonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
@@ -1160,6 +1417,18 @@ actor ArtistMetadataService {
     }
 
     // MARK: - Codable Payloads
+
+    private struct iTunesAlbumSearchResponse: Decodable {
+        let results: [iTunesAlbumItem]?
+    }
+
+    private struct iTunesAlbumItem: Decodable {
+        let collectionName: String?
+        let artistName: String?
+        let releaseDate: String?
+        let copyright: String?
+        let primaryGenreName: String?
+    }
 
     private struct DeezerSearchResponse: Decodable {
         let data: [DeezerArtist]?

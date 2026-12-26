@@ -175,104 +175,56 @@ struct TracksView: View {
     @State private var isShowingFolderPicker = false
     @State private var loadTracksTask: Task<Void, Never>? = nil
     
-    // Column Customization
-    // Table State
+    // Column Customization & View Options (Apple Music Songs style, focused on YM Pro's useful fields)
     @State private var sortOrder: [KeyPathComparator<TrackViewModel>] = [KeyPathComparator(\.title)]
     @State private var columnCustomization = TableColumnCustomization<TrackViewModel>()
+    @State private var onlyFavorites: Bool = false
+    @State private var isShowingFilterMenu = false
+    @State private var isShowingViewOptions = false
+    @AppStorage("tracksShowArtwork") private var showArtwork: Bool = true
+    @AppStorage("tracksShowGenre") private var showGenre: Bool = true
+    @AppStorage("tracksShowFavorite") private var showFavoriteCol: Bool = true
+    @AppStorage("tracksShowPlays") private var showPlays: Bool = true
+    @AppStorage("tracksShowType") private var showType: Bool = true
+    @AppStorage("tracksShowQuality") private var showQuality: Bool = true
+    @AppStorage("tracksShowBitrate") private var showBitrate: Bool = false
+    @AppStorage("tracksShowSize") private var showSize: Bool = false
+
+    private var displayedTracks: [TrackViewModel] {
+        onlyFavorites ? allTracks.filter(\.isFavorite) : allTracks
+    }
+
+    private func toggleColumnVisibility(id: String, visible: Bool) {
+        columnCustomization[visibility: id] = visible ? .visible : .hidden
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                HStack(spacing: 6) {
-                    Text("Library")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(.primary.opacity(0.5))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.3))
-                    Text("Tracks")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.primary)
-                }
-                Spacer()
-                
-                if isSelectionMode {
-                    Button(action: {
-                        if selectedTracks.count == allTracks.count {
-                            selectedTracks.removeAll()
-                        } else {
-                            selectedTracks = Set(allTracks.map { $0.id })
-                        }
-                    }) {
-                        Text(selectedTracks.count == allTracks.count ? "Deselect All" : "Select All")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.primary.opacity(0.8))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 8)
-                }
-                
-                Button(action: {
-                    withAnimation { isSelectionMode.toggle() }
-                    if !isSelectionMode { selectedTracks.removeAll() }
-                }) {
-                    Text(isSelectionMode ? "Done" : "Select")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isSelectionMode ? Color.purple : Color.primary.opacity(0.8))
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 16)
-                
-                if let onSearchTapped = onSearchTapped {
-                        Button(action: onSearchTapped) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(Color.primary.opacity(0.8))
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .padding(.trailing, 16)
-                }
-                    
-                let isFilteredByFolder = selectedRootFolder.wrappedValue != nil
-                let displayCount = isFilteredByFolder
-                    ? (totalTracksCount > 0 ? totalTracksCount : allTracks.count)
-                    : (libraryVM.totalTrackCount > 0 ? libraryVM.totalTrackCount : (totalTracksCount > 0 ? totalTracksCount : allTracks.count))
-                let totalDuration = libraryVM.totalTrackDuration
-                let totalSize = libraryVM.totalTrackSize
-                Text("\(displayCount) tracks • \(formatTotalDuration(totalDuration)) • \(formatSize(totalSize))")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.primary.opacity(0.4))
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(Color.primary.opacity(0.15))
-            
-            // Root Folder Filter
-            if !libraryVM.libraryFolders.isEmpty {
-                HStack {
-                    Text("Location:")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.6))
-                    
+            // Header (standardized to match LibraryView / Albums)
+            HStack(spacing: 12) {
+                // Left: Location Folder Filter / Selection Control
+                if !libraryVM.libraryFolders.isEmpty {
                     Button(action: {
                         isShowingFolderPicker.toggle()
                     }) {
-                        HStack {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary.opacity(0.75))
                             Text(selectedRootFolder.wrappedValue?.lastPathComponent ?? "All Locations")
-                            Spacer()
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10))
+                                .font(.system(size: 9))
                                 .foregroundStyle(.primary.opacity(0.5))
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 6)
                         .background(Color.primary.opacity(0.05))
-                        .cornerRadius(6)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
-                    .frame(width: 250)
+                    .frame(maxWidth: 240, alignment: .leading)
                     .popover(isPresented: $isShowingFolderPicker, arrowEdge: .bottom) {
                         VStack(spacing: 0) {
                             // Search bar
@@ -339,13 +291,68 @@ struct TracksView: View {
                         }
                         .frame(width: 300, height: 400)
                     }
-                    
-                    Spacer()
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 8)
-                .background(Color.primary.opacity(0.02))
+
+                Spacer()
+
+                let isFilteredByFolder = selectedRootFolder.wrappedValue != nil
+                let displayCount = isFilteredByFolder
+                    ? (totalTracksCount > 0 ? totalTracksCount : allTracks.count)
+                    : (libraryVM.totalTrackCount > 0 ? libraryVM.totalTrackCount : (totalTracksCount > 0 ? totalTracksCount : allTracks.count))
+                let totalDuration = libraryVM.totalTrackDuration
+                let totalSize = libraryVM.totalTrackSize
+                Text("\(displayCount) tracks • \(formatTotalDuration(totalDuration)) • \(formatSize(totalSize))")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary.opacity(0.4))
+                    .lineLimit(1)
+                    .padding(.trailing, 8)
+
+                HStack(spacing: 16) {
+                    if isSelectionMode {
+                        Button(action: {
+                            if selectedTracks.count == allTracks.count {
+                                selectedTracks.removeAll()
+                            } else {
+                                selectedTracks = Set(allTracks.map { $0.id })
+                            }
+                        }) {
+                            Text(selectedTracks.count == allTracks.count ? "Deselect All" : "Select All")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color.primary.opacity(0.8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(action: {
+                        withAnimation { isSelectionMode.toggle() }
+                        if !isSelectionMode { selectedTracks.removeAll() }
+                    }) {
+                        Text(isSelectionMode ? "Done" : "Select")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(isSelectionMode ? Color.purple : Color.primary.opacity(0.85))
+                    }
+                    .buttonStyle(.plain)
+
+                    // Apple Music–style Filter / Sort / View Options menu
+                    tracksFilterMenu
+                        .popover(isPresented: $isShowingViewOptions, arrowEdge: .bottom) {
+                            tracksViewOptionsPopover
+                        }
+
+                    if let onSearchTapped = onSearchTapped {
+                        Button(action: onSearchTapped) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.primary.opacity(0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                    }
+                }
             }
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
+            .padding(.bottom, 12)
             
             // Selection Header
             if !selectedTracks.isEmpty {
@@ -419,100 +426,282 @@ struct TracksView: View {
     
     // MARK: - Table Cell Helpers
     
-    @ViewBuilder
-    private var tracksTableView: some View {
-        Table(allTracks, selection: $selectedTracks, sortOrder: $sortOrder, columnCustomization: $columnCustomization) {
-            TableColumn("#", value: \.sortTrackNumber) { track in
-                if isSelectionMode {
-                    Image(systemName: selectedTracks.contains(track.id) ? "checkmark.square.fill" : "square")
-                        .foregroundColor(selectedTracks.contains(track.id) ? .purple : .secondary)
-                        .font(.system(size: 14))
-                        .onTapGesture {
-                            let isShiftPressed = NSEvent.modifierFlags.contains(.shift)
-                            if let currentIndex = allTracks.firstIndex(where: { $0.id == track.id }) {
-                                if isShiftPressed, let lastIdx = lastSelectedIndex {
-                                    let range = min(currentIndex, lastIdx)...max(currentIndex, lastIdx)
-                                    for i in range {
-                                        selectedTracks.insert(allTracks[i].id)
-                                    }
-                                } else {
-                                    if selectedTracks.contains(track.id) {
-                                        selectedTracks.remove(track.id)
-                                    } else {
-                                        selectedTracks.insert(track.id)
-                                    }
-                                    lastSelectedIndex = currentIndex
-                                }
-                            }
-                        }
+    private var tracksFilterMenu: some View {
+        let currentSortOrder = sortOrder.first?.order ?? .forward
+        return Menu {
+            Button {
+                onlyFavorites = false
+            } label: {
+                if !onlyFavorites {
+                    Label("All Songs", systemImage: "checkmark")
                 } else {
-                    Text(track.trackNumber.map { String($0) } ?? "—").foregroundStyle(.secondary)
+                    Text("All Songs")
                 }
             }
-            .width(min: 30, ideal: 40)
-            .customizationID("TrackNumber")
-            
-            TableColumn("Title", value: \.title) { track in
-                trackTitleView(for: track)
-                    .onAppear {
-                        if track.id == allTracks.last?.id {
-                            loadMoreTracks()
-                        }
+            Button {
+                onlyFavorites = true
+            } label: {
+                if onlyFavorites {
+                    Label("Only Favorites", systemImage: "checkmark")
+                } else {
+                    Text("Only Favorites")
+                }
+            }
+            Divider()
+            Menu("Sort Options") {
+                sortMenuItem("Title", keyPath: \TrackViewModel.title)
+                sortMenuItem("Artist", keyPath: \TrackViewModel.sortArtist)
+                sortMenuItem("Album", keyPath: \TrackViewModel.sortAlbum)
+                sortMenuItem("Genre", keyPath: \TrackViewModel.sortGenre)
+                sortMenuItem("Time", keyPath: \TrackViewModel.duration)
+                sortMenuItem("Plays", keyPath: \TrackViewModel.playCount)
+                sortMenuItem("Sample Rate", keyPath: \TrackViewModel.sampleRate)
+                Divider()
+                Button {
+                    if var first = sortOrder.first {
+                        first.order = .forward
+                        sortOrder = [first]
                     }
+                } label: {
+                    if currentSortOrder == .forward {
+                        Label("Ascending", systemImage: "checkmark")
+                    } else {
+                        Text("Ascending")
+                    }
+                }
+                Button {
+                    if var first = sortOrder.first {
+                        first.order = .reverse
+                        sortOrder = [first]
+                    }
+                } label: {
+                    if currentSortOrder == .reverse {
+                        Label("Descending", systemImage: "checkmark")
+                    } else {
+                        Text("Descending")
+                    }
+                }
             }
-            .width(min: 200, ideal: 300)
-            .customizationID("Title")
-            
-            TableColumn("Artist", value: \.sortArtist) { track in
-                Text(track.artistName ?? "—").foregroundStyle(.secondary)
+            Divider()
+            Button("Show View Options…") {
+                isShowingViewOptions = true
             }
-            .width(min: 150, ideal: 200)
-            .customizationID("Artist")
-            
-            TableColumn("Album", value: \.sortAlbum) { track in
-                Text(track.albumTitle ?? "—").foregroundStyle(.secondary)
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(onlyFavorites ? Color.accentColor : Color.primary.opacity(0.8))
+                .frame(width: 28, height: 26)
+                .background(Color.primary.opacity(onlyFavorites ? 0.14 : 0.06))
+                .clipShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Filter, Sort & View Options")
+    }
+
+    @ViewBuilder
+    private var tracksViewOptionsPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("View Options")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+            Toggle("Show Artwork", isOn: $showArtwork)
+                .toggleStyle(.checkbox)
+            Divider()
+            Text("Columns")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                GridRow {
+                    Toggle("Genre", isOn: Binding(
+                        get: { showGenre },
+                        set: { showGenre = $0; toggleColumnVisibility(id: "Genre", visible: $0) }
+                    ))
+                    Toggle("Favorite", isOn: Binding(
+                        get: { showFavoriteCol },
+                        set: { showFavoriteCol = $0; toggleColumnVisibility(id: "Favorite", visible: $0) }
+                    ))
+                }
+                GridRow {
+                    Toggle("Plays", isOn: Binding(
+                        get: { showPlays },
+                        set: { showPlays = $0; toggleColumnVisibility(id: "Plays", visible: $0) }
+                    ))
+                    Toggle("Format", isOn: Binding(
+                        get: { showType },
+                        set: { showType = $0; toggleColumnVisibility(id: "Type", visible: $0) }
+                    ))
+                }
+                GridRow {
+                    Toggle("Quality", isOn: Binding(
+                        get: { showQuality },
+                        set: { showQuality = $0; toggleColumnVisibility(id: "Quality", visible: $0) }
+                    ))
+                    Toggle("Bit Rate", isOn: Binding(
+                        get: { showBitrate },
+                        set: { showBitrate = $0; toggleColumnVisibility(id: "Bitrate", visible: $0) }
+                    ))
+                }
+                GridRow {
+                    Toggle("Size", isOn: Binding(
+                        get: { showSize },
+                        set: { showSize = $0; toggleColumnVisibility(id: "Size", visible: $0) }
+                    ))
+                    Color.clear.frame(height: 1)
+                }
             }
-            .width(min: 150, ideal: 200)
-            .customizationID("Album")
-            
-            TableColumn("Type", value: \.sortType) { track in
-                trackTypeView(for: track)
+            .toggleStyle(.checkbox)
+            .font(.system(size: 12))
+        }
+        .padding(14)
+        .frame(width: 240)
+    }
+
+    @ViewBuilder
+    private func sortMenuItem<V: Comparable>(_ label: String, keyPath: KeyPath<TrackViewModel, V>) -> some View {
+        Button {
+            let order = sortOrder.first?.order ?? .forward
+            sortOrder = [KeyPathComparator(keyPath, order: order)]
+        } label: {
+            if sortOrder.first?.keyPath == keyPath {
+                Label(label, systemImage: "checkmark")
+            } else {
+                Text(label)
             }
-            .width(min: 60, ideal: 80)
-            .customizationID("Type")
-            
-            TableColumn("Quality", value: \.sampleRate) { track in
-                Text(String(format: "%.1f kHz / %d-bit", Double(track.sampleRate) / 1000.0, track.bitDepth))
-                    .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func trackNumberCell(for track: TrackViewModel) -> some View {
+        if isSelectionMode {
+            let isSelected = selectedTracks.contains(track.id)
+            Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                .foregroundColor(isSelected ? .purple : .secondary)
+                .font(.system(size: 14))
+                .onTapGesture {
+                    handleTrackSelectionTap(trackId: track.id)
+                }
+        } else {
+            Text(track.trackNumber.map { String($0) } ?? "—").foregroundStyle(.secondary)
+        }
+    }
+
+    private func handleTrackSelectionTap(trackId: TrackViewModel.ID) {
+        let isShiftPressed = NSEvent.modifierFlags.contains(.shift)
+        guard let currentIndex = allTracks.firstIndex(where: { $0.id == trackId }) else { return }
+        if isShiftPressed, let lastIdx = lastSelectedIndex {
+            let range = min(currentIndex, lastIdx)...max(currentIndex, lastIdx)
+            for i in range {
+                selectedTracks.insert(allTracks[i].id)
             }
-            .width(min: 100, ideal: 120)
-            .customizationID("Quality")
-            
-            TableColumn("Size", value: \.sortSize) { track in
-                Text(track.fileSize.map { formatSize($0) } ?? "—").foregroundStyle(.secondary)
+        } else {
+            if selectedTracks.contains(trackId) {
+                selectedTracks.remove(trackId)
+            } else {
+                selectedTracks.insert(trackId)
             }
-            .width(min: 60, ideal: 80)
-            .customizationID("Size")
-            
-            TableColumn("Bitrate", value: \.sortBitrate) { track in
-                Text(track.bitrate.map { "\($0 / 1000) kbps" } ?? "—").foregroundStyle(.secondary)
+            lastSelectedIndex = currentIndex
+        }
+    }
+
+    @ViewBuilder
+    private var tracksTableView: some View {
+        Table(displayedTracks, selection: $selectedTracks, sortOrder: $sortOrder, columnCustomization: $columnCustomization) {
+            Group {
+                TableColumn("#", value: \.sortTrackNumber) { track in
+                    trackNumberCell(for: track)
+                }
+                .width(min: 30, ideal: 40)
+                .customizationID("TrackNumber")
+
+                TableColumn("Title", value: \.title) { track in
+                    trackTitleView(for: track)
+                        .draggable(TrackDropPayload(trackIds: selectedTracks.contains(track.id) && selectedTracks.count > 1 ? Array(selectedTracks) : [track.id]))
+                        .onAppear {
+                            if track.id == allTracks.last?.id {
+                                loadMoreTracks()
+                            }
+                        }
+                }
+                .width(min: 200, ideal: 300)
+                .customizationID("Title")
+
+                TableColumn("Time", value: \.duration) { track in
+                    trackTimeView(for: track)
+                }
+                .width(min: 56, ideal: 68)
+                .customizationID("Time")
+
+                TableColumn("Artist", value: \.sortArtist) { track in
+                    Text(track.artistName ?? "—").foregroundStyle(.secondary)
+                }
+                .width(min: 140, ideal: 190)
+                .customizationID("Artist")
+
+                TableColumn("Album", value: \.sortAlbum) { track in
+                    Text(track.albumTitle ?? "—").foregroundStyle(.secondary)
+                }
+                .width(min: 140, ideal: 190)
+                .customizationID("Album")
+
+                TableColumn("Genre", value: \.sortGenre) { track in
+                    Text((track.genre?.isEmpty == false ? track.genre : nil) ?? "—")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 80, ideal: 110)
+                .customizationID("Genre")
             }
-            .width(min: 80, ideal: 100)
-            .customizationID("Bitrate")
-            
-            TableColumn("Time", value: \.duration) { track in
-                trackTimeView(for: track)
+
+            Group {
+                TableColumn("★", value: \.sortFavorite) { track in
+                    trackFavView(for: track)
+                }
+                .width(min: 30, ideal: 36)
+                .customizationID("Favorite")
+
+                TableColumn("Plays", value: \.playCount) { track in
+                    Text("\(track.playCount)").foregroundStyle(.secondary)
+                }
+                .width(min: 48, ideal: 58)
+                .customizationID("Plays")
+
+                TableColumn("Type", value: \.sortType) { track in
+                    trackTypeView(for: track)
+                }
+                .width(min: 56, ideal: 72)
+                .customizationID("Type")
+
+                TableColumn("Quality", value: \.sampleRate) { track in
+                    Text(String(format: "%.1f kHz / %d-bit", Double(track.sampleRate) / 1000.0, track.bitDepth))
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 100, ideal: 120)
+                .customizationID("Quality")
+
+                TableColumn("Bit Rate", value: \.sortBitrate) { track in
+                    Text(track.bitrate.map { "\($0 / 1000) kbps" } ?? "—").foregroundStyle(.secondary)
+                }
+                .width(min: 76, ideal: 92)
+                .customizationID("Bitrate")
+
+                TableColumn("Size", value: \.sortSize) { track in
+                    Text(track.fileSize.map { formatSize($0) } ?? "—").foregroundStyle(.secondary)
+                }
+                .width(min: 60, ideal: 78)
+                .customizationID("Size")
             }
-            .width(min: 60, ideal: 80)
-            .customizationID("Time")
-            
-            TableColumn("Plays", value: \.playCount) { track in
-                Text("\(track.playCount)").foregroundStyle(.secondary)
-            }
-            .width(min: 50, ideal: 60)
-            .customizationID("Plays")
         }
         .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .onAppear {
+            toggleColumnVisibility(id: "Genre", visible: showGenre)
+            toggleColumnVisibility(id: "Favorite", visible: showFavoriteCol)
+            toggleColumnVisibility(id: "Plays", visible: showPlays)
+            toggleColumnVisibility(id: "Type", visible: showType)
+            toggleColumnVisibility(id: "Quality", visible: showQuality)
+            toggleColumnVisibility(id: "Bitrate", visible: showBitrate)
+            toggleColumnVisibility(id: "Size", visible: showSize)
+        }
         .contextMenu(forSelectionType: TrackViewModel.ID.self) { (items: Set<TrackViewModel.ID>) in
             tracksContextMenu(for: items)
         } primaryAction: { (items: Set<TrackViewModel.ID>) in
@@ -541,15 +730,17 @@ struct TracksView: View {
     @ViewBuilder
     private func trackTitleView(for track: TrackViewModel) -> some View {
         HStack(spacing: 8) {
-            if let path = track.albumArtworkPath, let cacheDir = ImageDownsampler.artworkCacheDirectory() {
-                CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
-                    RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.1))
+            if showArtwork {
+                if let path = track.albumArtworkPath, let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                    CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
+                        RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.1))
+                    }
+                    .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 4))
+                } else {
+                    RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08))
+                        .frame(width: 24, height: 24)
+                        .overlay(Image(systemName: "music.note").font(.system(size: 10)).foregroundStyle(.primary.opacity(0.3)))
                 }
-                .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 4))
-            } else {
-                RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08))
-                    .frame(width: 24, height: 24)
-                    .overlay(Image(systemName: "music.note").font(.system(size: 10)).foregroundStyle(.primary.opacity(0.3)))
             }
             Text(track.title)
                 .font(.system(size: 13, weight: currentTrackId == track.id ? .semibold : .regular))

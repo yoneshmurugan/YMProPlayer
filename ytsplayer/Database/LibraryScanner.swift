@@ -263,6 +263,13 @@ final class LibraryScanner: ObservableObject {
 
         guard !Task.isCancelled else { return }
         _ = await pruneMissingFilesInternal(in: folders)
+
+        if db.hasPreservedUserDataSnapshot() {
+            _ = try? await Task.detached(priority: .utility) { [db = self.db] in
+                try db.restorePreservedUserDataSnapshotIfPresent()
+            }.value
+        }
+
         progress = 1.0
     }
 
@@ -1531,6 +1538,78 @@ final class LibraryScanner: ObservableObject {
             try track.update(dbConn)
         } else {
             try track.insert(dbConn)
+        }
+    }
+
+    func clearDatabase(options: ClearDatabaseOptions) async {
+        if options.clearLibraryIndex {
+            cancelScan()
+            scannedCount = 0
+            totalCount = 0
+            progress = 0
+        }
+
+        let db = self.db
+        await Task.detached(priority: .utility) {
+            do {
+                try db.clearDatabase(options: options)
+            } catch {
+                NSLog("[LibraryScanner] clearDatabase failed: %@", String(describing: error))
+            }
+        }.value
+
+        if let cacheDir = self.cacheDir,
+           options.clearAlbumArtworkCache || options.clearArtistPhotoCache {
+            let clearAlbumArt = options.clearAlbumArtworkCache
+            let clearArtistArt = options.clearArtistPhotoCache
+            await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                guard let urls = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) else {
+                    return
+                }
+                for url in urls {
+                    let isArtistPhoto = url.lastPathComponent.hasPrefix("artist_")
+                    if (isArtistPhoto && clearArtistArt) || (!isArtistPhoto && clearAlbumArt) {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }.value
+        }
+
+        let defaults = UserDefaults.standard
+        if options.resetAudioAndSpatialPrefs {
+            let keys = [
+                SpatialAudioMode.userDefaultsKey,
+                SpatialGainTrim.userDefaultsKey,
+                SpatialAudioMode.hdmiDiscreteSurroundKey,
+                SpatialAudioMode.useAppleAtmosDecoderKey,
+                "spatialLastEnabledMode",
+                "isBitPerfect",
+                "hogModeEnabled",
+                "isGaplessEnabled",
+                "replayGainMode",
+                "repeatMode"
+            ]
+            for key in keys {
+                defaults.removeObject(forKey: key)
+            }
+        }
+        if options.resetEQAndOutputLockPrefs {
+            let keys = [
+                "dspEqEnabled",
+                "dspCrossfeedEnabled",
+                "dspEqGains",
+                "dspEqPreampDB",
+                "dspEqPresetName",
+                OutputEQProfileStore.enabledDefaultsKey,
+                OutputEQProfileStore.profilesDefaultsKey
+            ]
+            for key in keys {
+                defaults.removeObject(forKey: key)
+            }
+        }
+        if options.clearLibraryIndex && options.clearOnlineAlbumMetadata {
+            defaults.removeObject(forKey: Self.spatialMetadataBackfillKey)
         }
     }
 

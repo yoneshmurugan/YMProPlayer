@@ -12,25 +12,56 @@ struct ArtistsView: View {
     @EnvironmentObject var themeManager: ThemeManager
 
     @AppStorage("artistsIsGridView") private var isGridView = true
+    @AppStorage("artistsSortOrder") private var sortOrderRaw: String = ArtistSortOrder.alphabetical.rawValue
 
-    private let columns = [GridItem(.adaptive(minimum: 140, maximum: 180), spacing: 20)]
+    private enum ArtistSortOrder: String, CaseIterable, Identifiable {
+        case alphabetical = "Alphabetical"
+        case recentlyAdded = "Recently Added"
+        case mostListened = "Most Listened"
+        var id: String { rawValue }
+    }
+
+    private var sortOrder: ArtistSortOrder {
+        ArtistSortOrder(rawValue: sortOrderRaw) ?? .alphabetical
+    }
+
+    private var displayedArtists: [ArtistViewModel] {
+        switch sortOrder {
+        case .alphabetical:
+            return libraryVM.artists.sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+        case .recentlyAdded:
+            let recentOrder = Dictionary(uniqueKeysWithValues: libraryVM.recentArtists.enumerated().map { ($0.element.id, $0.offset) })
+            return libraryVM.artists.sorted { a, b in
+                switch (recentOrder[a.id], recentOrder[b.id]) {
+                case let (ra?, rb?): return ra < rb
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return a.id > b.id
+                }
+            }
+        case .mostListened:
+            let playOrder = Dictionary(uniqueKeysWithValues: libraryVM.mostPlayedArtists.enumerated().map { ($0.element.id, $0.offset) })
+            return libraryVM.artists.sorted { a, b in
+                switch (playOrder[a.id], playOrder[b.id]) {
+                case let (pa?, pb?): return pa < pb
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                }
+            }
+        }
+    }
+
+    private let columns = [GridItem(.adaptive(minimum: 182, maximum: 235), spacing: 22)]
 
     var body: some View {
+        let artists = displayedArtists
         VStack(spacing: 0) {
-            // Header
+            // Custom Toolbar (standardized to match LibraryView / Albums)
             HStack {
-                Text("Library")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(.primary.opacity(0.5))
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.3))
-                Text("Artists")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.primary)
-                Spacer()
-
-                // View Toggles (Grid / List)
+                // View Toggles (Grid / List) on the LEFT
                 HStack(spacing: 0) {
                     Button(action: { withAnimation { isGridView = true } }) {
                         Image(systemName: "square.grid.2x2")
@@ -50,32 +81,65 @@ struct ArtistsView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.trailing, 16)
+                .padding(4)
+                .background(Color.primary.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(.primary.opacity(0.8))
 
-                if let onSearchTapped = onSearchTapped {
-                    Button(action: onSearchTapped) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(Color.primary.opacity(0.8))
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .padding(.trailing, 16)
-                }
+                Spacer()
 
-                Text("\(libraryVM.artists.count) artists")
+                Text("\(artists.count) artists")
                     .font(.system(size: 12))
                     .foregroundStyle(.primary.opacity(0.4))
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+                    .padding(.trailing, 8)
 
-            Divider().background(Color.primary.opacity(0.1))
+                HStack(spacing: 24) {
+                    // Sort Menu
+                    Menu {
+                        ForEach(ArtistSortOrder.allCases) { order in
+                            Button {
+                                sortOrderRaw = order.rawValue
+                            } label: {
+                                if sortOrder == order {
+                                    Label(order.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(order.rawValue)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(sortOrder.rawValue)
+                                .font(.system(size: 13, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(.primary.opacity(0.9))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    if let onSearchTapped = onSearchTapped {
+                        Button(action: onSearchTapped) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.primary.opacity(0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
+            .padding(.bottom, 12)
 
             ScrollView {
                 if isGridView {
-                    LazyVGrid(columns: columns, spacing: 24) {
-                        ForEach(libraryVM.artists) { artist in
+                    LazyVGrid(columns: columns, spacing: 26) {
+                        ForEach(artists) { artist in
                             ArtistCard(
                                 artist: artist,
                                 isSelected: heroState.selectedArtist?.id == artist.id,
@@ -100,7 +164,7 @@ struct ArtistsView: View {
                     .padding(20)
                 } else {
                     LazyVStack(spacing: 12) {
-                        ForEach(libraryVM.artists) { artist in
+                        ForEach(artists) { artist in
                             ArtistListRow(
                                 artist: artist,
                                 isSelected: heroState.selectedArtist?.id == artist.id,
@@ -284,7 +348,9 @@ struct ArtistCard: View, Equatable {
                     fallbackCircle
                 }
             }
-            .frame(width: 130, height: 130)
+            .frame(maxWidth: .infinity)
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: 210)
             .clipShape(Circle())
             .overlay {
                 if isHovered {

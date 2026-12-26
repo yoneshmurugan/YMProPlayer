@@ -738,6 +738,236 @@ final class LibraryScannerTests: XCTestCase {
         return tag
     }
 
+    func testV12AlbumFavoritesMetadataAndSortOrders() throws {
+        let appliedMigrations = try db.read { conn in
+            try String.fetchAll(conn, sql: "SELECT identifier FROM grdb_migrations")
+        }
+        XCTAssertTrue(appliedMigrations.contains("v12_album_favorites_and_metadata"))
+
+        let (albumA, albumB, albumC) = try db.write { conn -> (Int64, Int64, Int64) in
+            try conn.execute(sql: "INSERT INTO artists (name) VALUES ('Zeta')")
+            let a1 = conn.lastInsertedRowID
+            try conn.execute(sql: "INSERT INTO artists (name) VALUES ('Alpha')")
+            let a2 = conn.lastInsertedRowID
+            try conn.execute(sql: "INSERT INTO artists (name) VALUES ('Middle')")
+            let a3 = conn.lastInsertedRowID
+
+            try conn.execute(sql: "INSERT INTO albums (title, artistId, year) VALUES ('Zulu', ?, 2020)", arguments: [a1])
+            let id1 = conn.lastInsertedRowID
+            try conn.execute(sql: "INSERT INTO albums (title, artistId, year) VALUES ('Bravo', ?, 2010)", arguments: [a2])
+            let id2 = conn.lastInsertedRowID
+            try conn.execute(sql: "INSERT INTO albums (title, artistId, year) VALUES ('Echo', ?, 2024)", arguments: [a3])
+            let id3 = conn.lastInsertedRowID
+
+            try conn.execute(sql: """
+                INSERT INTO tracks (filePath, title, albumId, artistId, trackNumber, discNumber, duration, sampleRate, bitDepth, channels, genre, playCount)
+                VALUES
+                ('/m/z.flac', 'T1', ?, ?, 1, 1, 180, 44100, 16, 2, 'Rock', 2),
+                ('/m/b.flac', 'T2', ?, ?, 1, 1, 180, 44100, 16, 2, 'Ambient', 10),
+                ('/m/e.flac', 'T3', ?, ?, 1, 1, 180, 44100, 16, 2, 'Jazz', 5)
+                """, arguments: [id1, a1, id2, a2, id3, a3])
+            return (id1, id2, id3)
+        }
+
+        // Toggle favorite on Bravo
+        XCTAssertTrue(try db.toggleAlbumFavorite(forAlbumId: albumB))
+        XCTAssertEqual(try db.fetchAlbum(byId: albumB)?.isFavorite, true)
+
+        // Update online metadata on Zulu
+        try db.updateAlbumMetadata(
+            albumId: albumA,
+            releaseDate: "April 24, 2020",
+            recordLabel: "Test Records",
+            summary: "Concise album summary.",
+            genre: "Progressive Rock"
+        )
+        let updatedA = try XCTUnwrap(try db.fetchAlbum(byId: albumA))
+        XCTAssertEqual(updatedA.releaseDate, "April 24, 2020")
+        XCTAssertEqual(updatedA.recordLabel, "Test Records")
+        XCTAssertEqual(updatedA.summary, "Concise album summary.")
+        XCTAssertEqual(updatedA.genre, "Progressive Rock")
+        XCTAssertNotNil(updatedA.metadataUpdatedAt)
+
+        // Only Favorites filter across full query
+        let favOnly = try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, onlyFavorites: true)
+        XCTAssertEqual(favOnly.map(\.id), [albumB])
+
+        // Sort orders (title, artist, genre, year, recentlyAdded, mostListened) asc & desc
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.title.sqlField, ascending: true).map(\.title), ["Bravo", "Echo", "Zulu"])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.title.sqlField, ascending: false).map(\.title), ["Zulu", "Echo", "Bravo"])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.artist.sqlField, ascending: true).map(\.id), [albumB, albumC, albumA])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.genre.sqlField, ascending: true).map(\.id), [albumB, albumC, albumA])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.year.sqlField, ascending: true).map(\.id), [albumB, albumA, albumC])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.year.sqlField, ascending: false).map(\.id), [albumC, albumA, albumB])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.recentlyAdded.sqlField, ascending: false).map(\.id), [albumC, albumB, albumA])
+        XCTAssertEqual(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, sortBy: LibraryViewModel.AlbumSortOrder.mostListened.sqlField, ascending: false).map(\.id), [albumB, albumC, albumA])
+
+        // Undo favorite
+        XCTAssertFalse(try db.toggleAlbumFavorite(forAlbumId: albumB))
+        XCTAssertTrue(try db.fetchAlbumViewModelsPage(limit: 10, offset: 0, onlyFavorites: true).isEmpty)
+
+        // Isolate UserDefaults keys for album sort/filter persistence sanity check
+        let keys = ["albumSortOrder", "albumSortAscending", "albumsOnlyFavorites"]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        defer {
+            for (k, v) in zip(keys, saved) {
+                if let v { UserDefaults.standard.set(v, forKey: k) } else { UserDefaults.standard.removeObject(forKey: k) }
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: "albumSortOrder")
+        UserDefaults.standard.removeObject(forKey: "albumSortAscending")
+        UserDefaults.standard.removeObject(forKey: "albumsOnlyFavorites")
+        XCTAssertEqual(LibraryViewModel.AlbumSortOrder.allCases.count, 6)
+    }
+
+    func testParseiTunesAlbumJSONValidEditionSuffixAndNonMatch() {
+        let json = """
+        {
+          "resultCount": 2,
+          "results": [
+            {
+              "collectionName": "Random Access Memories (Deluxe Edition)",
+              "artistName": "Daft Punk",
+              "releaseDate": "2013-05-17T07:00:00Z",
+              "copyright": "℗ 2013 Daft Life Limited",
+              "primaryGenreName": "Electronic"
+            },
+            {
+              "collectionName": "Completely Different Album",
+              "artistName": "Other Artist",
+              "releaseDate": "2020-01-01T00:00:00Z",
+              "copyright": "Other Label",
+              "primaryGenreName": "Pop"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let matched = ArtistMetadataService.parseiTunesAlbumJSON(
+            json,
+            targetTitle: "Random Access Memories",
+            targetArtist: "Daft Punk"
+        )
+        XCTAssertEqual(matched?.releaseDate, "May 17, 2013")
+        XCTAssertEqual(matched?.recordLabel, "℗ 2013 Daft Life Limited")
+        XCTAssertEqual(matched?.genre, "Electronic")
+
+        let nonMatch = ArtistMetadataService.parseiTunesAlbumJSON(
+            json,
+            targetTitle: "Nonexistent Record",
+            targetArtist: "Nobody"
+        )
+        XCTAssertNil(nonMatch)
+    }
+
+    func testClearDatabaseOptionsPresetsAndSnapshotRestore() throws {
+        // Preset sanity checks
+        XCTAssertFalse(ClearDatabaseOptions.diagnosticsPreserveUserData.clearLibraryIndex)
+        XCTAssertFalse(ClearDatabaseOptions.diagnosticsPreserveUserData.clearPlayCounts)
+        XCTAssertFalse(ClearDatabaseOptions.diagnosticsPreserveUserData.clearFavorites)
+        XCTAssertFalse(ClearDatabaseOptions.diagnosticsPreserveUserData.clearManualPlaylists)
+        XCTAssertFalse(ClearDatabaseOptions.diagnosticsPreserveUserData.clearSmartPlaylists)
+        XCTAssertTrue(ClearDatabaseOptions.diagnosticsPreserveUserData.clearAlbumArtworkCache)
+        XCTAssertTrue(ClearDatabaseOptions.diagnosticsPreserveUserData.clearArtistPhotoCache)
+        XCTAssertTrue(ClearDatabaseOptions.diagnosticsPreserveUserData.clearOnlineAlbumMetadata)
+        XCTAssertTrue(ClearDatabaseOptions.diagnosticsPreserveUserData.clearArtistMetadata)
+        XCTAssertTrue(ClearDatabaseOptions.diagnosticsPreserveUserData.clearCachedLyrics)
+        XCTAssertTrue(ClearDatabaseOptions.artworkCacheOnly.clearAlbumArtworkCache)
+        XCTAssertFalse(ClearDatabaseOptions.artworkCacheOnly.clearLibraryIndex)
+        XCTAssertTrue(ClearDatabaseOptions.statsOnly.clearPlayCounts)
+        XCTAssertFalse(ClearDatabaseOptions.statsOnly.clearFavorites)
+        XCTAssertTrue(ClearDatabaseOptions.fullWipe.clearLibraryIndex)
+        XCTAssertTrue(ClearDatabaseOptions.fullWipe.clearManualPlaylists)
+        XCTAssertTrue(ClearDatabaseOptions.fullWipe.clearSmartPlaylists)
+
+        // Seed artist, album (with online metadata + favorite), track (with playCount, favorite, lyrics), manual + smart playlists
+        let (artistId, albumId, trackId) = try db.write { conn -> (Int64, Int64, Int64) in
+            try conn.execute(sql: "INSERT INTO artists (name, bio) VALUES ('Miles Davis', 'Jazz legend')")
+            let aId = conn.lastInsertedRowID
+            try conn.execute(
+                sql: "INSERT INTO albums (title, artistId, year, isFavorite, releaseDate, recordLabel, summary, metadataUpdatedAt) VALUES ('Kind of Blue', ?, 1959, 1, 'August 17, 1959', 'Columbia', 'Classic.', 1700000000)",
+                arguments: [aId]
+            )
+            let alId = conn.lastInsertedRowID
+            try conn.execute(
+                sql: """
+                    INSERT INTO tracks (filePath, title, albumId, artistId, trackNumber, discNumber, duration, sampleRate, bitDepth, channels, genre, playCount, lastPlayedAt, isFavorite, lyrics)
+                    VALUES ('/music/so_what.flac', 'So What', ?, ?, 1, 1, 562, 96000, 24, 2, 'Jazz', 12, 1700000100, 1, '[00:01.00]Horn line')
+                    """,
+                arguments: [alId, aId]
+            )
+            return (aId, alId, conn.lastInsertedRowID)
+        }
+        let manualId = try db.createPlaylist(name: "Late Night")
+        try db.addTracksToPlaylist(playlistId: manualId, trackIds: [trackId])
+        let smartDef = SmartPlaylistDefinition(matchMode: .all, rules: [
+            SmartPlaylistRule(field: .genre, op: .contains, value: "Jazz")
+        ])
+        _ = try db.createSmartPlaylist(name: "All Jazz", definition: smartDef)
+
+        // 1. .artworkCacheOnly leaves all DB metadata & user data untouched
+        try db.clearDatabase(options: .artworkCacheOnly)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM tracks") }, 1)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT playCount FROM tracks WHERE id = ?", arguments: [trackId]) }, 12)
+
+        // 2. .diagnosticsPreserveUserData clears online metadata, artist bio, lyrics — keeps track, plays, favorites, playlists
+        try db.clearDatabase(options: .diagnosticsPreserveUserData)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM tracks") }, 1)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT playCount FROM tracks WHERE id = ?", arguments: [trackId]) }, 12)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM tracks WHERE id = ?", arguments: [trackId]) }, true)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM albums WHERE id = ?", arguments: [albumId]) }, true)
+        XCTAssertNil(try db.read { try String.fetchOne($0, sql: "SELECT lyrics FROM tracks WHERE id = ?", arguments: [trackId]) })
+        XCTAssertNil(try db.read { try String.fetchOne($0, sql: "SELECT releaseDate FROM albums WHERE id = ?", arguments: [albumId]) })
+        XCTAssertNil(try db.read { try String.fetchOne($0, sql: "SELECT bio FROM artists WHERE id = ?", arguments: [artistId]) })
+        XCTAssertEqual(try db.fetchPlaylists().count, 2)
+
+        // 3. .statsOnly clears playCount only, preserving favorites & playlists
+        try db.clearDatabase(options: .statsOnly)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT playCount FROM tracks WHERE id = ?", arguments: [trackId]) }, 0)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM tracks WHERE id = ?", arguments: [trackId]) }, true)
+
+        // Restore non-zero playCount before testing snapshot preservation on clearLibraryIndex
+        try db.write { conn in
+            try conn.execute(sql: "UPDATE tracks SET playCount = 7, lastPlayedAt = 1700000200 WHERE id = ?", arguments: [trackId])
+        }
+
+        // 4. clearLibraryIndex alone saves preserved_user_data.json and wipes index tables
+        try db.clearDatabase(options: ClearDatabaseOptions(clearLibraryIndex: true))
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM tracks") }, 0)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM albums") }, 0)
+        XCTAssertTrue(db.hasPreservedUserDataSnapshot())
+
+        // Re-insert track & album as a re-scan would, then restore snapshot
+        let (reAlbumId, reTrackId) = try db.write { conn -> (Int64, Int64) in
+            try conn.execute(sql: "INSERT INTO artists (name) VALUES ('Miles Davis')")
+            let aId = conn.lastInsertedRowID
+            try conn.execute(sql: "INSERT INTO albums (title, artistId, year, isFavorite) VALUES ('Kind of Blue', ?, 1959, 0)", arguments: [aId])
+            let alId = conn.lastInsertedRowID
+            try conn.execute(
+                sql: """
+                    INSERT INTO tracks (filePath, title, albumId, artistId, trackNumber, discNumber, duration, sampleRate, bitDepth, channels, genre, playCount, isFavorite)
+                    VALUES ('/music/so_what.flac', 'So What', ?, ?, 1, 1, 562, 96000, 24, 2, 'Jazz', 0, 0)
+                    """,
+                arguments: [alId, aId]
+            )
+            return (alId, conn.lastInsertedRowID)
+        }
+        XCTAssertTrue(try db.restorePreservedUserDataSnapshotIfPresent())
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT playCount FROM tracks WHERE id = ?", arguments: [reTrackId]) }, 7)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM tracks WHERE id = ?", arguments: [reTrackId]) }, true)
+        XCTAssertEqual(try db.read { try Bool.fetchOne($0, sql: "SELECT isFavorite FROM albums WHERE id = ?", arguments: [reAlbumId]) }, true)
+        let restoredPlaylists = try db.fetchPlaylists()
+        XCTAssertTrue(restoredPlaylists.contains(where: { $0.name == "Late Night" && !$0.isSmart && $0.trackCount == 1 }))
+        XCTAssertTrue(restoredPlaylists.contains(where: { $0.name == "All Jazz" && $0.isSmart && $0.smartDefinition == smartDef }))
+        XCTAssertFalse(db.hasPreservedUserDataSnapshot())
+
+        // 5. .fullWipe removes everything including snapshot
+        try db.clearDatabase(options: .fullWipe)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM tracks") }, 0)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM playlists") }, 0)
+        XCTAssertFalse(db.hasPreservedUserDataSnapshot())
+    }
+
     private static func syncsafeBytes(_ value: UInt32) -> [UInt8] {
         [
             UInt8((value >> 21) & 0x7F),

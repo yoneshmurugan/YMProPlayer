@@ -67,55 +67,89 @@ struct DetailContentView: View {
     @StateObject private var heroState = HeroState()
     @State private var isExternalDropTargeted = false
     @State private var getInfoTrack: TrackViewModel? = nil
+    @State private var visitedTabs: Set<AppTab> = [.home]
+
+    private var activeTab: AppTab {
+        selectedTab ?? .home
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             ZStack(alignment: .bottom) {
-            // ── Tab Content ─────────────────────────────────────────────────
-            Group {
-                switch selectedTab {
-                case .home, nil:
-                    HomeView(
-                        libraryVM: libraryVM,
-                        playbackVM: playbackVM,
-                        onSearchTapped: { selectedTab = .search },
-                        onProfileTapped: { showSettings = true },
-                        onNavigateToTab: { tab in selectedTab = tab }
-                    )
-                case .albums:
-                    LibraryView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
-                case .artists:
-                    ArtistsView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
-                case .tracks:
-                    TracksView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
-                case .hierarchy:
-                    HierarchyView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
-                case .playlists:
-                    PlaylistsView()
-                case .playlist(let id):
-                    PlaylistEditorView(playlistId: id, db: db)
-                        .environmentObject(playbackVM)
-                        .id(id)
-                case .search:
-                    SearchView(
-                        searchVM: searchVM,
-                        libraryVM: libraryVM,
-                        playbackVM: playbackVM,
-                        onSelectPlaylist: { id in selectedTab = .playlist(id) }
-                    )
-                case .mock(let title):
-                    mockView(title)
+            // ── Tab Content (lazily mounted & preserved across switches) ────
+            ZStack {
+                if shouldKeepMounted(.home) {
+                    tabLayer(isActive: activeTab == .home) {
+                        HomeView(
+                            libraryVM: libraryVM,
+                            playbackVM: playbackVM,
+                            onSearchTapped: { selectedTab = .search },
+                            onProfileTapped: { showSettings = true },
+                            onNavigateToTab: { tab in selectedTab = tab }
+                        )
+                    }
+                }
+
+                if shouldKeepMounted(.albums) {
+                    tabLayer(isActive: activeTab == .albums) {
+                        LibraryView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
+                    }
+                }
+
+                if shouldKeepMounted(.artists) {
+                    tabLayer(isActive: activeTab == .artists) {
+                        ArtistsView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
+                    }
+                }
+
+                if shouldKeepMounted(.tracks) {
+                    tabLayer(isActive: activeTab == .tracks) {
+                        TracksView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
+                    }
+                }
+
+                if shouldKeepMounted(.hierarchy) {
+                    tabLayer(isActive: activeTab == .hierarchy) {
+                        HierarchyView(libraryVM: libraryVM, playbackVM: playbackVM, onSearchTapped: { selectedTab = .search })
+                    }
+                }
+
+                if shouldKeepMounted(.playlists) {
+                    tabLayer(isActive: activeTab == .playlists) {
+                        PlaylistsView()
+                    }
+                }
+
+                if shouldKeepMounted(.search) {
+                    tabLayer(isActive: activeTab == .search) {
+                        SearchView(
+                            searchVM: searchVM,
+                            libraryVM: libraryVM,
+                            playbackVM: playbackVM,
+                            onSelectPlaylist: { id in selectedTab = .playlist(id) }
+                        )
+                    }
+                }
+
+                if case .playlist(let id) = activeTab {
+                    tabLayer(isActive: true) {
+                        PlaylistEditorView(playlistId: id, db: db)
+                            .environmentObject(playbackVM)
+                            .id(id)
+                    }
+                } else if case .mock(let title) = activeTab {
+                    tabLayer(isActive: true) {
+                        mockView(title)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .background(
                 Color.black.opacity(themeManager.themeMode == .light ? 0.02 : 0.12)
                     .allowsHitTesting(false)
                     .ignoresSafeArea(.container, edges: .top)
             )
-            .safeAreaInset(edge: .bottom) {
-                Color.clear.frame(height: 120)
-            }
+            .zIndex(0)
 
             // ── Now Playing Bar (Floating) ──────────────────────────────────
             NowPlayingBar(
@@ -126,6 +160,7 @@ struct DetailContentView: View {
                     }
                 }
             )
+            .zIndex(10)
             } // Close ZStack
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -239,11 +274,21 @@ struct DetailContentView: View {
         }
         .frame(minWidth: 300, minHeight: 300)
         .background(NowPlayingTouchBar(playbackVM: playbackVM))
+        .onAppear {
+            recordVisitedTab(selectedTab)
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            recordVisitedTab(newTab)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .artistMetadataDidUpdate)) { notification in
             syncSelectedArtistFromDatabase(notification: notification)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .albumMetadataDidUpdate)) { notification in
+            syncSelectedAlbumFromDatabase(notification: notification)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
             syncSelectedArtistFromDatabase(notification: nil)
+            syncSelectedAlbumFromDatabase(notification: nil)
         }
         .onReceive(playbackVM.$requestedAlbumNavigation) { album in
             guard let album else { return }
@@ -278,6 +323,32 @@ struct DetailContentView: View {
         .environmentObject(heroState)
     }
 
+    private func shouldKeepMounted(_ tab: AppTab) -> Bool {
+        visitedTabs.contains(tab) || activeTab == tab
+    }
+
+    private func recordVisitedTab(_ tab: AppTab?) {
+        let resolved = tab ?? .home
+        switch resolved {
+        case .home, .albums, .artists, .tracks, .hierarchy, .playlists, .search:
+            if !visitedTabs.contains(resolved) {
+                visitedTabs.insert(resolved)
+            }
+        case .playlist, .mock:
+            break
+        }
+    }
+
+    private func tabLayer<Content: View>(isActive: Bool, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(isActive ? 1 : 0)
+            .allowsHitTesting(isActive)
+            .accessibilityHidden(!isActive)
+            .zIndex(isActive ? 1 : 0)
+            .clipped()
+    }
+
     private func syncSelectedArtistFromDatabase(notification: Notification?) {
         guard let currentArtist = heroState.selectedArtist else { return }
         if let updatedId = notification?.userInfo?["artistId"] as? Int64,
@@ -287,6 +358,18 @@ struct DetailContentView: View {
         if let updated = try? db.fetchArtist(byId: currentArtist.id),
            updated != currentArtist {
             heroState.selectedArtist = updated
+        }
+    }
+
+    private func syncSelectedAlbumFromDatabase(notification: Notification?) {
+        guard let currentAlbum = heroState.selectedAlbum else { return }
+        if let updatedId = notification?.userInfo?["albumId"] as? Int64,
+           updatedId != currentAlbum.id {
+            return
+        }
+        if let updated = try? db.fetchAlbum(byId: currentAlbum.id),
+           updated != currentAlbum {
+            heroState.selectedAlbum = updated
         }
     }
 

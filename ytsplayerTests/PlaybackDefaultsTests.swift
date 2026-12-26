@@ -1343,6 +1343,68 @@ final class PlaybackDefaultsTests: XCTestCase {
         XCTAssertEqual(libraryNotifCount, 2)
     }
 
+    @MainActor
+    func testSpatialTestTracksNeverRepeatUnderRepeatOneOrAll() async throws {
+        let engine = CoreAudioHALEngine()
+        let vm = PlaybackViewModel(halEngine: engine)
+        defer {
+            vm.clearQueue()
+            _ = engine.setHogModeSafe(false)
+            engine.stopPlayback()
+        }
+
+        for testId in [Int64(-9001), Int64(-9002)] {
+            let testTrack = TrackViewModel(
+                id: testId,
+                filePath: "/nonexistent/spatial_test_\(testId).flac",
+                title: "Spatial Test \(testId)",
+                trackNumber: 1,
+                discNumber: 1,
+                duration: 2.8,
+                sampleRate: 48_000,
+                bitDepth: 24,
+                artistName: "YM Pro",
+                albumTitle: "Spatial Test",
+                albumArtworkPath: nil,
+                fileSize: nil,
+                bitrate: nil,
+                channels: 6,
+                playCount: 0,
+                isFavorite: false,
+                codecName: "FLAC",
+                channelLayout: "5.1",
+                isAtmosJOC: false
+            )
+
+            for mode in [RepeatMode.one, RepeatMode.all] {
+                vm.repeatMode = mode
+                vm.queue = [QueueItem(track: testTrack)]
+                vm.queueIndex = 0
+                vm.currentTrack = testTrack
+                vm.isPlaying = true
+                AEC_SetIsPlaying(engine.context, true)
+                AEC_SetTotalFrames(engine.context, 48_000 * 3)
+                AEC_SetCurrentFrame(engine.context, 48_000 * 3)
+
+                // EOF completion must stop cleanly once without mutating repeatMode
+                vm.syncFromEngine()
+                XCTAssertEqual(vm.repeatMode, mode, "Spatial test track must never mutate saved repeatMode")
+                XCTAssertFalse(vm.isPlaying)
+                XCTAssertFalse(AEC_GetIsPlaying(engine.context))
+                XCTAssertEqual(vm.playbackProgress, 0.0, accuracy: 0.0001)
+                XCTAssertEqual(vm.currentTimeString, "0:00")
+
+                // skipNext() at end of queue must also stop instead of wrapping under .all
+                vm.isPlaying = true
+                AEC_SetIsPlaying(engine.context, true)
+                vm.skipNext()
+                XCTAssertEqual(vm.repeatMode, mode)
+                XCTAssertFalse(vm.isPlaying)
+                XCTAssertFalse(AEC_GetIsPlaying(engine.context))
+            }
+        }
+    }
+
     private static func makeTestTracks(
         count: Int,
         idOffset: Int64 = 0,

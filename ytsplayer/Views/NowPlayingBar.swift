@@ -32,85 +32,88 @@ struct NowPlayingBar: View {
 
     var body: some View {
         GeometryReader { geo in
-            let width = geo.size.width
-            let isUltraNarrow = width < 540
-            let showHeart = width >= 660
-            let showAlbumName = width >= 780
-            let transportSpacing: CGFloat = width >= 720 ? 5 : 2
-            let utilitySpacing: CGFloat = width >= 720 ? 6 : 2
-            let horizontalInset: CGFloat = width >= 720 ? 16 : (isUltraNarrow ? 10 : 12)
-            let clusterSpacing: CGFloat = width >= 720 ? 16 : (isUltraNarrow ? 8 : 10)
-            let controlSize: CGFloat = width >= 720 ? 26 : 24
+            let availableWidth = max(320, geo.size.width - 40)
+            let pillWidth = min(availableWidth, 760)
+            let isUltraNarrow = pillWidth < 540
+            let showHeart = pillWidth >= 620
+            let showAlbumName = pillWidth >= 710
+            let transportSpacing: CGFloat = pillWidth >= 640 ? 4 : 2
+            let utilitySpacing: CGFloat = pillWidth >= 640 ? 4 : 2
+            let horizontalInset: CGFloat = pillWidth >= 640 ? 14 : (isUltraNarrow ? 9 : 11)
+            let clusterSpacing: CGFloat = pillWidth >= 640 ? 12 : (isUltraNarrow ? 6 : 8)
+            let controlSize: CGFloat = pillWidth >= 640 ? 25 : 23
 
-            HStack(spacing: clusterSpacing) {
-                // ── LEFT: Transport Cluster (icon-only active colors) ──
-                leftTransportCluster(
-                    spacing: transportSpacing,
-                    controlSize: controlSize,
-                    isCompact: width < 720
-                )
-                .fixedSize(horizontal: true, vertical: false)
-
+            HStack {
                 Spacer(minLength: 0)
 
-                // ── CENTER: Flat Track Info + Bottom-Strip-Only Scrubber ──
-                NowPlayingCenterStrip(
-                    vm: vm,
-                    progressState: vm.progressState,
-                    playlistManager: playlistManager,
-                    accent: accentColor,
-                    isFavoriteLocal: isFavoriteLocal,
-                    showHeart: showHeart,
-                    showAlbumName: showAlbumName,
-                    isUltraNarrow: isUltraNarrow,
-                    availableBarWidth: width,
-                    isFormatSignalPathPresented: $isFormatSignalPathPresented,
-                    onArtworkTap: onArtworkTap,
-                    onToggleFavorite: toggleFavorite,
-                    onOpenEqualizer: { isEQModalPresented = true }
+                HStack(spacing: clusterSpacing) {
+                    // ── LEFT: Transport Cluster (icon-only active colors) ──
+                    leftTransportCluster(
+                        spacing: transportSpacing,
+                        controlSize: controlSize,
+                        isCompact: pillWidth < 660
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    // ── CENTER: Compact Apple Music Track Info + Tight Overlay Scrubber ──
+                    NowPlayingCenterStrip(
+                        vm: vm,
+                        progressState: vm.progressState,
+                        playlistManager: playlistManager,
+                        accent: accentColor,
+                        isFavoriteLocal: isFavoriteLocal,
+                        showHeart: showHeart,
+                        showAlbumName: showAlbumName,
+                        isUltraNarrow: isUltraNarrow,
+                        availableBarWidth: pillWidth,
+                        isFormatSignalPathPresented: $isFormatSignalPathPresented,
+                        onArtworkTap: onArtworkTap,
+                        onToggleFavorite: toggleFavorite,
+                        onOpenEqualizer: { isEQModalPresented = true }
+                    )
+                    .frame(minWidth: isUltraNarrow ? 130 : 210, maxWidth: 410)
+                    .frame(height: barHeight)
+                    .layoutPriority(1)
+
+                    // ── RIGHT: Utility Cluster (Lyrics, Queue, EQ, Mini, Hover Volume) ──
+                    rightUtilityCluster(
+                        spacing: utilitySpacing,
+                        controlSize: controlSize
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, horizontalInset)
+                .frame(width: pillWidth, height: barHeight)
+                .background(
+                    Color.clear
+                        .liquidGlassPill(cornerRadius: barCornerRadius)
+                        .allowsHitTesting(false)
                 )
-                .frame(minWidth: isUltraNarrow ? 120 : 180, maxWidth: 520)
-                .frame(height: barHeight)
-                .layoutPriority(1)
+                .overlay(
+                    RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
+                        .strokeBorder(accentColor, lineWidth: isExternalDropTargeted ? 2.5 : 0)
+                        .background(
+                            RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
+                                .fill(accentColor.opacity(isExternalDropTargeted ? 0.12 : 0))
+                        )
+                        .allowsHitTesting(false)
+                )
+                .onDrop(of: [UTType.fileURL], isTargeted: $isExternalDropTargeted) { providers in
+                    ExternalDropHelper.handleExternalAudioDrop(providers: providers, playbackVM: vm)
+                }
+                .shadow(
+                    color: Color.black.opacity(colorScheme == .light ? 0.12 : 0.28),
+                    radius: 22,
+                    x: 0,
+                    y: 10
+                )
 
                 Spacer(minLength: 0)
-
-                // ── RIGHT: Utility Cluster (Lyrics, Queue, EQ, Mini, Hover Volume) ──
-                rightUtilityCluster(
-                    spacing: utilitySpacing,
-                    controlSize: controlSize
-                )
-                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, horizontalInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(height: barHeight)
-        .background(
-            Color.clear
-                .liquidGlassPill(cornerRadius: barCornerRadius)
-                .allowsHitTesting(false)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
-                .strokeBorder(accentColor, lineWidth: isExternalDropTargeted ? 2.5 : 0)
-                .background(
-                    RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
-                        .fill(accentColor.opacity(isExternalDropTargeted ? 0.12 : 0))
-                )
-                .allowsHitTesting(false)
-        )
-        .onDrop(of: [UTType.fileURL], isTargeted: $isExternalDropTargeted) { providers in
-            ExternalDropHelper.handleExternalAudioDrop(providers: providers, playbackVM: vm)
-        }
-        .shadow(
-            color: Color.black.opacity(colorScheme == .light ? 0.12 : 0.28),
-            radius: 22,
-            x: 0,
-            y: 10
-        )
-        .padding(.horizontal, 20)
-        .padding(.bottom, 18)
+        .padding(.bottom, 16)
         .onAppear {
             isFavoriteLocal = vm.currentTrack?.isFavorite ?? false
         }
@@ -575,14 +578,17 @@ private struct NowPlayingCenterStrip: View {
                 }
             }
             .padding(.top, 4)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(isScrubberExpanded ? 0.0 : 1.0)
+            .allowsHitTesting(!isScrubberExpanded)
+            .animation(.easeInOut(duration: 0.14), value: isScrubberExpanded)
             .contentShape(Rectangle())
             .modifier(TrackActionsContextMenu(track: vm.currentTrack) { track in
                 trackMenuItems(for: track)
             })
 
-            // Bottom-strip-ONLY scrubber hit zone (12pt tall flush along bottom edge)
+            // Bottom-strip-ONLY hover trigger; expands tight scrubber over the center track info
             if vm.currentTrack != nil && vm.errorMessage == nil {
                 bottomScrubberStrip
             }
@@ -846,88 +852,93 @@ private struct NowPlayingCenterStrip: View {
     // MARK: - Bottom-Strip-Only Hover Scrubber
 
     private var bottomScrubberStrip: some View {
-        HStack(spacing: isUltraNarrow ? 4 : 6) {
+        VStack(spacing: 0) {
             if isScrubberExpanded {
-                Text(elapsedLabel)
-                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .transition(.opacity)
+                Spacer(minLength: 0)
             }
-
-            GeometryReader { geo in
-                let width = max(1, geo.size.width)
-                let trackHeight: CGFloat = isDraggingScrubber ? 7 : (isScrubberExpanded ? 5.5 : 2.5)
-                let filledWidth = max(0, min(width, width * displayedProgress))
-
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.primary.opacity(isScrubberExpanded ? 0.16 : 0.10))
-                        .frame(height: trackHeight)
-
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [accent, accent.opacity(0.78)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(width: filledWidth, height: trackHeight)
-                        .shadow(
-                            color: accent.opacity(isDraggingScrubber ? 0.55 : (isScrubberExpanded ? 0.28 : 0.0)),
-                            radius: isDraggingScrubber ? 4 : 2,
-                            y: 0
-                        )
+            HStack(spacing: isUltraNarrow ? 5 : 8) {
+                if isScrubberExpanded {
+                    Text(elapsedLabel)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .transition(.opacity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { val in
-                            let fraction = max(0.0, min(1.0, val.location.x / width))
-                            if !isDraggingScrubber {
-                                isDraggingScrubber = true
-                            }
-                            if !vm.isScrubbing {
-                                vm.isScrubbing = true
-                            }
-                            dragFraction = fraction
-                        }
-                        .onEnded { val in
-                            let finalFraction = max(0.0, min(1.0, val.location.x / width))
-                            dragFraction = finalFraction
-                            progressState.playbackProgress = finalFraction
-                            vm.isScrubbing = false
-                            vm.seek(to: finalFraction)
-                            isDraggingScrubber = false
-                        }
-                )
-            }
-            .frame(height: isScrubberExpanded ? 12 : 10)
 
+                GeometryReader { geo in
+                    let width = max(1, geo.size.width)
+                    let trackHeight: CGFloat = isDraggingScrubber ? 6 : (isScrubberExpanded ? 5 : 2.5)
+                    let filledWidth = max(0, min(width, width * displayedProgress))
+
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(
+                                isScrubberExpanded
+                                    ? Color.primary.opacity(0.20)
+                                    : Color.primary.opacity(0.10)
+                            )
+                            .frame(height: trackHeight)
+
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        isScrubberExpanded ? Color.primary.opacity(0.92) : accent,
+                                        isScrubberExpanded ? Color.primary.opacity(0.78) : accent.opacity(0.80)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: filledWidth, height: trackHeight)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { val in
+                                let fraction = max(0.0, min(1.0, val.location.x / width))
+                                if !isDraggingScrubber {
+                                    isDraggingScrubber = true
+                                }
+                                if !vm.isScrubbing {
+                                    vm.isScrubbing = true
+                                }
+                                dragFraction = fraction
+                            }
+                            .onEnded { val in
+                                let finalFraction = max(0.0, min(1.0, val.location.x / width))
+                                dragFraction = finalFraction
+                                progressState.playbackProgress = finalFraction
+                                vm.isScrubbing = false
+                                vm.seek(to: finalFraction)
+                                isDraggingScrubber = false
+                            }
+                    )
+                }
+                .frame(height: isScrubberExpanded ? 16 : 10)
+
+                if isScrubberExpanded {
+                    Text(remainingLabel)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, isScrubberExpanded ? 10 : 0)
             if isScrubberExpanded {
-                Text(remainingLabel)
-                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .transition(.opacity)
+                Spacer(minLength: 0)
             }
         }
-        .padding(.horizontal, isScrubberExpanded ? 6 : 0)
-        .frame(height: isScrubberExpanded ? 14 : 11)
+        .frame(maxWidth: .infinity)
+        .frame(height: isScrubberExpanded ? 44 : 11)
+        .padding(.bottom, isScrubberExpanded ? 6 : 0)
         .contentShape(Rectangle())
-        .background {
-            if isScrubberExpanded {
-                Capsule()
-                    .fill(colorScheme == .light ? Color.white.opacity(0.72) : Color.black.opacity(0.45))
-                    .transition(.opacity)
-            }
-        }
         .padding(.bottom, isScrubberExpanded ? 1 : 0.5)
         .animation(.easeInOut(duration: 0.14), value: isScrubberExpanded)
         .animation(.spring(response: 0.2, dampingFraction: 0.78), value: isDraggingScrubber)
@@ -1258,16 +1269,12 @@ struct SpatialAudioControlsSection: View {
         self._isExpanded = State(initialValue: vm.isSpatialAudioEnabled && initiallyExpanded)
     }
 
-    private var isSystemSpatialLocked: Bool {
-        vm.useAppleAtmosDecoder || vm.isAppleAtmosActive
-    }
-
     private var masterSubtitle: String {
         guard vm.isSpatialAudioEnabled else {
             return "Binaural spatial rendering for multichannel tracks"
         }
-        if isSystemSpatialLocked {
-            return "System Spatial Engine (Beta)"
+        if vm.useAppleAtmosDecoder || vm.isAppleAtmosActive {
+            return "\(vm.spatialMode.displayName) · System Atmos (Beta)"
         }
         return vm.spatialMode.displayName
     }
@@ -1322,11 +1329,30 @@ struct SpatialAudioControlsSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Divider().opacity(0.35)
 
-                    // Renderer Mode Dropdown
+                    // Renderer Mode Dropdown + 5.1 Test Button
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Renderer Mode")
-                            .font(.system(size: isCompact ? 10.5 : 11.5, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text("Renderer Mode")
+                                .font(.system(size: isCompact ? 10.5 : 11.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button(action: { vm.playSpatialChannelCheckAudio() }) {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.system(size: isCompact ? 10 : 11))
+                                    Text("Test 5.1")
+                                        .font(.system(size: isCompact ? 9.5 : 10.5, weight: .semibold, design: .rounded))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .foregroundStyle(Color.accentColor)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .help("Play YM Pro 5.1 Channel Check (E-AC-3) to test each speaker/channel")
+                        }
                         Picker("", selection: $vm.spatialMode) {
                             ForEach(Self.orderedModes, id: \.self) { mode in
                                 Text(mode.displayName).tag(mode)
@@ -1336,8 +1362,6 @@ struct SpatialAudioControlsSection: View {
                         .pickerStyle(.menu)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .disabled(isSystemSpatialLocked)
-                    .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
 
                     // Gain Trim
                     VStack(alignment: .leading, spacing: 4) {
@@ -1352,8 +1376,6 @@ struct SpatialAudioControlsSection: View {
                         .labelsHidden()
                         .pickerStyle(.segmented)
                     }
-                    .disabled(isSystemSpatialLocked)
-                    .opacity(isSystemSpatialLocked ? 0.42 : 1.0)
 
                     Divider().opacity(0.25)
 
@@ -1379,7 +1401,7 @@ struct SpatialAudioControlsSection: View {
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text("System Spatial Engine (Beta)")
                                 .font(.system(size: isCompact ? 11.5 : 12.5, weight: .semibold, design: .rounded))
-                            Text("Overrides Renderer Mode & Gain Trim on Atmos JOC tracks using macOS AVPlayer.")
+                            Text("Uses macOS AVPlayer for Atmos JOC tracks only. Renderer Mode & Gain Trim still apply to non-Atmos 5.1/7.1 tracks.")
                                 .font(.system(size: isCompact ? 9.5 : 10.5))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1469,7 +1491,7 @@ struct SpatialAudioPopoverView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.cyan)
                 Text(isSystemSpatialLocked
-                     ? "System Spatial controls rendering, height cues, and loudness automatically. Turn it off to switch renderer modes."
+                     ? "Atmos JOC tracks use macOS System Spatial (AVPlayer). Renderer Mode & Gain Trim remain active for non-Atmos 5.1/7.1 tracks."
                      : "EQ, Crossfeed, ReplayGain, and Bit-Perfect are bypassed for multichannel playback.")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)

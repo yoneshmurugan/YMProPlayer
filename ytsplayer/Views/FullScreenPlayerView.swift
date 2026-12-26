@@ -1,5 +1,8 @@
 // FullScreenPlayerView.swift
 // ytsplayer
+//
+// Full-screen Now Playing experience with centered artwork, live transport
+// controls, interactive scrubber, clickable links, and synced Lyrics / Metadata.
 
 import SwiftUI
 import GRDB
@@ -11,20 +14,11 @@ struct FullScreenPlayerView: View {
 
     var body: some View {
         FullScreenPlayerContent(
-            track: vm.currentTrack,
-            sampleRate: vm.currentSampleRate,
-            bitDepth: vm.currentBitDepth,
-            errorMessage: vm.errorMessage,
+            playbackVM: vm,
             database: database,
             onDismiss: {
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.84)) {
                     isPresented = false
-                }
-            },
-            onLyricsFetched: { newLyrics in
-                if var updated = vm.currentTrack {
-                    updated.lyrics = newLyrics
-                    vm.currentTrack = updated
                 }
             }
         )
@@ -33,222 +27,511 @@ struct FullScreenPlayerView: View {
 }
 
 struct FullScreenPlayerContent: View {
-    let track: TrackViewModel?
-    let sampleRate: Int
-    let bitDepth: Int
-    let errorMessage: String?
+    @ObservedObject var playbackVM: PlaybackViewModel
     let database: DatabasePool
     let onDismiss: () -> Void
-    let onLyricsFetched: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    @State private var selectedRightTab: Int = 0 // 0 = Lyrics, 1 = Metadata
+    @State private var albumYear: Int? = nil
+    @State private var isArtistHovered = false
+    @State private var isAlbumHovered = false
+
+    private var track: TrackViewModel? { playbackVM.currentTrack }
+    private var accentColor: Color { themeManager.accentColor.color }
+
+    private var albumSubtitleText: String {
+        let base = track?.albumTitle ?? "Unknown Album"
+        if let albumYear, albumYear > 0 {
+            return "\(base) • \(albumYear)"
+        }
+        return base
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 50) {
-            
-            // LEFT: Artwork + Info
-            VStack(alignment: .leading, spacing: 0) {
-                Spacer().frame(height: 20)
-                
-                // Artwork
-                artworkView
-                    .frame(maxWidth: 220, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                    .shadow(color: .black.opacity(0.6), radius: 40, y: 20)
-                    .contextMenu { showInFinderMenuItems }
+        GeometryReader { geo in
+            let isCompactWidth = geo.size.width < 900
+            let artSize = min(max(geo.size.height * 0.42, 220), isCompactWidth ? 250 : 300)
+            let leftColumnWidth = max(artSize + 56, isCompactWidth ? 300 : 360)
 
-                Spacer().frame(height: 24)
+            VStack(spacing: 0) {
+                topBar
 
-                // Track info
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(track?.title ?? "Nothing Playing")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
+                HStack(alignment: .center, spacing: isCompactWidth ? 32 : 58) {
+                    // LEFT: Artwork, Track Info, Badges, Scrubber & Transport
+                    VStack(spacing: 0) {
+                        artworkView(size: artSize)
+                            .contextMenu { showInFinderMenuItems }
 
-                    Text(track?.artistName ?? "Unknown Artist")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(.primary.opacity(0.7))
+                        Spacer().frame(height: 22)
 
-                    Text(track?.albumTitle ?? "Unknown Album")
-                        .font(.system(size: 15))
-                        .foregroundColor(.primary.opacity(0.45))
-                }
-                .contentShape(Rectangle())
-                .contextMenu { showInFinderMenuItems }
+                        // Centered Track Metadata & Clickable Links
+                        VStack(spacing: 5) {
+                            Text(track?.title ?? "Nothing Playing")
+                                .font(.system(size: 22, weight: .bold, design: .rounded))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
 
-                Spacer().frame(height: 20)
+                            Button {
+                                guard let track else { return }
+                                onDismiss()
+                                playbackVM.navigateToArtist(for: track)
+                            } label: {
+                                Text(track?.artistName ?? "Unknown Artist")
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(isArtistHovered ? Color.primary : Color.primary.opacity(0.68))
+                                    .underline(isArtistHovered)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .disabled(track == nil)
+                            .onHover { isArtistHovered = $0 }
 
-                // Audio format badges
-                audioSpecBadges
-                
-                Spacer().frame(height: 32)
-                
-                // Metadata grid
-                metadataGrid
-                    .padding(.bottom, 20)
-            }
-            .frame(width: 320)
+                            Button {
+                                guard let track else { return }
+                                onDismiss()
+                                playbackVM.navigateToAlbum(for: track)
+                            } label: {
+                                Text(albumSubtitleText)
+                                    .font(.system(size: 12.5, weight: .regular))
+                                    .foregroundStyle(isAlbumHovered ? Color.primary.opacity(0.88) : Color.primary.opacity(0.46))
+                                    .underline(isAlbumHovered)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .disabled(track == nil)
+                            .onHover { isAlbumHovered = $0 }
+                        }
+                        .frame(maxWidth: leftColumnWidth)
+                        .contentShape(Rectangle())
+                        .contextMenu { showInFinderMenuItems }
 
-            // RIGHT: Lyrics & Close Button
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Lyrics")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Button(action: { onDismiss() }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 28))
-                            .foregroundColor(.primary.opacity(0.8))
-                            .background(Color.primary.opacity(0.4))
-                            .clipShape(Circle())
+                        Spacer().frame(height: 15)
+
+                        audioSpecBadges
+
+                        Spacer().frame(height: 24)
+
+                        FullScreenScrubberControl(
+                            playbackVM: playbackVM,
+                            progressState: playbackVM.progressState,
+                            accent: accentColor
+                        )
+                        .frame(width: min(leftColumnWidth - 16, 330))
+
+                        Spacer().frame(height: 16)
+
+                        transportBar
+                            .frame(width: min(leftColumnWidth - 16, 330))
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                }
-                .padding(.bottom, 16)
-                .padding(.top, 20)
+                    .frame(width: leftColumnWidth)
 
-                lyricsPanel
+                    // RIGHT: Centered Pill Switcher + Lyrics / Metadata
+                    VStack(spacing: 14) {
+                        rightTabPill
+
+                        LyricsOverlayView(
+                            database: database,
+                            externalSelectedTab: $selectedRightTab,
+                            showEmbeddedPicker: false,
+                            alignLeading: true
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.horizontal, isCompactWidth ? 30 : 54)
+                .padding(.bottom, 30)
+                .padding(.top, 6)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 40)
-        .padding(.vertical, 30)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(backgroundLayer)
-        // No outer padding or clipShape so it fills the native window perfectly.
+        .onAppear { loadAlbumYear() }
+        .onChange(of: track?.id) { _, _ in loadAlbumYear() }
+        .onKeyPress(.escape) {
+            onDismiss()
+            return .handled
+        }
     }
 
-    // MARK: - Subviews
+    // MARK: - Top Bar
 
-    @ViewBuilder
+    private var topBar: some View {
+        ZStack {
+            VStack(spacing: 1) {
+                Text("YM Pro")
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary.opacity(0.9))
+                Text("Now Playing")
+                    .font(.system(size: 10.5, weight: .regular))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Spacer()
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .frame(width: 30, height: 30)
+                        .background(
+                            colorScheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.08),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    colorScheme == .light ? Color.black.opacity(0.10) : Color.white.opacity(0.16),
+                                    lineWidth: 0.8
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .keyboardShortcut(.escape, modifiers: [])
+                .help("Close Full-Screen Player")
+            }
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 18)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: - Background
+
     private var backgroundLayer: some View {
-        // Native Apple Liquid Glass effect
-        Color.clear // Base layer to stretch
-            .liquidGlassBackground(cornerRadius: 0) // Full screen has no corners
-            .opacity(0.95)
-            // Add subtle lighting
-            .overlay(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.15),
-                        Color.clear,
-                        Color.black.opacity(0.2)
-                    ],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
+        let colors = ThemePalette.canvasGradientColors(for: colorScheme)
+        return ZStack {
+            LinearGradient(
+                colors: colors,
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            // Subtle ambient top-left glow behind artwork
+            RadialGradient(
+                colors: [
+                    accentColor.opacity(colorScheme == .light ? 0.14 : 0.24),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.24, y: 0.34),
+                startRadius: 20,
+                endRadius: 460
+            )
+
+            // Subtle secondary atmospheric glow behind lyrics
+            RadialGradient(
+                colors: [
+                    ThemePalette.primaryGlowColor(for: colorScheme).opacity(colorScheme == .light ? 0.8 : 0.75),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.78, y: 0.22),
+                startRadius: 40,
+                endRadius: 520
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - Artwork
+
+    private func artworkView(size: CGFloat) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let path = track?.albumArtworkPath,
+               let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
+                    artworkPlaceholder(size: size)
+                }
+                .scaledToFill()
+            } else {
+                artworkPlaceholder(size: size)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(
+                    colorScheme == .light ? Color.black.opacity(0.10) : Color.white.opacity(0.22),
+                    lineWidth: 1.0
                 )
+        )
+        .shadow(
+            color: colorScheme == .light
+                ? Color.black.opacity(0.16)
+                : accentColor.opacity(0.22),
+            radius: 34,
+            y: 16
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .light ? 0.08 : 0.48), radius: 22, y: 12)
+    }
+
+    private func artworkPlaceholder(size: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(Color.primary.opacity(0.08))
+            .frame(width: size, height: size)
+            .overlay(
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.26, weight: .light))
+                    .foregroundStyle(.primary.opacity(0.28))
             )
     }
 
+    // MARK: - Spec Badges Row
+
     @ViewBuilder
-    private var artworkView: some View {
-        Button(action: {
-            if let path = track?.albumArtworkPath,
-               let cacheDir = ImageDownsampler.artworkCacheDirectory() {
-                let url = cacheDir.appendingPathComponent(path)
-                NSWorkspace.shared.open(url)
+    private var audioSpecBadges: some View {
+        if let err = playbackVM.errorMessage {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                Text(err)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
             }
-        }) {
-            ZStack(alignment: .bottomTrailing) {
-                if let path = track?.albumArtworkPath,
-                   let cacheDir = ImageDownsampler.artworkCacheDirectory() {
-                    CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
-                        RoundedRectangle(cornerRadius: 24).fill(Color.primary.opacity(0.1))
-                            .overlay(Image(systemName: "music.note").font(.system(size: 60)).foregroundColor(.primary.opacity(0.25)))
-                    }
-                    .scaledToFit()
-                } else {
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(Color.primary.opacity(0.1))
-                        .overlay(Image(systemName: "music.note").font(.system(size: 60)).foregroundColor(.primary.opacity(0.25)))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.red.opacity(0.82), in: Capsule())
+        } else if let track, playbackVM.currentSampleRate > 0 {
+            let ext = (track.filePath as NSString).pathExtension.uppercased()
+            let rate = formatSampleRateShort(playbackVM.currentSampleRate)
+            let depth = playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : track.bitDepth
+            let isMulti = MultichannelBadgeHelper.isMultichannel(track)
+
+            HStack(spacing: 6) {
+                if !ext.isEmpty {
+                    specPill(ext)
                 }
 
-                if let track {
-                    if MultichannelBadgeHelper.isMultichannel(track) {
-                        DolbyMarkChip(height: 22)
-                            .padding(12)
-                    } else if track.bitDepth >= 24,
-                              let nsImage = NSImage(named: "hires.png") {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 32)
-                            .padding(12)
+                if isMulti {
+                    if playbackVM.isSpatialActive || playbackVM.isAppleAtmosActive {
+                        specPill("SPATIAL", icon: "person.wave.2.fill")
+                    } else if let layout = MultichannelBadgeHelper.channelBadgeText(for: track) {
+                        specPill(layout)
                     }
+
+                    if track.isAtmosJOC {
+                        atmosPill
+                    } else {
+                        HStack(spacing: 0) {
+                            DolbyDoubleDLogo()
+                                .fill(colorScheme == .light ? Color.primary.opacity(0.85) : Color.white.opacity(0.9))
+                                .frame(width: 19, height: 8.5)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(pillFill(tint: nil), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(pillStroke(tint: nil), lineWidth: 0.75))
+                    }
+                } else if depth >= 24 || playbackVM.currentSampleRate >= 96_000 {
+                    specPill("HI-RES", tint: MultichannelBadgeHelper.atmosGold)
+                }
+
+                if depth > 0 {
+                    specPill("\(rate) · \(depth)-bit")
+                } else {
+                    specPill(rate)
                 }
             }
+        }
+    }
+
+    private func specPill(_ text: String, icon: String? = nil, tint: Color? = nil) -> some View {
+        HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 8.5, weight: .semibold))
+            }
+            Text(text)
+                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .tracking(0.3)
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: true)
+        .foregroundStyle(tint?.opacity(0.95) ?? Color.primary.opacity(0.84))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(pillFill(tint: tint), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(pillStroke(tint: tint), lineWidth: 0.75))
+    }
+
+    private var atmosPill: some View {
+        let gold = MultichannelBadgeHelper.atmosGold
+        return HStack(spacing: 4) {
+            DolbyDoubleDLogo()
+                .fill(gold)
+                .frame(width: 15, height: 7)
+            Text("ATMOS")
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .tracking(0.35)
+                .foregroundStyle(gold)
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: true)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(pillFill(tint: gold), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(pillStroke(tint: gold), lineWidth: 0.75))
+    }
+
+    private func pillFill(tint: Color?) -> Color {
+        if let tint {
+            return tint.opacity(colorScheme == .light ? 0.14 : 0.16)
+        }
+        return colorScheme == .light ? Color.black.opacity(0.055) : Color.white.opacity(0.08)
+    }
+
+    private func pillStroke(tint: Color?) -> Color {
+        if let tint {
+            return tint.opacity(colorScheme == .light ? 0.42 : 0.36)
+        }
+        return colorScheme == .light ? Color.black.opacity(0.11) : Color.white.opacity(0.16)
+    }
+
+    // MARK: - Transport Row
+
+    private var transportBar: some View {
+        HStack(spacing: 0) {
+            Button { playbackVM.toggleShuffle() } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(playbackVM.isShuffled ? accentColor : Color.primary.opacity(0.68))
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Shuffle")
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 18) {
+                Button { playbackVM.skipPrevious() } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.92))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(track == nil)
+                .help("Previous Track")
+
+                Button { playbackVM.togglePlayPause() } label: {
+                    ZStack {
+                        Circle()
+                            .fill(colorScheme == .light ? Color.primary : Color.white)
+                            .frame(width: 50, height: 50)
+                            .shadow(
+                                color: (colorScheme == .light ? Color.black : Color.white).opacity(0.24),
+                                radius: 14,
+                                y: 2
+                            )
+                        Image(systemName: playbackVM.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundStyle(colorScheme == .light ? Color.white : Color(red: 0.08, green: 0.06, blue: 0.14))
+                            .offset(x: playbackVM.isPlaying ? 0 : 1.5)
+                    }
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(track == nil)
+                .help(playbackVM.isPlaying ? "Pause" : "Play")
+
+                Button { playbackVM.skipNext() } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.92))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(track == nil)
+                .help("Next Track")
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 12) {
+                Button { playbackVM.cycleRepeatMode() } label: {
+                    Image(systemName: playbackVM.repeatMode == .one ? "repeat.1" : "repeat")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(playbackVM.repeatMode == .off ? Color.primary.opacity(0.68) : accentColor)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Repeat Mode")
+
+                Button {
+                    guard let track else { return }
+                    playbackVM.toggleFavorite(for: track)
+                } label: {
+                    let isFav = track?.isFavorite == true
+                    Image(systemName: isFav ? "heart.fill" : "heart")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(isFav ? accentColor : Color.primary.opacity(0.68))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(track == nil)
+                .help(track?.isFavorite == true ? "Remove Favorite" : "Favorite")
+            }
+        }
+    }
+
+    // MARK: - Right Pill Switcher
+
+    private var rightTabPill: some View {
+        HStack(spacing: 4) {
+            tabPillButton("Lyrics", tag: 0)
+            tabPillButton("Metadata", tag: 1)
+        }
+        .padding(3.5)
+        .background(
+            colorScheme == .light ? Color.black.opacity(0.06) : Color.white.opacity(0.07),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .stroke(
+                    colorScheme == .light ? Color.black.opacity(0.09) : Color.white.opacity(0.14),
+                    lineWidth: 0.75
+                )
+        )
+        .padding(.top, 10)
+    }
+
+    private func tabPillButton(_ title: String, tag: Int) -> some View {
+        let isSelected = selectedRightTab == tag
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                selectedRightTab = tag
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .medium, design: .rounded))
+                .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.70))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 5.5)
+                .background {
+                    if isSelected {
+                        Capsule()
+                            .fill(accentColor)
+                    }
+                }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .focusable(false)
     }
 
-    @ViewBuilder
-    private var audioSpecBadges: some View {
-        if let err = errorMessage {
-            HStack {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundColor(.primary)
-                Text(err)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color.red.opacity(0.85))
-            .clipShape(Capsule())
-        } else if sampleRate > 0 {
-            HStack(spacing: 8) {
-                if let track, MultichannelBadgeHelper.isMultichannel(track) {
-                    let ext = (track.filePath as NSString).pathExtension.uppercased()
-                    if !ext.isEmpty {
-                        specBadge(ext)
-                    }
-                    DolbyDoubleDLogo()
-                        .fill(Color.white.opacity(0.92))
-                        .frame(width: 24, height: 11)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.white.opacity(0.12)))
-                        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.7))
-                    if track.isAtmosJOC {
-                        specBadge("Atmos", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
-                    } else if let layout = MultichannelBadgeHelper.channelBadgeText(for: track),
-                              MultichannelBadgeHelper.codecBadgeText(for: track.codecName) == nil {
-                        specBadge(layout)
-                    }
-                } else {
-                    let ext = (track?.filePath as NSString?)?.pathExtension.uppercased() ?? ""
-                    if !ext.isEmpty {
-                        specBadge(ext)
-                    }
-                    specBadge("\(bitDepth)-bit")
-                    let kHz = sampleRate / 1000
-                    let rem = sampleRate % 1000
-                    let rateStr = rem == 0 ? "\(kHz)kHz" : "\(kHz).\(rem / 100)kHz"
-                    specBadge(rateStr)
-                    if bitDepth >= 24 {
-                        specBadge("Hi-Res", accent: Color(red: 0.9, green: 0.75, blue: 0.2))
-                    }
-                }
-            }
-        }
-    }
-
-    private func specBadge(_ text: String, accent: Color = .white) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold, design: .rounded))
-            .textCase(.uppercase)
-            .tracking(0.5)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: true)
-            .foregroundStyle(accent.opacity(0.9))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .stroke(accent.opacity(0.3), lineWidth: 1)
-            )
-    }
+    // MARK: - Context Menu & Helpers
 
     @ViewBuilder
     private var showInFinderMenuItems: some View {
@@ -259,52 +542,145 @@ struct FullScreenPlayerContent: View {
                 Label("Show in Finder", systemImage: "folder")
             }
         }
-    }
-
-    @ViewBuilder
-    private var lyricsPanel: some View {
-        LyricsOverlayView(database: database)
-            // It uses @EnvironmentObject var playbackVM internally
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-
-    @ViewBuilder
-    private var metadataGrid: some View {
-        if let t = track {
-            Divider().background(Color.primary.opacity(0.15)).padding(.bottom, 12)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("TRACK INFO")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.primary.opacity(0.35))
-                    .padding(.bottom, 4)
-
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
-                    metaItem("File", value: URL(fileURLWithPath: t.filePath).lastPathComponent)
-                    metaItem("Format", value: URL(fileURLWithPath: t.filePath).pathExtension.uppercased())
-                    metaItem("Sample Rate", value: {
-                        let kHz = t.sampleRate / 1000
-                        let rem = t.sampleRate % 1000
-                        return rem == 0 ? "\(kHz) kHz" : "\(kHz).\(rem / 100) kHz"
-                    }())
-                    metaItem("Bit Depth", value: "\(t.bitDepth)-bit")
-                    if let num = t.trackNumber { metaItem("Track #", value: "\(num)") }
-                }
+        if let artPath = track?.albumArtworkPath,
+           let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+            Button {
+                NSWorkspace.shared.open(cacheDir.appendingPathComponent(artPath))
+            } label: {
+                Label("Open Artwork", systemImage: "photo")
             }
         }
     }
 
-    private func metaItem(_ label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.primary.opacity(0.35))
-            Text(value)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.primary.opacity(0.75))
-                .lineLimit(1)
+    private func loadAlbumYear() {
+        guard let currentTrack = track, currentTrack.id > 0 else {
+            albumYear = nil
+            return
+        }
+        let trackId = currentTrack.id
+        let fetchedYear: Int? = (try? database.read { conn -> Int? in
+            try Int.fetchOne(
+                conn,
+                sql: """
+                    SELECT albums.year
+                    FROM tracks
+                    LEFT JOIN albums ON albums.id = tracks.albumId
+                    WHERE tracks.id = ?
+                    LIMIT 1
+                    """,
+                arguments: [trackId]
+            )
+        }) ?? nil
+        albumYear = fetchedYear
+    }
+
+    private func formatSampleRateShort(_ hz: Int) -> String {
+        let kHz = hz / 1000
+        let rem = hz % 1000
+        return rem == 0 ? "\(kHz) kHz" : "\(kHz).\(rem / 100) kHz"
+    }
+}
+
+// MARK: - Isolated Full-Screen Scrubber Control
+
+private struct FullScreenScrubberControl: View {
+    @ObservedObject var playbackVM: PlaybackViewModel
+    @ObservedObject var progressState: PlaybackProgressState
+    let accent: Color
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isDragging = false
+    @State private var dragFraction: Double = 0.0
+
+    private var displayedProgress: Double {
+        let raw = isDragging ? dragFraction : progressState.playbackProgress
+        return min(1.0, max(0.0, raw.isFinite ? raw : 0.0))
+    }
+
+    private var duration: Double {
+        if let dur = playbackVM.currentTrack?.duration, dur.isFinite, dur > 0 {
+            return dur
+        }
+        return 0
+    }
+
+    private var elapsedLabel: String {
+        if isDragging, duration > 0 {
+            return formatTime(duration * displayedProgress)
+        }
+        return progressState.currentTimeString
+    }
+
+    private var remainingLabel: String {
+        guard duration > 0 else { return "-0:00" }
+        let remaining = max(0, duration * (1.0 - displayedProgress))
+        return "-\(formatTime(remaining))"
+    }
+
+    var body: some View {
+        VStack(spacing: 7) {
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                let fillWidth = width * displayedProgress
+                let knobSize: CGFloat = isDragging ? 13 : 10.5
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(colorScheme == .light ? Color.black.opacity(0.12) : Color.white.opacity(0.16))
+                        .frame(height: 4)
+
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [accent.opacity(0.85), accent],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(0, fillWidth), height: 4)
+
+                    Circle()
+                        .fill(colorScheme == .light ? accent : Color.white)
+                        .frame(width: knobSize, height: knobSize)
+                        .shadow(color: Color.black.opacity(0.32), radius: 4, y: 1)
+                        .offset(x: min(max(0, fillWidth - knobSize / 2), width - knobSize))
+                }
+                .frame(height: 18)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard playbackVM.currentTrack != nil else { return }
+                            isDragging = true
+                            dragFraction = min(1.0, max(0.0, Double(value.location.x / width)))
+                        }
+                        .onEnded { value in
+                            guard playbackVM.currentTrack != nil else { return }
+                            let target = min(1.0, max(0.0, Double(value.location.x / width)))
+                            isDragging = false
+                            playbackVM.seek(to: target)
+                        }
+                )
+            }
+            .frame(height: 18)
+
+            HStack {
+                Text(elapsedLabel)
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(remainingLabel)
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
-
+    private func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
 }

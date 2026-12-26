@@ -49,6 +49,7 @@ final class LibraryViewModel: ObservableObject {
     @Published var isLoading: Bool          = true
     @Published var scanProgress: Double     = 0.0
     @Published var isScanning: Bool         = false
+    @Published var scanningFolderPath: String? = nil
     @Published var totalTrackCount: Int     = 0
     @Published var totalTrackDuration: Double = 0
     @Published var totalTrackSize: Int64    = 0
@@ -64,11 +65,24 @@ final class LibraryViewModel: ObservableObject {
     private var retryCountsByPath: [String: Int] = [:]
     private var unstableRetryTask: Task<Void, Never>?
     private var refreshArtistsTask: Task<Void, Never>?
+    private var refreshAlbumsTask: Task<Void, Never>?
     private var retainedExternalScopedURLs: [URL] = []
+
+    private static let albumSortOrderDefaultsKey = "albumSortOrder"
+    private static let albumSortAscendingDefaultsKey = "albumSortAscending"
+    private static let albumsOnlyFavoritesDefaultsKey = "albumsOnlyFavorites"
 
     init(db: DatabasePool) {
         self.db      = db
         self.scanner = LibraryScanner(db: db)
+        let savedSortRaw = UserDefaults.standard.string(forKey: Self.albumSortOrderDefaultsKey)
+        self.sortOrder = savedSortRaw.flatMap(AlbumSortOrder.init(rawValue:)) ?? .title
+        if UserDefaults.standard.object(forKey: Self.albumSortAscendingDefaultsKey) != nil {
+            self.albumSortAscending = UserDefaults.standard.bool(forKey: Self.albumSortAscendingDefaultsKey)
+        } else {
+            self.albumSortAscending = true
+        }
+        self.albumsOnlyFavorites = UserDefaults.standard.bool(forKey: Self.albumsOnlyFavoritesDefaultsKey)
         loadFoldersFromUserDefaults()
         loadAlbums()
         observeScanner()
@@ -167,45 +181,174 @@ final class LibraryViewModel: ObservableObject {
         }
     }
 
-    enum SortOrder: String, CaseIterable {
-        case alphaAsc = "Alphabetical A-Z"
-        case alphaDesc = "Alphabetical Z-A"
-        case artistsAsc = "Artists A-Z"
-        case artistsDesc = "Artists Z-A"
-        case recentlyPlayed = "Recently played"
-        case recentlyAdded = "Recently added"
-        case mostPlayed = "Most played"
+    enum AlbumSortOrder: String, CaseIterable {
+        case title = "Title"
+        case artist = "Artist"
+        case genre = "Genre"
+        case year = "Year"
+        case recentlyAdded = "Recently Added"
+        case mostListened = "Most Listened"
+
+        var sqlField: String {
+            switch self {
+            case .title: return "title"
+            case .artist: return "artist"
+            case .genre: return "genre"
+            case .year: return "year"
+            case .recentlyAdded: return "recentlyAdded"
+            case .mostListened: return "mostListened"
+            }
+        }
     }
-    @Published var sortOrder: SortOrder = .alphaAsc {
-        didSet { loadAlbums() }
+    typealias SortOrder = AlbumSortOrder
+
+    @Published var sortOrder: AlbumSortOrder = .title {
+        didSet {
+            guard oldValue != sortOrder else { return }
+            UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.albumSortOrderDefaultsKey)
+            refreshAlbums()
+        }
+    }
+    @Published var albumSortAscending: Bool = true {
+        didSet {
+            guard oldValue != albumSortAscending else { return }
+            UserDefaults.standard.set(albumSortAscending, forKey: Self.albumSortAscendingDefaultsKey)
+            refreshAlbums()
+        }
+    }
+    @Published var albumsOnlyFavorites: Bool = false {
+        didSet {
+            guard oldValue != albumsOnlyFavorites else { return }
+            UserDefaults.standard.set(albumsOnlyFavorites, forKey: Self.albumsOnlyFavoritesDefaultsKey)
+            refreshAlbums()
+        }
+    }
+
+    func refreshAlbums() {
+        refreshAlbumsTask?.cancel()
+        let currentSort = sortOrder
+        let ascending = albumSortAscending
+        let onlyFavorites = albumsOnlyFavorites
+        refreshAlbumsTask = Task { [weak self] in
+            guard let self else { return }
+            let db = self.db
+            let loaded = await Task.detached(priority: .userInitiated) {
+                (try? db.fetchAlbumViewModels(
+                    sortBy: currentSort.sqlField,
+                    ascending: ascending,
+                    onlyFavorites: onlyFavorites
+                )) ?? []
+            }.value
+            guard !Task.isCancelled else { return }
+            self.albums = loaded
+        }
+    }
+
+    @discardableResult
+    func toggleAlbumFavorite(_ album: AlbumViewModel) -> Bool {
+        guard let next = try? db.toggleAlbumFavorite(forAlbumId: album.id) else {
+            return album.isFavorite
+        }
+
+        let matches: (AlbumViewModel) -> Bool = {
+            $0.id == album.id || $0.title.caseInsensitiveCompare(album.title) == .orderedSame
+        }
+
+        if albumsOnlyFavorites && !next {
+            albums.removeAll(where: matches)
+        } else {
+            for idx in albums.indices where matches(albums[idx]) {
+                albums[idx].isFavorite = next
+            }
+        }
+        for idx in mostPlayedAlbums.indices where matches(mostPlayedAlbums[idx]) {
+            mostPlayedAlbums[idx].isFavorite = next
+        }
+        for idx in recentAlbums.indices where matches(recentAlbums[idx]) {
+            recentAlbums[idx].isFavorite = next
+        }
+
+        NotificationCenter.default.post(
+            name: .albumMetadataDidUpdate,
+            object: nil,
+            userInfo: ["albumId": album.id]
+        )
+        NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+        return next
+    }
+
+    func enrichAlbumMetadata(_ album: AlbumViewModel) async -> AlbumViewModel? {
+        guard let fetched = await ArtistMetadataService.shared.fetchAlbumDetails(
+            title: album.title,
+            artist: album.artistName ?? "",
+            year: album.year
+        ) else {
+            return nil
+        }
+
+        do {
+            try db.updateAlbumMetadata(
+                albumId: album.id,
+                releaseDate: fetched.releaseDate,
+                recordLabel: fetched.recordLabel,
+                summary: fetched.summary,
+                genre: fetched.genre
+            )
+        } catch {
+            return nil
+        }
+
+        let updated = (try? db.fetchAlbum(byId: album.id)) ?? {
+            var copy = album
+            copy.releaseDate = fetched.releaseDate ?? copy.releaseDate
+            copy.recordLabel = fetched.recordLabel ?? copy.recordLabel
+            copy.summary = fetched.summary ?? copy.summary
+            copy.genre = fetched.genre ?? copy.genre
+            copy.metadataUpdatedAt = Date().timeIntervalSince1970
+            return copy
+        }()
+
+        let matches: (AlbumViewModel) -> Bool = {
+            $0.id == album.id || $0.title.caseInsensitiveCompare(album.title) == .orderedSame
+        }
+        for idx in albums.indices where matches(albums[idx]) {
+            albums[idx] = updated
+        }
+        for idx in mostPlayedAlbums.indices where matches(mostPlayedAlbums[idx]) {
+            mostPlayedAlbums[idx].releaseDate = updated.releaseDate
+            mostPlayedAlbums[idx].recordLabel = updated.recordLabel
+            mostPlayedAlbums[idx].summary = updated.summary
+            mostPlayedAlbums[idx].genre = updated.genre
+            mostPlayedAlbums[idx].metadataUpdatedAt = updated.metadataUpdatedAt
+        }
+        for idx in recentAlbums.indices where matches(recentAlbums[idx]) {
+            recentAlbums[idx].releaseDate = updated.releaseDate
+            recentAlbums[idx].recordLabel = updated.recordLabel
+            recentAlbums[idx].summary = updated.summary
+            recentAlbums[idx].genre = updated.genre
+            recentAlbums[idx].metadataUpdatedAt = updated.metadataUpdatedAt
+        }
+
+        NotificationCenter.default.post(
+            name: .albumMetadataDidUpdate,
+            object: nil,
+            userInfo: ["albumId": album.id]
+        )
+        return updated
     }
 
     func loadAlbums() {
         Task {
             isLoading = true
             let currentSort = sortOrder
+            let ascending = albumSortAscending
+            let onlyFavorites = albumsOnlyFavorites
             let result = await Task.detached(priority: .userInitiated) { [db] () -> (albums: [AlbumViewModel], artists: [ArtistViewModel], quickPicks: [TrackViewModel], mostPlayedTracks: [TrackViewModel], mostPlayedAlbums: [AlbumViewModel], mostPlayedArtists: [ArtistViewModel], recentAlbums: [AlbumViewModel], recentArtists: [ArtistViewModel], totals: (count: Int, duration: Double, size: Int64)) in
-                var loaded: [AlbumViewModel] = []
-                switch currentSort {
-                case .mostPlayed:
-                    loaded = (try? db.fetchTracksForAlbumSortMostPlayed()) ?? []
-                default:
-                    loaded = (try? db.fetchAlbumViewModels()) ?? []
-                    switch currentSort {
-                    case .alphaAsc:
-                        loaded.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-                    case .alphaDesc:
-                        loaded.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedDescending }
-                    case .artistsAsc:
-                        loaded.sort { ($0.artistName ?? "").localizedCaseInsensitiveCompare($1.artistName ?? "") == .orderedAscending }
-                    case .artistsDesc:
-                        loaded.sort { ($0.artistName ?? "").localizedCaseInsensitiveCompare($1.artistName ?? "") == .orderedDescending }
-                    case .recentlyAdded:
-                        loaded.sort { $0.id > $1.id }
-                    case .recentlyPlayed, .mostPlayed:
-                        break
-                    }
-                }
+                let loaded = (try? db.fetchAlbumViewModels(
+                    sortBy: currentSort.sqlField,
+                    ascending: ascending,
+                    onlyFavorites: onlyFavorites
+                )) ?? []
                 
                 let artists = (try? db.fetchArtistsWithArtwork()) ?? []
                 let quickPicks = (try? db.fetchQuickPicks(limit: 15)) ?? []
@@ -349,8 +492,65 @@ final class LibraryViewModel: ObservableObject {
     }
     
     func startScan() {
-        guard !libraryFolders.isEmpty else { return }
+        guard !libraryFolders.isEmpty, !isScanning, !scanner.isScanning else { return }
+        scanningFolderPath = nil
         scanner.startScan(folders: libraryFolders)
+    }
+
+    func startScan(folder: URL) {
+        guard !isScanning, !scanner.isScanning else { return }
+        scanningFolderPath = folder.standardizedFileURL.path
+        scanner.startScan(folders: [folder])
+    }
+
+    func hasPreservedUserDataSnapshot() -> Bool {
+        db.hasPreservedUserDataSnapshot()
+    }
+
+    func clearDatabase(options: ClearDatabaseOptions) {
+        guard options.hasAnySelection else { return }
+        if options.clearLibraryIndex {
+            unstableRetryTask?.cancel()
+            pendingFSEventsPaths.removeAll()
+            needsFullRescan = false
+            retryCountsByPath.removeAll()
+            scanningFolderPath = nil
+        }
+
+        Task {
+            await scanner.clearDatabase(options: options)
+
+            await MainActor.run {
+                if options.clearLibraryIndex {
+                    cachedTracks = nil
+                    cachedTrackOffset = 0
+                    cachedHasMoreTracks = true
+                    cachedFolderPaths = nil
+                    albums.removeAll()
+                    artists.removeAll()
+                    quickPicks.removeAll()
+                    mostPlayedTracks.removeAll()
+                    mostPlayedAlbums.removeAll()
+                    mostPlayedArtists.removeAll()
+                    recentAlbums.removeAll()
+                    recentArtists.removeAll()
+                    totalTrackCount = 0
+                    totalTrackDuration = 0
+                    totalTrackSize = 0
+                } else {
+                    cachedTracks = nil
+                    loadAlbums()
+                }
+
+                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+                if options.clearArtistMetadata || options.clearArtistPhotoCache {
+                    NotificationCenter.default.post(name: .artistMetadataDidUpdate, object: nil)
+                }
+                if options.clearOnlineAlbumMetadata || options.clearFavorites || options.clearAlbumArtworkCache {
+                    NotificationCenter.default.post(name: .albumMetadataDidUpdate, object: nil)
+                }
+            }
+        }
     }
     
     func loadFoldersFromUserDefaults() {
@@ -545,6 +745,7 @@ final class LibraryViewModel: ObservableObject {
                 guard let self = self else { return }
                 self.isScanning = scanning
                 if !scanning {
+                    self.scanningFolderPath = nil
                     self.cachedTracks = nil
                     self.cachedTrackOffset = 0
                     self.cachedHasMoreTracks = true

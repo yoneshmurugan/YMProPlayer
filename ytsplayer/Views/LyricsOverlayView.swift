@@ -8,9 +8,15 @@ struct LyricsOverlayView: View {
     @State private var isLoading = false
     @State private var isEditingMetadata = false
     let database: DatabasePool
-    
+    var externalSelectedTab: Binding<Int>? = nil
+    var showEmbeddedPicker: Bool = true
+    var alignLeading: Bool = false
+
     // Editor State
-    @State private var selectedTab: Int = 0
+    @State private var internalSelectedTab: Int = 0
+    private var activeTab: Int {
+        externalSelectedTab?.wrappedValue ?? internalSelectedTab
+    }
     @State private var mdTitle: String = ""
     @State private var mdArtist: String = ""
     @State private var mdAlbum: String = ""
@@ -37,22 +43,26 @@ struct LyricsOverlayView: View {
     
     var body: some View {
         ZStack(alignment: .top) {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.clear)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
-                )
-            VStack {
-                Picker("", selection: $selectedTab) {
-                    Text("Lyrics").tag(0)
-                    Text("Metadata").tag(1)
+            if showEmbeddedPicker {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(Color.clear)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
+                    )
+            }
+            VStack(spacing: 0) {
+                if showEmbeddedPicker {
+                    Picker("", selection: externalSelectedTab ?? $internalSelectedTab) {
+                        Text("Lyrics").tag(0)
+                        Text("Metadata").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 250)
+                    .padding(.top, 40)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 250)
-                .padding(.top, 40)
-                
-                if selectedTab == 0 {
+
+                if activeTab == 0 {
                     lyricsContent
                 } else {
                     metadataContent
@@ -93,7 +103,8 @@ struct LyricsOverlayView: View {
                 SyncedLyricsScrollView(
                     progressState: playbackVM.progressState,
                     parsedLines: cachedParsedLyrics,
-                    duration: playbackVM.currentTrack?.duration ?? 0
+                    duration: playbackVM.currentTrack?.duration ?? 0,
+                    alignLeading: alignLeading
                 )
             }
         }
@@ -752,6 +763,8 @@ struct SyncedLyricsScrollView: View {
     let parsedLines: [LyricsOverlayView.LyricLine]
     let duration: Double
     var isCompact: Bool = false
+    var alignLeading: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
 
     private var isSynced: Bool {
         parsedLines.contains(where: { $0.time != nil })
@@ -776,7 +789,7 @@ struct SyncedLyricsScrollView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: !isCompact) {
-                VStack(alignment: isCompact ? .leading : .center, spacing: isCompact ? (isSynced ? 14 : 10) : 24) {
+                VStack(alignment: (isCompact || alignLeading) ? .leading : .center, spacing: isCompact ? (isSynced ? 14 : 10) : (alignLeading ? 18 : 24)) {
                     let activeIndex = currentLineIndex
                     ForEach(Array(parsedLines.enumerated()), id: \.element.id) { index, line in
                         let isCurrent = isSynced && index == activeIndex
@@ -799,10 +812,33 @@ struct SyncedLyricsScrollView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .animation(.easeOut(duration: 0.2), value: isCurrent)
                                 .id(index)
+                        } else if alignLeading {
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(
+                                    size: isSynced ? (isCurrent ? 28 : 20) : 19,
+                                    weight: isSynced ? (isCurrent ? .bold : .medium) : .medium,
+                                    design: .rounded
+                                ))
+                                .foregroundStyle(
+                                    isSynced
+                                        ? (isCurrent
+                                            ? (colorScheme == .light ? Color.primary : Color.white)
+                                            : Color.primary.opacity(isPast ? 0.30 : 0.56))
+                                        : Color.primary.opacity(0.88)
+                                )
+                                .shadow(
+                                    color: (isCurrent && colorScheme == .dark) ? Color.white.opacity(0.32) : .clear,
+                                    radius: isCurrent ? 12 : 0
+                                )
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .animation(.spring(response: 0.32, dampingFraction: 0.78), value: isCurrent)
+                                .id(index)
                         } else {
                             Text(line.text)
                                 .font(.system(size: isCurrent ? 36 : 28, weight: isCurrent ? .bold : .semibold))
-                                .foregroundColor(isCurrent ? .white : .primary.opacity(isPast ? 0.3 : 0.6))
+                                .foregroundColor(isCurrent ? (colorScheme == .light ? .primary : .white) : .primary.opacity(isPast ? 0.3 : 0.6))
                                 .multilineTextAlignment(.center)
                                 .scaleEffect(isCurrent ? 1.05 : 1.0)
                                 .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isCurrent)
@@ -810,14 +846,14 @@ struct SyncedLyricsScrollView: View {
                         }
                     }
                 }
-                .padding(.vertical, isCompact ? (isSynced ? 110 : 12) : 300)
-                .padding(.horizontal, isCompact ? 6 : 40)
-                .frame(maxWidth: .infinity, alignment: isCompact ? .leading : .center)
+                .padding(.vertical, isCompact ? (isSynced ? 110 : 12) : (alignLeading ? 150 : 300))
+                .padding(.horizontal, isCompact ? 6 : (alignLeading ? 8 : 40))
+                .frame(maxWidth: .infinity, alignment: (isCompact || alignLeading) ? .leading : .center)
             }
             .onChange(of: currentLineIndex) { _, newIndex in
                 if let index = newIndex {
                     withAnimation(.easeInOut(duration: isCompact ? 0.4 : 0.5)) {
-                        proxy.scrollTo(index, anchor: isCompact ? UnitPoint(x: 0.5, y: 0.35) : .center)
+                        proxy.scrollTo(index, anchor: isCompact ? UnitPoint(x: 0.5, y: 0.35) : (alignLeading ? UnitPoint(x: 0.5, y: 0.44) : .center))
                     }
                 }
             }

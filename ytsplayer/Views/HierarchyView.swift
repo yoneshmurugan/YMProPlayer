@@ -26,16 +26,20 @@ struct HierarchyView: View {
     @State private var selectedItemIds: Set<String> = []
     @State private var folderLoadTask: Task<Void, Never>? = nil
     @State private var showFolderPicker = false
+    @State private var columnLevels: [[HierarchyItem]] = []
+    @State private var columnSelectedItem: [HierarchyItem] = []
+    @State private var previewItem: HierarchyItem? = nil
     
     @AppStorage("isHierarchyGridView") private var isGridView = true
     
-    private let gridColumns = [GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 20)]
+    private let gridColumns = [GridItem(.adaptive(minimum: 185, maximum: 235), spacing: 18)]
     
     var body: some View {
+        let segments = breadcrumbSegments
         VStack(spacing: 0) {
             // Header
-            HStack {
-                // Breadcrumbs / Back button
+            HStack(spacing: 10) {
+                // Back button + Full clickable breadcrumb path
                 HStack(spacing: 6) {
                     if !history.isEmpty {
                         Button(action: goBack) {
@@ -47,33 +51,67 @@ struct HierarchyView: View {
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.trailing, 4)
+                        .padding(.trailing, 2)
                     }
-                    
-                    Button(action: {
-                        history.removeAll()
-                        currentPath = nil
-                        scanCurrentFolder()
-                    }) {
-                        Text("Hierarchy")
-                            .font(.system(size: 15, weight: currentPath == nil ? .bold : .regular))
-                            .foregroundStyle(currentPath == nil ? .white : .primary.opacity(0.5))
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            Button(action: {
+                                navigateToBreadcrumb(nil)
+                            }) {
+                                Text("Hierarchy")
+                                    .font(.system(size: 15, weight: currentPath == nil ? .bold : .regular))
+                                    .foregroundStyle(currentPath == nil ? Color.primary : Color.primary.opacity(0.55))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.plain)
+
+                            ForEach(Array(segments.enumerated()), id: \.offset) { idx, segmentURL in
+                                let isLast = idx == segments.count - 1
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.primary.opacity(0.32))
+
+                                Button(action: {
+                                    guard !isLast else { return }
+                                    navigateToBreadcrumb(segmentURL)
+                                }) {
+                                    Text(segmentURL.lastPathComponent)
+                                        .font(.system(size: 15, weight: isLast ? .bold : .regular))
+                                        .foregroundStyle(isLast ? Color.primary : Color.primary.opacity(0.6))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isLast)
+                                .help(segmentURL.path)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let current = currentPath {
+                    Button {
+                        shuffleFolder(current, libraryVM: libraryVM, playbackVM: playbackVM)
+                    } label: {
+                        Label("Shuffle", systemImage: "shuffle")
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
+                            .foregroundStyle(.primary.opacity(0.9))
                     }
                     .buttonStyle(.plain)
-                    
-                    if let current = currentPath {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.3))
-                        Text(current.lastPathComponent)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
+                    .help("Shuffle all tracks in \(current.lastPathComponent)")
                 }
-                
-                Spacer()
-                
+
                 if let onSearchTapped = onSearchTapped {
                     Button(action: onSearchTapped) {
                         Image(systemName: "magnifyingglass")
@@ -82,7 +120,7 @@ struct HierarchyView: View {
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
-                    .padding(.trailing, 12)
+                    .padding(.horizontal, 2)
                 }
 
                 Button(action: { showFolderPicker = true }) {
@@ -97,7 +135,6 @@ struct HierarchyView: View {
                 .focusable(false)
                 .help("Add Folder…")
                 .accessibilityLabel("Add Folder…")
-                .padding(.trailing, 8)
                 
                 // View Toggles (Grid / List)
                 HStack(spacing: 0) {
@@ -173,9 +210,9 @@ struct HierarchyView: View {
                     .background(Color.purple.opacity(0.1))
                 }
                 
-                ScrollView {
-                    if isGridView {
-                        LazyVGrid(columns: gridColumns, spacing: 24) {
+                if isGridView {
+                    ScrollView {
+                        LazyVGrid(columns: gridColumns, spacing: 22) {
                             ForEach(items) { item in
                                 HierarchyGridItem(
                                     item: item,
@@ -199,32 +236,9 @@ struct HierarchyView: View {
                             }
                         }
                         .padding(24)
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(items) { item in
-                                HierarchyListItem(
-                                    item: item,
-                                    isSelected: selectedItemIds.contains(item.id),
-                                    selectedItemIds: selectedItemIds,
-                                    allItems: items,
-                                    libraryVM: libraryVM,
-                                    playbackVM: playbackVM,
-                                    onToggleSelection: {
-                                        if selectedItemIds.contains(item.id) {
-                                            selectedItemIds.remove(item.id)
-                                        } else {
-                                            selectedItemIds.insert(item.id)
-                                        }
-                                    }
-                                )
-                                .equatable()
-                                .onTapGesture {
-                                    handleTap(on: item)
-                                }
-                            }
-                        }
-                        .padding(.vertical, 12)
                     }
+                } else {
+                    finderColumnsView
                 }
             }
         }
@@ -258,6 +272,61 @@ struct HierarchyView: View {
     }
     
     // MARK: - Navigation
+
+    private var breadcrumbSegments: [URL] {
+        guard let currentPath else { return [] }
+        let current = currentPath.standardizedFileURL
+        let currentComponents = current.pathComponents
+
+        let matchingRoot = libraryVM.libraryFolders
+            .map(\.standardizedFileURL)
+            .filter { root in
+                let rootComponents = root.pathComponents
+                return currentComponents.count >= rootComponents.count &&
+                    Array(currentComponents.prefix(rootComponents.count)) == rootComponents
+            }
+            .max { $0.pathComponents.count < $1.pathComponents.count }
+
+        if let root = matchingRoot {
+            var segments: [URL] = [root]
+            var cursor = root
+            for component in currentComponents.dropFirst(root.pathComponents.count) {
+                cursor = cursor.appendingPathComponent(component)
+                segments.append(cursor)
+            }
+            return segments
+        }
+
+        // Fallback for folders outside configured library roots: history + currentPath.
+        var fallback: [URL] = []
+        var seenPaths = Set<String>()
+        for url in history.compactMap({ $0?.standardizedFileURL }) + [current] {
+            if seenPaths.insert(url.path).inserted {
+                fallback.append(url)
+            }
+        }
+        return fallback
+    }
+
+    private func navigateToBreadcrumb(_ targetURL: URL?) {
+        selectedItemIds.removeAll()
+        guard let targetURL else {
+            history.removeAll()
+            currentPath = nil
+            scanCurrentFolder()
+            return
+        }
+
+        let targetStandardized = targetURL.standardizedFileURL
+        let segments = breadcrumbSegments
+        if let idx = segments.firstIndex(where: { $0.standardizedFileURL.path == targetStandardized.path }) {
+            history = [nil] + segments.prefix(idx).map { Optional($0) }
+        } else {
+            history = [nil]
+        }
+        currentPath = targetStandardized
+        scanCurrentFolder()
+    }
     
     private func handleTap(on item: HierarchyItem) {
         if !selectedItemIds.isEmpty {
@@ -287,9 +356,9 @@ struct HierarchyView: View {
     private func scanCurrentFolder(showSpinner: Bool = true) {
         folderLoadTask?.cancel()
         guard let url = currentPath else {
-            // Root level: show all configured library folders
+            // Root level: show all configured library folders (resolving a song cover inside each)
             isScanning = false
-            items = libraryVM.libraryFolders.map { folderURL in
+            let initialRootItems = libraryVM.libraryFolders.map { folderURL in
                 HierarchyItem(
                     id: folderURL.path,
                     url: folderURL,
@@ -298,6 +367,42 @@ struct HierarchyView: View {
                     artworkPath: nil,
                     trackId: nil
                 )
+            }
+            items = initialRootItems
+            if columnLevels.isEmpty {
+                columnLevels = [initialRootItems]
+            } else {
+                columnLevels[0] = initialRootItems
+            }
+            folderLoadTask = Task.detached(priority: .userInitiated) {
+                var enriched = initialRootItems
+                for idx in enriched.indices {
+                    if Task.isCancelled { return }
+                    let path = enriched[idx].url.path
+                    if let firstTrack = await libraryVM.fetchFirstTrackInFolder(path: path),
+                       let art = firstTrack.albumArtworkPath {
+                        let old = enriched[idx]
+                        enriched[idx] = HierarchyItem(
+                            id: old.id,
+                            url: old.url,
+                            name: old.name,
+                            isDirectory: true,
+                            artworkPath: art,
+                            trackId: firstTrack.id,
+                            track: firstTrack
+                        )
+                    }
+                }
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    guard !Task.isCancelled, self.currentPath == nil else { return }
+                    self.items = enriched
+                    if self.columnLevels.isEmpty {
+                        self.columnLevels = [enriched]
+                    } else {
+                        self.columnLevels[0] = enriched
+                    }
+                }
             }
             return
         }
@@ -372,6 +477,216 @@ struct HierarchyView: View {
         }
     }
     
+    // MARK: - Finder-Style Column Browser (List View)
+
+    private var finderColumnsView: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            HStack(spacing: 0) {
+                let effectiveLevels = columnLevels.isEmpty ? [items] : columnLevels
+                ForEach(Array(effectiveLevels.enumerated()), id: \.offset) { colIndex, colItems in
+                    ScrollView(.vertical) {
+                        LazyVStack(spacing: 2) {
+                            ForEach(colItems) { item in
+                                let isColSelected = columnSelectedItem.indices.contains(colIndex) && columnSelectedItem[colIndex].id == item.id
+                                HierarchyListItem(
+                                    item: item,
+                                    isSelected: isColSelected || selectedItemIds.contains(item.id),
+                                    selectedItemIds: selectedItemIds,
+                                    allItems: colItems,
+                                    libraryVM: libraryVM,
+                                    playbackVM: playbackVM,
+                                    onToggleSelection: {
+                                        if selectedItemIds.contains(item.id) {
+                                            selectedItemIds.remove(item.id)
+                                        } else {
+                                            selectedItemIds.insert(item.id)
+                                        }
+                                    }
+                                )
+                                .equatable()
+                                .onTapGesture {
+                                    handleColumnSelect(item, atColumn: colIndex)
+                                }
+                                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                                    if !item.isDirectory {
+                                        playTrack(at: item.url)
+                                    }
+                                })
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .frame(width: 260)
+                    .frame(maxHeight: .infinity)
+
+                    Divider()
+                        .background(Color.primary.opacity(0.10))
+                }
+
+                if let preview = previewItem, !preview.isDirectory {
+                    finderPreviewColumn(for: preview)
+                        .frame(width: 270)
+                        .frame(maxHeight: .infinity)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .leading)
+        }
+    }
+
+    private func handleColumnSelect(_ item: HierarchyItem, atColumn colIndex: Int) {
+        if columnSelectedItem.count > colIndex {
+            columnSelectedItem = Array(columnSelectedItem.prefix(colIndex))
+        }
+        columnSelectedItem.append(item)
+        if columnLevels.count > colIndex + 1 {
+            columnLevels = Array(columnLevels.prefix(colIndex + 1))
+        }
+        if item.isDirectory {
+            previewItem = nil
+            Task.detached(priority: .userInitiated) {
+                let children = await self.loadDirectoryItems(at: item.url)
+                await MainActor.run {
+                    if self.columnSelectedItem.indices.contains(colIndex),
+                       self.columnSelectedItem[colIndex].id == item.id {
+                        if self.columnLevels.count > colIndex + 1 {
+                            self.columnLevels[colIndex + 1] = children
+                        } else {
+                            self.columnLevels.append(children)
+                        }
+                    }
+                }
+            }
+        } else {
+            previewItem = item
+        }
+    }
+
+    private func loadDirectoryItems(at url: URL) async -> [HierarchyItem] {
+        var newItems: [HierarchyItem] = []
+        let fm = FileManager.default
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+        }
+        if let urls = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for fileURL in urls {
+                let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                if isDir || supportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) {
+                    var artworkPath: String? = nil
+                    var trackId: Int64? = nil
+                    var resolvedTrack: TrackViewModel? = nil
+                    if isDir {
+                        if let track = await libraryVM.fetchFirstTrackInFolder(path: fileURL.path) {
+                            artworkPath = track.albumArtworkPath
+                        }
+                    } else if let track = await libraryVM.fetchTrack(byPath: fileURL.path) {
+                        artworkPath = track.albumArtworkPath
+                        trackId = track.id
+                        resolvedTrack = track
+                    }
+                    newItems.append(HierarchyItem(
+                        id: fileURL.path,
+                        url: fileURL,
+                        name: isDir ? fileURL.lastPathComponent : fileURL.deletingPathExtension().lastPathComponent,
+                        isDirectory: isDir,
+                        artworkPath: artworkPath,
+                        trackId: trackId,
+                        track: resolvedTrack
+                    ))
+                }
+            }
+        }
+        newItems.sort { a, b in
+            if a.isDirectory == b.isDirectory {
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+            return a.isDirectory && !b.isDirectory
+        }
+        return newItems
+    }
+
+    private func finderPreviewColumn(for item: HierarchyItem) -> some View {
+        VStack(spacing: 14) {
+            Group {
+                if let path = item.artworkPath,
+                   let cacheDir = ImageDownsampler.artworkCacheDirectory() {
+                    CachedAsyncImage(url: cacheDir.appendingPathComponent(path)) {
+                        RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.08))
+                            .overlay(Image(systemName: "music.note").font(.system(size: 38)).foregroundStyle(.secondary))
+                    }
+                    .scaledToFill()
+                } else {
+                    RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.08))
+                        .overlay(Image(systemName: "music.note").font(.system(size: 38)).foregroundStyle(.secondary))
+                }
+            }
+            .frame(width: 170, height: 170)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+
+            VStack(spacing: 4) {
+                Text(item.track?.title ?? item.name)
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                if let artist = item.track?.artistName, !artist.isEmpty {
+                    Text(artist)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let album = item.track?.albumTitle, !album.isEmpty {
+                    Text(album)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                        .lineLimit(1)
+                }
+            }
+
+            if let track = item.track {
+                HStack(spacing: 6) {
+                    Text(URL(fileURLWithPath: track.filePath).pathExtension.uppercased())
+                    if track.sampleRate > 0 {
+                        Text("·")
+                        Text(String(format: "%.1f kHz", Double(track.sampleRate) / 1000.0))
+                    }
+                    if track.bitDepth > 0 {
+                        Text("·")
+                        Text("\(track.bitDepth)-bit")
+                    }
+                }
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    playTrack(at: item.url)
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.accentColor)
+
+                Button {
+                    PlaybackViewModel.showInFinder(path: item.url.path)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(6)
+                }
+                .buttonStyle(.bordered)
+                .help("Show in Finder")
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+    }
+
     private func playTrack(at url: URL) {
         if let track = libraryVM.fetchTrack(byPath: url.path) {
             let trackItems = items.filter { !$0.isDirectory && $0.trackId != nil }
@@ -634,6 +949,20 @@ private struct HierarchyItemContextMenuModifier: ViewModifier {
 }
 
 @MainActor
+private func shuffleFolder(
+    _ folderURL: URL,
+    libraryVM: LibraryViewModel,
+    playbackVM: PlaybackViewModel
+) {
+    Task { @MainActor in
+        let tracks = await libraryVM.collectTracksForFolderAction(folderURL: folderURL)
+        if !tracks.isEmpty {
+            playbackVM.playShuffled(tracks: tracks)
+        }
+    }
+}
+
+@MainActor
 private func hierarchyActiveTrackIds(
     item: HierarchyItem,
     selectedItemIds: Set<String>,
@@ -692,7 +1021,9 @@ struct HierarchyGridItem: View, Equatable {
                     fallbackIcon
                 }
             }
-            .frame(width: 140, height: 140)
+            .frame(maxWidth: .infinity)
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: 210)
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .shadow(color: .black.opacity(0.2), radius: 8, y: 4)
             .scaleEffect(isHovered ? 1.02 : 1.0)
@@ -701,6 +1032,24 @@ struct HierarchyGridItem: View, Equatable {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
             )
+            .overlay(alignment: .bottomTrailing) {
+                if item.isDirectory && isHovered {
+                    Button {
+                        shuffleFolder(item.url, libraryVM: libraryVM, playbackVM: playbackVM)
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Color.black.opacity(0.62)))
+                            .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                    .help("Shuffle \(item.name)")
+                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                }
+            }
             
             Text(item.name)
                 .font(.system(size: 13, weight: .medium))
@@ -792,14 +1141,33 @@ struct HierarchyListItem: View, Equatable {
             Spacer()
             
             if item.isDirectory {
+                Button {
+                    shuffleFolder(item.url, libraryVM: libraryVM, playbackVM: playbackVM)
+                } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(isHovered ? 0.92 : 0.45))
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(isHovered ? Color.primary.opacity(0.10) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Shuffle \(item.name)")
+
                 Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(.primary.opacity(0.2))
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 8)
-        .background(isHovered || isSelected ? Color.primary.opacity(isSelected ? 0.15 : 0.05) : Color.clear)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.28) : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
+        )
+        .padding(.horizontal, 6)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .modifier(

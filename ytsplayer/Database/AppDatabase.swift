@@ -31,6 +31,12 @@ struct AlbumRecord: Codable, FetchableRecord, PersistableRecord {
     var albumArtist: String?
     var year: Int?
     var artworkCachePath: String?   // Relative to ~/Library/Application Support/ytsplayer/artwork/
+    var isFavorite: Bool = false
+    var genre: String? = nil
+    var releaseDate: String? = nil
+    var recordLabel: String? = nil
+    var summary: String? = nil
+    var metadataUpdatedAt: Double? = nil
 }
 
 struct TrackRecord: Codable, FetchableRecord, PersistableRecord {
@@ -98,6 +104,8 @@ struct TrackViewModel: Identifiable, Equatable {
     // Computed properties for Table sorting (Optionals are not Comparable in Swift)
     var sortArtist: String { artistName ?? "" }
     var sortAlbum: String { albumTitle ?? "" }
+    var sortGenre: String { genre ?? "" }
+    var sortFavorite: Int { isFavorite ? 1 : 0 }
     var sortDiscNumber: Int { discNumber ?? 0 }
     var sortTrackNumber: Int { trackNumber ?? 0 }
     var sortBitrate: Int { bitrate ?? 0 }
@@ -114,6 +122,12 @@ struct AlbumViewModel: Identifiable, Equatable {
     let trackCount: Int
     let isHiRes: Bool
     var hasDolby: Bool = false
+    var isFavorite: Bool = false
+    var genre: String? = nil
+    var releaseDate: String? = nil
+    var recordLabel: String? = nil
+    var summary: String? = nil
+    var metadataUpdatedAt: Double? = nil
 }
 
 struct ArtistViewModel: Identifiable, Equatable, Sendable {
@@ -317,6 +331,110 @@ struct SmartPlaylistDefinition: Codable, Equatable, Hashable {
         self.sortBy = try container.decodeIfPresent(SmartSortField.self, forKey: .sortBy) ?? .title
         self.sortAscending = try container.decodeIfPresent(Bool.self, forKey: .sortAscending) ?? true
         self.limit = try container.decodeIfPresent(Int.self, forKey: .limit)
+    }
+}
+
+// MARK: - Granular Database Reset Options
+
+struct ClearDatabaseOptions: Equatable, Sendable {
+    // Library Index
+    var clearLibraryIndex: Bool = false
+
+    // User Data (preserved by default for diagnostics)
+    var clearPlayCounts: Bool = false
+    var clearFavorites: Bool = false
+    var clearManualPlaylists: Bool = false
+    var clearSmartPlaylists: Bool = false
+    var clearOnlineAlbumMetadata: Bool = false
+    var clearArtistMetadata: Bool = false
+
+    // Media Caches
+    var clearAlbumArtworkCache: Bool = false
+    var clearArtistPhotoCache: Bool = false
+    var clearCachedLyrics: Bool = false
+
+    // Preferences
+    var resetAudioAndSpatialPrefs: Bool = false
+    var resetEQAndOutputLockPrefs: Bool = false
+
+    var hasAnySelection: Bool {
+        clearLibraryIndex
+            || clearPlayCounts
+            || clearFavorites
+            || clearManualPlaylists
+            || clearSmartPlaylists
+            || clearOnlineAlbumMetadata
+            || clearArtistMetadata
+            || clearAlbumArtworkCache
+            || clearArtistPhotoCache
+            || clearCachedLyrics
+            || resetAudioAndSpatialPrefs
+            || resetEQAndOutputLockPrefs
+    }
+
+    static let diagnosticsPreserveUserData = ClearDatabaseOptions(
+        clearOnlineAlbumMetadata: true,
+        clearArtistMetadata: true,
+        clearAlbumArtworkCache: true,
+        clearArtistPhotoCache: true,
+        clearCachedLyrics: true
+    )
+
+    static let artworkCacheOnly = ClearDatabaseOptions(
+        clearAlbumArtworkCache: true,
+        clearArtistPhotoCache: true
+    )
+
+    static let statsOnly = ClearDatabaseOptions(
+        clearPlayCounts: true
+    )
+
+    static let fullWipe = ClearDatabaseOptions(
+        clearLibraryIndex: true,
+        clearPlayCounts: true,
+        clearFavorites: true,
+        clearManualPlaylists: true,
+        clearSmartPlaylists: true,
+        clearOnlineAlbumMetadata: true,
+        clearArtistMetadata: true,
+        clearAlbumArtworkCache: true,
+        clearArtistPhotoCache: true,
+        clearCachedLyrics: true,
+        resetAudioAndSpatialPrefs: true,
+        resetEQAndOutputLockPrefs: true
+    )
+}
+
+private struct PreservedUserDataSnapshot: Codable {
+    struct TrackState: Codable {
+        var filePath: String
+        var playCount: Int
+        var lastPlayedAt: Double?
+        var isFavorite: Bool
+    }
+
+    struct ManualPlaylistSnapshot: Codable {
+        var name: String
+        var createdAt: Date
+        var trackFilePaths: [String]
+    }
+
+    struct SmartPlaylistSnapshot: Codable {
+        var name: String
+        var createdAt: Date
+        var smartRulesJSON: String
+    }
+
+    var trackStates: [TrackState] = []
+    var favoriteAlbumTitles: [String] = []
+    var manualPlaylists: [ManualPlaylistSnapshot] = []
+    var smartPlaylists: [SmartPlaylistSnapshot] = []
+
+    var isEmpty: Bool {
+        trackStates.isEmpty
+            && favoriteAlbumTitles.isEmpty
+            && manualPlaylists.isEmpty
+            && smartPlaylists.isEmpty
     }
 }
 
@@ -573,6 +691,17 @@ enum AppDatabase {
             }
         }
 
+        m.registerMigration("v12_album_favorites_and_metadata") { db in
+            try db.alter(table: "albums") { t in
+                t.add(column: "isFavorite", .boolean).notNull().defaults(to: false)
+                t.add(column: "genre", .text)
+                t.add(column: "releaseDate", .text)
+                t.add(column: "recordLabel", .text)
+                t.add(column: "summary", .text)
+                t.add(column: "metadataUpdatedAt", .double)
+            }
+        }
+
 
         return m
     }
@@ -676,11 +805,35 @@ extension DatabasePool {
         }
     }
 
+    private static func albumOrderBySQL(sortBy: String?, ascending: Bool) -> String {
+        let dir = ascending ? "ASC" : "DESC"
+        let artistExpr = "COALESCE(NULLIF(MAX(albums.albumArtist), ''), MAX(artists.name))"
+        let genreExpr = "COALESCE(NULLIF(MAX(albums.genre), ''), MAX(NULLIF(tracks.genre, '')))"
+        let yearExpr = "MAX(albums.year)"
+        switch sortBy {
+        case "artist":
+            return "\(artistExpr) COLLATE NOCASE \(dir), albums.title COLLATE NOCASE ASC"
+        case "genre":
+            return "CASE WHEN COALESCE(\(genreExpr), '') = '' THEN 1 ELSE 0 END ASC, \(genreExpr) COLLATE NOCASE \(dir), albums.title COLLATE NOCASE ASC"
+        case "year":
+            return "CASE WHEN \(yearExpr) IS NULL OR \(yearExpr) = 0 THEN 1 ELSE 0 END ASC, \(yearExpr) \(dir), albums.title COLLATE NOCASE ASC"
+        case "recentlyAdded":
+            return "MAX(albums.id) \(dir), albums.title COLLATE NOCASE ASC"
+        case "mostListened":
+            return "COALESCE(SUM(tracks.playCount), 0) \(dir), albums.title COLLATE NOCASE ASC"
+        case "title", nil:
+            return "albums.title COLLATE NOCASE \(dir), \(yearExpr) \(dir)"
+        default:
+            return "albums.title COLLATE NOCASE \(dir), \(yearExpr) \(dir)"
+        }
+    }
+
     private static func groupedAlbumQuerySQL(
         joinType: String = "INNER JOIN",
         whereClause: String? = nil,
         requireTracks: Bool = true,
-        orderBy: String = "albums.title COLLATE NOCASE, year",
+        onlyFavorites: Bool = false,
+        orderBy: String = "albums.title COLLATE NOCASE, MAX(albums.year)",
         limitClause: String? = nil
     ) -> String {
         var sql = """
@@ -689,7 +842,14 @@ extension DatabasePool {
                    MAX(albums.year) AS year, MAX(albums.artworkCachePath) AS artworkCachePath,
                    COUNT(tracks.id) AS trackCount,
                    MAX(tracks.bitDepth) AS maxBitDepth,
-                   MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
+                   MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby,
+                   COALESCE(SUM(tracks.playCount), 0) AS totalPlays,
+                   MAX(COALESCE(albums.isFavorite, 0)) AS isFavorite,
+                   COALESCE(NULLIF(MAX(albums.genre), ''), MAX(NULLIF(tracks.genre, ''))) AS resolvedGenre,
+                   MAX(NULLIF(albums.releaseDate, '')) AS releaseDate,
+                   MAX(NULLIF(albums.recordLabel, '')) AS recordLabel,
+                   MAX(NULLIF(albums.summary, '')) AS summary,
+                   MAX(albums.metadataUpdatedAt) AS metadataUpdatedAt
             FROM albums
             \(joinType) tracks ON tracks.albumId = albums.id
             LEFT JOIN artists ON artists.id = albums.artistId
@@ -698,8 +858,15 @@ extension DatabasePool {
             sql += "\nWHERE \(whereClause)"
         }
         sql += "\nGROUP BY albums.title COLLATE NOCASE"
+        var havingClauses: [String] = []
         if requireTracks {
-            sql += "\nHAVING COUNT(tracks.id) > 0"
+            havingClauses.append("COUNT(tracks.id) > 0")
+        }
+        if onlyFavorites {
+            havingClauses.append("MAX(COALESCE(albums.isFavorite, 0)) = 1")
+        }
+        if !havingClauses.isEmpty {
+            sql += "\nHAVING " + havingClauses.joined(separator: " AND ")
         }
         sql += "\nORDER BY \(orderBy)"
         if let limitClause {
@@ -711,15 +878,22 @@ extension DatabasePool {
     private func mapAlbumRow(_ r: Row) -> AlbumViewModel {
         let maxBitDepth: Int = r["maxBitDepth"] ?? 0
         let hasDolbyInt: Int = r["hasDolby"] ?? 0
+        let isFavoriteBool: Bool = (r["isFavorite"] as Bool?) ?? ((r["isFavorite"] as Int? ?? 0) != 0)
         return AlbumViewModel(
-            id:               r["id"],
-            title:            r["title"],
-            artistName:       r["artistName"],
-            year:             r["year"],
-            artworkCachePath: r["artworkCachePath"],
-            trackCount:       r["trackCount"] ?? 0,
-            isHiRes:          maxBitDepth >= 24,
-            hasDolby:         hasDolbyInt > 0
+            id:                r["id"],
+            title:             r["title"],
+            artistName:        r["artistName"],
+            year:              r["year"],
+            artworkCachePath:  r["artworkCachePath"],
+            trackCount:        r["trackCount"] ?? 0,
+            isHiRes:           maxBitDepth >= 24,
+            hasDolby:          hasDolbyInt > 0,
+            isFavorite:        isFavoriteBool,
+            genre:             r["resolvedGenre"] ?? r["genre"],
+            releaseDate:       r["releaseDate"],
+            recordLabel:       r["recordLabel"],
+            summary:           r["summary"],
+            metadataUpdatedAt: r["metadataUpdatedAt"]
         )
     }
 
@@ -738,23 +912,246 @@ extension DatabasePool {
     }
 
     // Fetch all albums with their artist names and track counts
-    func fetchAlbumViewModels() throws -> [AlbumViewModel] {
+    func fetchAlbumViewModels(
+        sortBy: String? = nil,
+        ascending: Bool = true,
+        onlyFavorites: Bool = false
+    ) throws -> [AlbumViewModel] {
         try read { db in
-            let rows = try Row.fetchAll(db, sql: Self.groupedAlbumQuerySQL())
+            let orderBy = Self.albumOrderBySQL(sortBy: sortBy, ascending: ascending)
+            let rows = try Row.fetchAll(
+                db,
+                sql: Self.groupedAlbumQuerySQL(onlyFavorites: onlyFavorites, orderBy: orderBy)
+            )
             return rows.map(mapAlbumRow)
         }
     }
 
-    func fetchAlbumViewModelsPage(limit: Int, offset: Int) throws -> [AlbumViewModel] {
+    func fetchAlbumViewModelsPage(
+        limit: Int,
+        offset: Int,
+        sortBy: String? = nil,
+        ascending: Bool = true,
+        onlyFavorites: Bool = false
+    ) throws -> [AlbumViewModel] {
         guard limit > 0 else { return [] }
         let safeOffset = max(0, offset)
         return try read { db in
+            let orderBy = Self.albumOrderBySQL(sortBy: sortBy, ascending: ascending)
             let rows = try Row.fetchAll(
                 db,
-                sql: Self.groupedAlbumQuerySQL(limitClause: "LIMIT ? OFFSET ?"),
+                sql: Self.groupedAlbumQuerySQL(
+                    onlyFavorites: onlyFavorites,
+                    orderBy: orderBy,
+                    limitClause: "LIMIT ? OFFSET ?"
+                ),
                 arguments: [limit, safeOffset]
             )
             return rows.map(mapAlbumRow)
+        }
+    }
+
+    func toggleAlbumFavorite(forAlbumId id: Int64) throws -> Bool {
+        try write { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT title,
+                           (SELECT MAX(COALESCE(a2.isFavorite, 0))
+                            FROM albums a2
+                            WHERE a2.title COLLATE NOCASE = albums.title) AS isFav
+                    FROM albums
+                    WHERE id = ?
+                    """,
+                arguments: [id]
+            ) else {
+                return false
+            }
+            let title: String = row["title"]
+            let current = (row["isFav"] as Int? ?? 0) != 0
+            let next = !current
+            try db.execute(
+                sql: "UPDATE albums SET isFavorite = ? WHERE title COLLATE NOCASE = ?",
+                arguments: [next, title]
+            )
+            // Favoriting/unfavoriting an album also favorites/unfavorites all tracks inside it.
+            try db.execute(
+                sql: """
+                    UPDATE tracks
+                    SET isFavorite = ?
+                    WHERE albumId IN (SELECT id FROM albums WHERE title COLLATE NOCASE = ?)
+                    """,
+                arguments: [next, title]
+            )
+            return next
+        }
+    }
+
+    /// Renames/updates an album and updates year/genre on all tracks inside it.
+    /// Returns the affected tracks (with updated album/genre/year fields) so the caller can write file tags off-thread.
+    func renameOrUpdateAlbum(
+        albumId: Int64,
+        newTitle: String,
+        newGenre: String?,
+        newYear: Int?,
+        newReleaseDate: String?,
+        newRecordLabel: String?,
+        newSummary: String?
+    ) throws -> (updatedAlbumId: Int64, affectedTracks: [TrackViewModel]) {
+        let trimmedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return (albumId, []) }
+        let cleanGenre = nonEmptyTrimmed(newGenre)
+        let cleanReleaseDate = nonEmptyTrimmed(newReleaseDate)
+        let cleanRecordLabel = nonEmptyTrimmed(newRecordLabel)
+        let cleanSummary = nonEmptyTrimmed(newSummary)
+        let now = Date().timeIntervalSince1970
+
+        return try write { db in
+            guard let oldTitle = try String.fetchOne(
+                db,
+                sql: "SELECT title FROM albums WHERE id = ?",
+                arguments: [albumId]
+            ) else {
+                return (albumId, [])
+            }
+
+            let matchingAlbumIds = try Int64.fetchAll(
+                db,
+                sql: "SELECT id FROM albums WHERE title COLLATE NOCASE = ?",
+                arguments: [oldTitle]
+            )
+            guard !matchingAlbumIds.isEmpty else { return (albumId, []) }
+            let placeholders = matchingAlbumIds.map { _ in "?" }.joined(separator: ",")
+
+            var updateArgs: [DatabaseValueConvertible?] = [
+                trimmedTitle, newYear, cleanGenre, cleanReleaseDate, cleanRecordLabel, cleanSummary, now
+            ]
+            updateArgs.append(contentsOf: matchingAlbumIds)
+            try db.execute(
+                sql: """
+                    UPDATE albums
+                    SET title = ?,
+                        year = ?,
+                        genre = ?,
+                        releaseDate = ?,
+                        recordLabel = ?,
+                        summary = ?,
+                        metadataUpdatedAt = ?
+                    WHERE id IN (\(placeholders))
+                    """,
+                arguments: StatementArguments(updateArgs)
+            )
+
+            // Sync genre onto tracks inside the album when provided.
+            if let cleanGenre {
+                var genreArgs: [DatabaseValueConvertible?] = [cleanGenre]
+                genreArgs.append(contentsOf: matchingAlbumIds)
+                try db.execute(
+                    sql: "UPDATE tracks SET genre = ? WHERE albumId IN (\(placeholders))",
+                    arguments: StatementArguments(genreArgs)
+                )
+            }
+
+            let sql = """
+                SELECT tracks.*,
+                       artists.name AS artistName,
+                       albums.title AS albumTitle,
+                       albums.artworkCachePath AS albumArtworkPath
+                FROM tracks
+                LEFT JOIN artists ON tracks.artistId = artists.id
+                LEFT JOIN albums ON tracks.albumId = albums.id
+                WHERE tracks.albumId IN (\(placeholders))
+                ORDER BY tracks.discNumber ASC, tracks.trackNumber ASC, tracks.title COLLATE NOCASE ASC
+                """
+            let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(matchingAlbumIds))
+            let affected = rows.map(self.mapTrackRow)
+            return (albumId, affected)
+        }
+    }
+
+    /// Renames an artist (merging into an existing artist with the same name when present)
+    /// and returns all affected tracks so the caller can write updated file tags off-thread.
+    func renameArtist(
+        artistId: Int64,
+        newName: String
+    ) throws -> (updatedArtistId: Int64, affectedTracks: [TrackViewModel]) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (artistId, []) }
+
+        return try write { db in
+            guard let _ = try String.fetchOne(
+                db,
+                sql: "SELECT name FROM artists WHERE id = ?",
+                arguments: [artistId]
+            ) else {
+                return (artistId, [])
+            }
+
+            let targetArtistId: Int64
+            if let existingId = try Int64.fetchOne(
+                db,
+                sql: "SELECT id FROM artists WHERE name COLLATE NOCASE = ? AND id != ? LIMIT 1",
+                arguments: [trimmed, artistId]
+            ) {
+                try db.execute(sql: "UPDATE tracks SET artistId = ? WHERE artistId = ?", arguments: [existingId, artistId])
+                try db.execute(sql: "UPDATE albums SET artistId = ? WHERE artistId = ?", arguments: [existingId, artistId])
+                try db.execute(sql: "DELETE FROM artists WHERE id = ?", arguments: [artistId])
+                targetArtistId = existingId
+            } else {
+                try db.execute(sql: "UPDATE artists SET name = ? WHERE id = ?", arguments: [trimmed, artistId])
+                targetArtistId = artistId
+            }
+
+            let sql = """
+                SELECT tracks.*,
+                       artists.name AS artistName,
+                       albums.title AS albumTitle,
+                       albums.artworkCachePath AS albumArtworkPath
+                FROM tracks
+                LEFT JOIN artists ON tracks.artistId = artists.id
+                LEFT JOIN albums ON tracks.albumId = albums.id
+                WHERE tracks.artistId = ?
+                ORDER BY albums.title COLLATE NOCASE ASC, tracks.discNumber ASC, tracks.trackNumber ASC
+                """
+            let rows = try Row.fetchAll(db, sql: sql, arguments: [targetArtistId])
+            let affected = rows.map(self.mapTrackRow)
+            return (targetArtistId, affected)
+        }
+    }
+
+    func updateAlbumMetadata(
+        albumId: Int64,
+        releaseDate: String?,
+        recordLabel: String?,
+        summary: String?,
+        genre: String?
+    ) throws {
+        let now = Date().timeIntervalSince1970
+        let cleanReleaseDate = nonEmptyTrimmed(releaseDate)
+        let cleanRecordLabel = nonEmptyTrimmed(recordLabel)
+        let cleanSummary = nonEmptyTrimmed(summary)
+        let cleanGenre = nonEmptyTrimmed(genre)
+
+        try write { db in
+            guard let title = try String.fetchOne(
+                db,
+                sql: "SELECT title FROM albums WHERE id = ?",
+                arguments: [albumId]
+            ) else {
+                return
+            }
+            try db.execute(
+                sql: """
+                    UPDATE albums
+                    SET releaseDate = COALESCE(?, releaseDate),
+                        recordLabel = COALESCE(?, recordLabel),
+                        summary = COALESCE(?, summary),
+                        genre = COALESCE(?, genre),
+                        metadataUpdatedAt = ?
+                    WHERE title COLLATE NOCASE = ?
+                    """,
+                arguments: [cleanReleaseDate, cleanRecordLabel, cleanSummary, cleanGenre, now, title]
+            )
         }
     }
 
@@ -978,7 +1375,8 @@ extension DatabasePool {
                        COUNT(tracks.id) AS trackCount,
                        SUM(tracks.playCount) AS totalPlays,
                        MAX(tracks.bitDepth) AS maxBitDepth,
-                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby,
+                       COALESCE(NULLIF(MAX(albums.genre), ''), MAX(NULLIF(tracks.genre, ''))) AS resolvedGenre
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
                 LEFT JOIN tracks  ON tracks.albumId = albums.id
@@ -987,20 +1385,7 @@ extension DatabasePool {
                 ORDER BY totalPlays DESC
                 LIMIT ?
             """, arguments: [limit])
-            return rows.map {
-                let maxBitDepth: Int = $0["maxBitDepth"] ?? 0
-                let hasDolbyInt: Int = $0["hasDolby"] ?? 0
-                return AlbumViewModel(
-                    id:               $0["id"],
-                    title:            $0["title"],
-                    artistName:       $0["artistName"],
-                    year:             $0["year"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    trackCount:       $0["trackCount"],
-                    isHiRes:          maxBitDepth >= 24,
-                    hasDolby:         hasDolbyInt > 0
-                )
-            }
+            return rows.map(mapAlbumRow)
         }
     }
 
@@ -1025,9 +1410,12 @@ extension DatabasePool {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT albums.id, albums.title, artists.name AS artistName,
                        albums.year, albums.artworkCachePath,
+                       albums.isFavorite, albums.releaseDate, albums.recordLabel,
+                       albums.summary, albums.metadataUpdatedAt,
                        COUNT(tracks.id) AS trackCount,
                        MAX(tracks.bitDepth) AS maxBitDepth,
-                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby,
+                       COALESCE(NULLIF(MAX(albums.genre), ''), MAX(NULLIF(tracks.genre, ''))) AS resolvedGenre
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
                 INNER JOIN tracks ON tracks.albumId = albums.id
@@ -1047,9 +1435,12 @@ extension DatabasePool {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT albums.id, albums.title, artists.name AS artistName,
                        albums.year, albums.artworkCachePath,
+                       albums.isFavorite, albums.releaseDate, albums.recordLabel,
+                       albums.summary, albums.metadataUpdatedAt,
                        COUNT(tracks.id) AS trackCount,
                        MAX(tracks.bitDepth) AS maxBitDepth,
                        MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby,
+                       COALESCE(NULLIF(MAX(albums.genre), ''), MAX(NULLIF(tracks.genre, ''))) AS resolvedGenre,
                        MAX(tracks.lastPlayedAt) AS latestPlayedAt
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
@@ -1064,18 +1455,7 @@ extension DatabasePool {
     }
 
     private func mapRecentAlbumRow(_ row: Row) -> AlbumViewModel {
-        let maxBitDepth: Int = row["maxBitDepth"] ?? 0
-        let hasDolbyInt: Int = row["hasDolby"] ?? 0
-        return AlbumViewModel(
-            id:              row["id"],
-            title:           row["title"],
-            artistName:      row["artistName"],
-            year:            row["year"],
-            artworkCachePath: row["artworkCachePath"],
-            trackCount:      row["trackCount"],
-            isHiRes:         maxBitDepth >= 24,
-            hasDolby:        hasDolbyInt > 0
-        )
+        mapAlbumRow(row)
     }
     
     func fetchTotalArtistsCount() throws -> Int {
@@ -1326,27 +1706,15 @@ extension DatabasePool {
                        COUNT(tracks.id) AS trackCount,
                        SUM(tracks.playCount) AS totalPlays,
                        MAX(tracks.bitDepth) AS maxBitDepth,
-                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby
+                       MAX(CASE WHEN tracks.codecName IN ('AC-3', 'E-AC-3') OR tracks.isAtmosJOC = 1 OR tracks.channels > 2 THEN 1 ELSE 0 END) AS hasDolby,
+                       COALESCE(NULLIF(MAX(albums.genre), ''), MAX(NULLIF(tracks.genre, ''))) AS resolvedGenre
                 FROM albums
                 LEFT JOIN artists ON artists.id = albums.artistId
                 LEFT JOIN tracks  ON tracks.albumId = albums.id
                 GROUP BY albums.id
                 ORDER BY totalPlays DESC
             """)
-            return rows.map {
-                let maxBitDepth: Int = $0["maxBitDepth"] ?? 0
-                let hasDolbyInt: Int = $0["hasDolby"] ?? 0
-                return AlbumViewModel(
-                    id:               $0["id"],
-                    title:            $0["title"],
-                    artistName:       $0["artistName"],
-                    year:             $0["year"],
-                    artworkCachePath: $0["artworkCachePath"],
-                    trackCount:       $0["trackCount"],
-                    isHiRes:          maxBitDepth >= 24,
-                    hasDolby:         hasDolbyInt > 0
-                )
-            }
+            return rows.map(mapAlbumRow)
         }
     }
     
@@ -1584,6 +1952,356 @@ extension DatabasePool {
             try db.execute(sql: "DELETE FROM albums")
             try db.execute(sql: "DELETE FROM artists")
         }
+    }
+
+    private func preservedUserDataSnapshotURL() -> URL {
+        URL(fileURLWithPath: path)
+            .deletingLastPathComponent()
+            .appendingPathComponent("preserved_user_data.json")
+    }
+
+    func hasPreservedUserDataSnapshot() -> Bool {
+        FileManager.default.fileExists(atPath: preservedUserDataSnapshotURL().path)
+    }
+
+    func clearDatabase(options: ClearDatabaseOptions) throws {
+        let fm = FileManager.default
+        let snapshotURL = preservedUserDataSnapshotURL()
+
+        if options.clearLibraryIndex {
+            let preserveTracksState = !options.clearPlayCounts || !options.clearFavorites
+            let preserveManual = !options.clearManualPlaylists
+            let preserveSmart = !options.clearSmartPlaylists
+            let shouldSnapshot = preserveTracksState || preserveManual || preserveSmart
+
+            if shouldSnapshot {
+                var snapshot = (try? Data(contentsOf: snapshotURL))
+                    .flatMap { try? JSONDecoder().decode(PreservedUserDataSnapshot.self, from: $0) }
+                    ?? PreservedUserDataSnapshot()
+
+                try read { db in
+                    if preserveTracksState {
+                        var byPath: [String: PreservedUserDataSnapshot.TrackState] = Dictionary(
+                            uniqueKeysWithValues: snapshot.trackStates.map { ($0.filePath, $0) }
+                        )
+                        let rows = try Row.fetchAll(
+                            db,
+                            sql: """
+                                SELECT filePath, playCount, lastPlayedAt, isFavorite
+                                FROM tracks
+                                WHERE playCount > 0 OR lastPlayedAt IS NOT NULL OR isFavorite = 1
+                                """
+                        )
+                        for row in rows {
+                            guard let filePath = row["filePath"] as String? else { continue }
+                            let keepPlay = !options.clearPlayCounts
+                            let keepFav = !options.clearFavorites
+                            let playCount = keepPlay ? (row["playCount"] as Int? ?? 0) : 0
+                            let lastPlayedAt = keepPlay ? (row["lastPlayedAt"] as Double?) : nil
+                            let isFavorite = keepFav ? ((row["isFavorite"] as Bool?) ?? ((row["isFavorite"] as Int? ?? 0) != 0)) : false
+                            guard playCount > 0 || lastPlayedAt != nil || isFavorite else { continue }
+                            byPath[filePath] = PreservedUserDataSnapshot.TrackState(
+                                filePath: filePath,
+                                playCount: playCount,
+                                lastPlayedAt: lastPlayedAt,
+                                isFavorite: isFavorite
+                            )
+                        }
+                        snapshot.trackStates = Array(byPath.values)
+                    } else {
+                        snapshot.trackStates.removeAll()
+                    }
+
+                    if !options.clearFavorites {
+                        let favTitles = try String.fetchAll(
+                            db,
+                            sql: "SELECT DISTINCT title FROM albums WHERE isFavorite = 1"
+                        )
+                        var merged = Set(snapshot.favoriteAlbumTitles.map { $0.lowercased() })
+                        for title in favTitles where merged.insert(title.lowercased()).inserted {
+                            snapshot.favoriteAlbumTitles.append(title)
+                        }
+                    } else {
+                        snapshot.favoriteAlbumTitles.removeAll()
+                    }
+
+                    if preserveManual {
+                        let pRows = try Row.fetchAll(
+                            db,
+                            sql: "SELECT id, name, createdAt FROM playlists WHERE COALESCE(isSmart, 0) = 0 ORDER BY id ASC"
+                        )
+                        var manualByName: [String: PreservedUserDataSnapshot.ManualPlaylistSnapshot] = Dictionary(
+                            uniqueKeysWithValues: snapshot.manualPlaylists.map { ($0.name.lowercased(), $0) }
+                        )
+                        for pRow in pRows {
+                            guard let pid = pRow["id"] as Int64?,
+                                  let name = pRow["name"] as String? else { continue }
+                            let createdAt = (pRow["createdAt"] as Date?) ?? Date()
+                            let paths = try String.fetchAll(
+                                db,
+                                sql: """
+                                    SELECT t.filePath
+                                    FROM playlist_tracks pt
+                                    JOIN tracks t ON t.id = pt.trackId
+                                    WHERE pt.playlistId = ?
+                                    ORDER BY pt.orderIndex ASC
+                                    """,
+                                arguments: [pid]
+                            )
+                            if !paths.isEmpty || manualByName[name.lowercased()] == nil {
+                                manualByName[name.lowercased()] = PreservedUserDataSnapshot.ManualPlaylistSnapshot(
+                                    name: name,
+                                    createdAt: createdAt,
+                                    trackFilePaths: paths
+                                )
+                            }
+                        }
+                        snapshot.manualPlaylists = Array(manualByName.values)
+                    } else {
+                        snapshot.manualPlaylists.removeAll()
+                    }
+
+                    if preserveSmart {
+                        let sRows = try Row.fetchAll(
+                            db,
+                            sql: "SELECT name, createdAt, smartRulesJSON FROM playlists WHERE isSmart = 1 ORDER BY id ASC"
+                        )
+                        var smartByName: [String: PreservedUserDataSnapshot.SmartPlaylistSnapshot] = Dictionary(
+                            uniqueKeysWithValues: snapshot.smartPlaylists.map { ($0.name.lowercased(), $0) }
+                        )
+                        for sRow in sRows {
+                            guard let name = sRow["name"] as String?,
+                                  let json = sRow["smartRulesJSON"] as String? else { continue }
+                            let createdAt = (sRow["createdAt"] as Date?) ?? Date()
+                            smartByName[name.lowercased()] = PreservedUserDataSnapshot.SmartPlaylistSnapshot(
+                                name: name,
+                                createdAt: createdAt,
+                                smartRulesJSON: json
+                            )
+                        }
+                        snapshot.smartPlaylists = Array(smartByName.values)
+                    } else {
+                        snapshot.smartPlaylists.removeAll()
+                    }
+                }
+
+                if !snapshot.isEmpty {
+                    let parent = snapshotURL.deletingLastPathComponent()
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    let data = try JSONEncoder().encode(snapshot)
+                    try data.write(to: snapshotURL, options: .atomic)
+                } else if fm.fileExists(atPath: snapshotURL.path) {
+                    try? fm.removeItem(at: snapshotURL)
+                }
+            } else if fm.fileExists(atPath: snapshotURL.path) {
+                try? fm.removeItem(at: snapshotURL)
+            }
+        }
+
+        try write { db in
+            if options.clearLibraryIndex {
+                try db.execute(sql: "DELETE FROM tracks")
+                try db.execute(sql: "DELETE FROM albums")
+                try db.execute(sql: "DELETE FROM artists")
+                if options.clearManualPlaylists {
+                    try db.execute(sql: "DELETE FROM playlists WHERE COALESCE(isSmart, 0) = 0")
+                }
+                if options.clearSmartPlaylists {
+                    try db.execute(sql: "DELETE FROM playlists WHERE isSmart = 1")
+                }
+            } else {
+                if options.clearPlayCounts {
+                    try db.execute(sql: "UPDATE tracks SET playCount = 0, lastPlayedAt = NULL")
+                }
+                if options.clearFavorites {
+                    try db.execute(sql: "UPDATE tracks SET isFavorite = 0")
+                    try db.execute(sql: "UPDATE albums SET isFavorite = 0")
+                }
+                if options.clearManualPlaylists {
+                    try db.execute(sql: "DELETE FROM playlists WHERE COALESCE(isSmart, 0) = 0")
+                }
+                if options.clearSmartPlaylists {
+                    try db.execute(sql: "DELETE FROM playlists WHERE isSmart = 1")
+                }
+                if options.clearOnlineAlbumMetadata {
+                    try db.execute(sql: """
+                        UPDATE albums
+                        SET releaseDate = NULL,
+                            recordLabel = NULL,
+                            summary = NULL,
+                            metadataUpdatedAt = NULL
+                        """)
+                }
+                if options.clearArtistMetadata {
+                    try db.execute(sql: """
+                        UPDATE artists
+                        SET bio = NULL,
+                            artistType = NULL,
+                            origin = NULL,
+                            activeYears = NULL,
+                            genres = NULL,
+                            metadataUpdatedAt = NULL,
+                            photoCachePath = CASE WHEN photoSource = 'custom' THEN NULL ELSE photoCachePath END,
+                            photoSource = CASE WHEN photoSource = 'custom' THEN NULL ELSE photoSource END
+                        """)
+                }
+                if options.clearAlbumArtworkCache {
+                    try db.execute(sql: "UPDATE albums SET artworkCachePath = NULL")
+                }
+                if options.clearArtistPhotoCache {
+                    try db.execute(sql: "UPDATE artists SET photoCachePath = NULL, photoSource = NULL")
+                }
+                if options.clearCachedLyrics {
+                    try db.execute(sql: "UPDATE tracks SET lyrics = NULL")
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func restorePreservedUserDataSnapshotIfPresent() throws -> Bool {
+        let fm = FileManager.default
+        let snapshotURL = preservedUserDataSnapshotURL()
+        guard fm.fileExists(atPath: snapshotURL.path) else {
+            return false
+        }
+
+        let data = try Data(contentsOf: snapshotURL)
+        var snapshot = try JSONDecoder().decode(PreservedUserDataSnapshot.self, from: data)
+        var restoredAny = false
+
+        try write { db in
+            // 1. Track play history & favorites keyed by filePath
+            var remainingTrackStates: [PreservedUserDataSnapshot.TrackState] = []
+            for state in snapshot.trackStates {
+                if let trackId = try Int64.fetchOne(
+                    db,
+                    sql: "SELECT id FROM tracks WHERE filePath = ?",
+                    arguments: [state.filePath]
+                ) {
+                    try db.execute(
+                        sql: """
+                            UPDATE tracks
+                            SET playCount = MAX(playCount, ?),
+                                lastPlayedAt = COALESCE(lastPlayedAt, ?),
+                                isFavorite = CASE WHEN ? = 1 THEN 1 ELSE isFavorite END
+                            WHERE id = ?
+                            """,
+                        arguments: [state.playCount, state.lastPlayedAt, state.isFavorite ? 1 : 0, trackId]
+                    )
+                    restoredAny = true
+                } else {
+                    remainingTrackStates.append(state)
+                }
+            }
+            snapshot.trackStates = remainingTrackStates
+
+            // 2. Album favorites keyed by title COLLATE NOCASE
+            var remainingAlbumFavs: [String] = []
+            for title in snapshot.favoriteAlbumTitles {
+                let exists = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM albums WHERE title COLLATE NOCASE = ?",
+                    arguments: [title]
+                ) ?? 0) > 0
+                if exists {
+                    try db.execute(
+                        sql: "UPDATE albums SET isFavorite = 1 WHERE title COLLATE NOCASE = ?",
+                        arguments: [title]
+                    )
+                    restoredAny = true
+                } else {
+                    remainingAlbumFavs.append(title)
+                }
+            }
+            snapshot.favoriteAlbumTitles = remainingAlbumFavs
+
+            // 3. Manual playlists keyed by name + track filePaths
+            var remainingManual: [PreservedUserDataSnapshot.ManualPlaylistSnapshot] = []
+            for playlist in snapshot.manualPlaylists {
+                let playlistId: Int64
+                if let existingId = try Int64.fetchOne(
+                    db,
+                    sql: "SELECT id FROM playlists WHERE name = ? AND COALESCE(isSmart, 0) = 0 LIMIT 1",
+                    arguments: [playlist.name]
+                ) {
+                    playlistId = existingId
+                } else {
+                    try db.execute(
+                        sql: "INSERT INTO playlists (name, createdAt, isSmart) VALUES (?, ?, 0)",
+                        arguments: [playlist.name, playlist.createdAt]
+                    )
+                    playlistId = db.lastInsertedRowID
+                    restoredAny = true
+                }
+
+                var nextOrder = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT MAX(orderIndex) FROM playlist_tracks WHERE playlistId = ?",
+                    arguments: [playlistId]
+                ) ?? -1) + 1
+
+                var missingPaths: [String] = []
+                for path in playlist.trackFilePaths {
+                    if let trackId = try Int64.fetchOne(
+                        db,
+                        sql: "SELECT id FROM tracks WHERE filePath = ?",
+                        arguments: [path]
+                    ) {
+                        let alreadyIn = (try Int.fetchOne(
+                            db,
+                            sql: "SELECT 1 FROM playlist_tracks WHERE playlistId = ? AND trackId = ?",
+                            arguments: [playlistId, trackId]
+                        )) != nil
+                        if !alreadyIn {
+                            try db.execute(
+                                sql: "INSERT INTO playlist_tracks (playlistId, trackId, orderIndex, addedAt) VALUES (?, ?, ?, ?)",
+                                arguments: [playlistId, trackId, nextOrder, Date()]
+                            )
+                            nextOrder += 1
+                            restoredAny = true
+                        }
+                    } else {
+                        missingPaths.append(path)
+                    }
+                }
+                if !missingPaths.isEmpty {
+                    remainingManual.append(
+                        PreservedUserDataSnapshot.ManualPlaylistSnapshot(
+                            name: playlist.name,
+                            createdAt: playlist.createdAt,
+                            trackFilePaths: missingPaths
+                        )
+                    )
+                }
+            }
+            snapshot.manualPlaylists = remainingManual
+
+            // 4. Smart playlists keyed by name + smartRulesJSON
+            for smart in snapshot.smartPlaylists {
+                let exists = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM playlists WHERE name = ? AND isSmart = 1 LIMIT 1",
+                    arguments: [smart.name]
+                )) != nil
+                if !exists {
+                    try db.execute(
+                        sql: "INSERT INTO playlists (name, createdAt, isSmart, smartRulesJSON) VALUES (?, ?, 1, ?)",
+                        arguments: [smart.name, smart.createdAt, smart.smartRulesJSON]
+                    )
+                    restoredAny = true
+                }
+            }
+            snapshot.smartPlaylists.removeAll()
+        }
+
+        if snapshot.isEmpty {
+            try? fm.removeItem(at: snapshotURL)
+        } else {
+            let encoded = try JSONEncoder().encode(snapshot)
+            try encoded.write(to: snapshotURL, options: .atomic)
+        }
+        return restoredAny
     }
 }
 

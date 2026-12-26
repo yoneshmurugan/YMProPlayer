@@ -33,6 +33,7 @@ struct SettingsView: View {
 
     @State private var selectedTab: String
     @State private var showWhatsNew = false
+    @State private var showClearDatabaseSheet = false
     #if DIRECT_DISTRIBUTION
     @State private var isCheckingUpdates = false
     @State private var updateCheckResult: GitHubUpdateCheckResult? = nil
@@ -166,6 +167,12 @@ struct SettingsView: View {
                 }
             )
         }
+        .sheet(isPresented: $showClearDatabaseSheet) {
+            ClearDatabaseSheetView(
+                libraryVM: libraryVM,
+                playbackVM: playbackVM
+            )
+        }
     }
     
     // MARK: - Tabs
@@ -208,11 +215,21 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(libraryVM.libraryFolders, id: \.self) { url in
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(url.path)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Spacer()
+                            Spacer(minLength: 6)
+                            Button {
+                                libraryVM.startScan(folder: url)
+                            } label: {
+                                Label("Scan", systemImage: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(libraryVM.isScanning)
+                            .help("Re-scan this folder only")
                             Button {
                                 libraryVM.removeFolder(url: url)
                             } label: {
@@ -220,6 +237,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.red)
                             }
                             .buttonStyle(.plain)
+                            .help("Remove folder from library")
                         }
                     }
                 }
@@ -235,10 +253,9 @@ struct SettingsView: View {
                     Spacer()
                     
                     Button(role: .destructive) {
-                        libraryVM.clearLibraryAndCache()
-                        playbackVM.clearQueueAndStop()
+                        showClearDatabaseSheet = true
                     } label: {
-                        Text("Clear Library Database")
+                        Text("Reset / Clear Database…")
                             .foregroundStyle(.red)
                     }
                 }
@@ -819,6 +836,299 @@ struct AudioTabDSPControls: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+// MARK: - Granular Reset / Clear Database Sheet
+
+private struct ClearDatabaseSheetView: View {
+    @ObservedObject var libraryVM: LibraryViewModel
+    let playbackVM: PlaybackViewModel
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    @State private var options: ClearDatabaseOptions = .diagnosticsPreserveUserData
+
+    private var selectedCount: Int {
+        [
+            options.clearLibraryIndex,
+            options.clearPlayCounts,
+            options.clearFavorites,
+            options.clearManualPlaylists,
+            options.clearSmartPlaylists,
+            options.clearAlbumArtworkCache,
+            options.clearArtistPhotoCache,
+            options.clearOnlineAlbumMetadata,
+            options.clearArtistMetadata,
+            options.clearCachedLyrics,
+            options.resetEQAndOutputLockPrefs,
+            options.resetAudioAndSpatialPrefs
+        ]
+        .filter { $0 }
+        .count
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Reset / Clear Database")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                    Text("Select only the records, caches, or preferences you want to reset.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: { dismiss() }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close")
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            // Quick Presets
+            VStack(alignment: .leading, spacing: 6) {
+                Text("QUICK PRESETS")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.6)
+
+                HStack(spacing: 8) {
+                    presetButton(title: "Diagnostics", target: .diagnosticsPreserveUserData, isDestructive: false)
+                    presetButton(title: "Artwork Only", target: .artworkCacheOnly, isDestructive: false)
+                    presetButton(title: "Stats Only", target: .statsOnly, isDestructive: false)
+                    presetButton(title: "Full Wipe", target: .fullWipe, isDestructive: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            // Hierarchical Option Toggles
+            Form {
+                Section("Library Index") {
+                    optionRow(
+                        title: "Tracks & Albums Index",
+                        subtitle: "Removes indexed tracks, albums, and artists from the database.",
+                        isOn: $options.clearLibraryIndex
+                    )
+
+                    if options.clearLibraryIndex {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.cyan)
+                                .padding(.top, 1)
+                            Text("Preserved playlists, favorites, and play counts are saved by file path and restored on re-scan.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.leading, 12)
+                    }
+                }
+
+                Section("User Data (Kept Safe by Default)") {
+                    optionRow(
+                        title: "Play Counts & History",
+                        subtitle: "Clears listen counts and recently played timestamps.",
+                        isOn: $options.clearPlayCounts
+                    )
+                    optionRow(
+                        title: "Favorites (Tracks & Albums)",
+                        subtitle: "Removes hearted status from tracks and albums.",
+                        isOn: $options.clearFavorites
+                    )
+                    optionRow(
+                        title: "Manual Playlists",
+                        subtitle: "Deletes user-created playlists and their track lists.",
+                        isOn: $options.clearManualPlaylists
+                    )
+                    optionRow(
+                        title: "Smart Playlists",
+                        subtitle: "Deletes rule-based smart playlists.",
+                        isOn: $options.clearSmartPlaylists
+                    )
+                }
+
+                Section("Online Metadata & Caches") {
+                    optionRow(
+                        title: "Album Artwork Cache",
+                        subtitle: "Deletes cached cover thumbnails on disk (rebuilt on scan).",
+                        isOn: $options.clearAlbumArtworkCache
+                    )
+                    optionRow(
+                        title: "Artist Photo Cache",
+                        subtitle: "Deletes downloaded artist portraits on disk.",
+                        isOn: $options.clearArtistPhotoCache
+                    )
+                    optionRow(
+                        title: "Online Album Metadata",
+                        subtitle: "Clears release dates, labels, and album summaries.",
+                        isOn: $options.clearOnlineAlbumMetadata
+                    )
+                    optionRow(
+                        title: "Artist Bios & Info",
+                        subtitle: "Clears biographies, origins, active years, and overrides.",
+                        isOn: $options.clearArtistMetadata
+                    )
+                    optionRow(
+                        title: "Cached Lyrics",
+                        subtitle: "Clears stored lyrics from tracks so they can be re-fetched.",
+                        isOn: $options.clearCachedLyrics
+                    )
+                }
+
+                Section("App Preferences") {
+                    optionRow(
+                        title: "EQ & Per-Output Lock",
+                        subtitle: "Resets 10-band EQ, preamp, crossfeed, and per-device EQ profiles.",
+                        isOn: $options.resetEQAndOutputLockPrefs
+                    )
+                    optionRow(
+                        title: "Spatial & Audio Settings",
+                        subtitle: "Resets Spatial mode, HDMI discrete, Bit-Perfect, and gapless prefs.",
+                        isOn: $options.resetAudioAndSpatialPrefs
+                    )
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            // Footer Actions
+            HStack(spacing: 12) {
+                Text(footerSummaryText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(options.clearLibraryIndex ? .orange : .secondary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button(role: .destructive) {
+                    applyClear()
+                } label: {
+                    Text("Clear Selected")
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(selectedCount == 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 500, height: 560)
+        .background(Color(NSColor.windowBackgroundColor))
+    }
+
+    private var footerSummaryText: String {
+        if selectedCount == 0 {
+            return "No items selected"
+        }
+        let playbackNote = options.clearLibraryIndex
+            ? "Playback will stop"
+            : "Playback continues"
+        return "\(selectedCount) selected · \(playbackNote)"
+    }
+
+    private func presetButton(
+        title: String,
+        target: ClearDatabaseOptions,
+        isDestructive: Bool
+    ) -> some View {
+        let isActive = options == target
+        let tint: Color = isDestructive ? .red : themeManager.accentColor.color
+
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                options = target
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(isActive ? Color.white : (isDestructive ? Color.red : Color.primary))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(
+                        isActive
+                            ? tint
+                            : (isDestructive ? Color.red.opacity(0.10) : Color.primary.opacity(0.07))
+                    )
+                )
+                .overlay(
+                    Capsule().stroke(
+                        isActive
+                            ? tint
+                            : (isDestructive ? Color.red.opacity(0.32) : Color.primary.opacity(0.12)),
+                        lineWidth: 0.75
+                    )
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
+
+    private func optionRow(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.primary)
+
+                    Text(isOn.wrappedValue ? "Cleared" : "Preserved")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .textCase(.uppercase)
+                        .tracking(0.3)
+                        .foregroundStyle(isOn.wrappedValue ? Color.red : Color.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule().fill((isOn.wrappedValue ? Color.red : Color.green).opacity(0.12))
+                        )
+                }
+
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 6)
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+    }
+
+    private func applyClear() {
+        let selectedOptions = options
+        if selectedOptions.clearLibraryIndex {
+            playbackVM.clearQueueAndStop()
+        }
+        libraryVM.clearDatabase(options: selectedOptions)
+        dismiss()
     }
 }
 

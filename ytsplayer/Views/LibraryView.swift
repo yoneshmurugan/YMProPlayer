@@ -149,14 +149,14 @@ struct LibraryView: View {
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
 
-    private let columns = [GridItem(.adaptive(minimum: 170, maximum: 220), spacing: 16)]
+    private let columns = [GridItem(.adaptive(minimum: 192, maximum: 245), spacing: 18)]
 
     var body: some View {
         VStack(spacing: 0) {
 
             // ── Custom Toolbar ───────────────────────────────────────────
             HStack {
-                // View Toggles (Grid / Dice)
+                // View Toggles (Grid / List) on the LEFT
                 HStack(spacing: 0) {
                     Button(action: { withAnimation { isGridView = true } }) {
                         Image(systemName: "square.grid.2x2")
@@ -183,31 +183,77 @@ struct LibraryView: View {
                 
                 Spacer()
                 
-                Text("\(libraryVM.albums.count) albums")
+                Text("\(libraryVM.albums.count) \(libraryVM.albumsOnlyFavorites ? "favorite " : "")album\(libraryVM.albums.count == 1 ? "" : "s")")
                     .font(.system(size: 12))
                     .foregroundStyle(.primary.opacity(0.4))
                     .padding(.trailing, 8)
                 
                 HStack(spacing: 24) {
-                    // Sort Dropdown
+                    // Apple Music–style Filter & Sort Menu
                     Menu {
-                        ForEach(LibraryViewModel.SortOrder.allCases, id: \.self) { order in
-                            Button(action: { libraryVM.sortOrder = order }) {
-                                if libraryVM.sortOrder == order {
-                                    Label(order.rawValue, systemImage: "checkmark")
+                        Button {
+                            libraryVM.albumsOnlyFavorites = false
+                        } label: {
+                            if !libraryVM.albumsOnlyFavorites {
+                                Label("All Albums", systemImage: "checkmark")
+                            } else {
+                                Text("All Albums")
+                            }
+                        }
+                        Button {
+                            libraryVM.albumsOnlyFavorites = true
+                        } label: {
+                            if libraryVM.albumsOnlyFavorites {
+                                Label("Only Favorites", systemImage: "checkmark")
+                            } else {
+                                Text("Only Favorites")
+                            }
+                        }
+
+                        Divider()
+
+                        Menu("Sort Options") {
+                            ForEach(LibraryViewModel.AlbumSortOrder.allCases, id: \.self) { order in
+                                Button {
+                                    libraryVM.sortOrder = order
+                                } label: {
+                                    if libraryVM.sortOrder == order {
+                                        Label(order.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(order.rawValue)
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button {
+                                libraryVM.albumSortAscending = true
+                            } label: {
+                                if libraryVM.albumSortAscending {
+                                    Label("Ascending", systemImage: "checkmark")
                                 } else {
-                                    Text(order.rawValue)
+                                    Text("Ascending")
+                                }
+                            }
+                            Button {
+                                libraryVM.albumSortAscending = false
+                            } label: {
+                                if !libraryVM.albumSortAscending {
+                                    Label("Descending", systemImage: "checkmark")
+                                } else {
+                                    Text("Descending")
                                 }
                             }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(libraryVM.sortOrder.rawValue)
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(libraryVM.albumsOnlyFavorites ? "Favorites · \(libraryVM.sortOrder.rawValue)" : libraryVM.sortOrder.rawValue)
                                 .font(.system(size: 13, weight: .medium))
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 10, weight: .bold))
                         }
-                        .foregroundStyle(.primary.opacity(0.9))
+                        .foregroundStyle(libraryVM.albumsOnlyFavorites ? Color.pink : .primary.opacity(0.9))
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -253,11 +299,13 @@ struct LibraryView: View {
                 // ── Album Grid or List ─────────────────────────────────────
                 ScrollView {
                     if isGridView {
-                        LazyVGrid(columns: columns, spacing: 16) {
+                        LazyVGrid(columns: columns, spacing: 18) {
                             ForEach(libraryVM.albums) { album in
                                 AlbumCard(
                                     album: album,
-                                    isSelected: heroState.selectedAlbum?.id == album.id
+                                    isSelected: heroState.selectedAlbum?.id == album.id,
+                                    showGenre: libraryVM.sortOrder == .genre,
+                                    onToggleFavorite: { _ = libraryVM.toggleAlbumFavorite(album) }
                                 )
                                 .equatable()
                                 .onTapGesture {
@@ -280,7 +328,9 @@ struct LibraryView: View {
                             ForEach(libraryVM.albums) { album in
                                 AlbumListRow(
                                     album: album,
-                                    isSelected: heroState.selectedAlbum?.id == album.id
+                                    isSelected: heroState.selectedAlbum?.id == album.id,
+                                    showGenre: libraryVM.sortOrder == .genre,
+                                    onToggleFavorite: { _ = libraryVM.toggleAlbumFavorite(album) }
                                 )
                                 .equatable()
                                 .onTapGesture {
@@ -302,9 +352,6 @@ struct LibraryView: View {
                 }
             }
         }
-        .onChange(of: libraryVM.sortOrder) { _ in
-            libraryVM.loadAlbums()
-        }
         .fileImporter(
             isPresented: $showFolderPicker,
             allowedContentTypes: [.folder]
@@ -320,24 +367,42 @@ struct LibraryView: View {
     private var emptyState: some View {
         VStack(spacing: 20) {
             Spacer()
-            Image(systemName: "music.note.house")
-                .font(.system(size: 64))
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [.purple.opacity(0.6), .blue.opacity(0.6)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing
-                    )
-                )
-            Text("No Music Library")
-                .font(.system(size: 22, weight: .semibold))
-            Text("Click the folder icon in the toolbar to select\nyour FLAC music directory.")
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Button("Select Music Folder") { showFolderPicker = true }
+            if libraryVM.albumsOnlyFavorites {
+                Image(systemName: "heart.slash")
+                    .font(.system(size: 56))
+                    .foregroundStyle(.secondary.opacity(0.6))
+                Text("No Favorite Albums")
+                    .font(.system(size: 22, weight: .semibold))
+                Text("Mark albums as favorites to see them here.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Show All Albums") {
+                    libraryVM.albumsOnlyFavorites = false
+                }
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
+            } else {
+                Image(systemName: "music.note.house")
+                    .font(.system(size: 64))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [.purple.opacity(0.6), .blue.opacity(0.6)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                    )
+                Text("No Music Library")
+                    .font(.system(size: 22, weight: .semibold))
+                Text("Click the folder icon in the toolbar to select\nyour FLAC music directory.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Select Music Folder") { showFolderPicker = true }
+                    .controlSize(.large)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -349,9 +414,17 @@ struct LibraryView: View {
 struct AlbumCard: View, Equatable {
     let album: AlbumViewModel
     let isSelected: Bool
+    var showGenre: Bool = false
+    var onToggleFavorite: (() -> Void)? = nil
     
     static func == (lhs: AlbumCard, rhs: AlbumCard) -> Bool {
-        lhs.album.id == rhs.album.id && lhs.isSelected == rhs.isSelected
+        lhs.album.id == rhs.album.id &&
+        lhs.album.title == rhs.album.title &&
+        lhs.album.genre == rhs.album.genre &&
+        lhs.album.year == rhs.album.year &&
+        lhs.album.isFavorite == rhs.album.isFavorite &&
+        lhs.showGenre == rhs.showGenre &&
+        lhs.isSelected == rhs.isSelected
     }
 
     @State private var isHovered = false
@@ -370,6 +443,21 @@ struct AlbumCard: View, Equatable {
                         badgeHeight: 17
                     )
                     .padding(10)
+                }
+                .overlay(alignment: .topLeading) {
+                    if let onToggleFavorite, album.isFavorite || isHovered {
+                        Button(action: onToggleFavorite) {
+                            Image(systemName: album.isFavorite ? "heart.fill" : "heart")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(album.isFavorite ? Color.pink : Color.white.opacity(0.92))
+                                .frame(width: 24, height: 24)
+                                .background(Circle().fill(Color.black.opacity(0.55)))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                        .help(album.isFavorite ? "Undo Favorite Album" : "Favorite Album")
+                        .transition(.opacity)
+                    }
                 }
                 .overlay {
                     if isHovered {
@@ -419,7 +507,17 @@ struct AlbumCard: View, Equatable {
                         .foregroundStyle(.primary.opacity(0.7))
                         .lineLimit(1)
                 }
-                if let year = album.year {
+                if let year = album.year, showGenre, let genre = album.genre, !genre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("\(String(year)) · \(genre)")
+                        .font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(.primary.opacity(0.55))
+                        .lineLimit(1)
+                } else if showGenre, let genre = album.genre, !genre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(genre)
+                        .font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(.primary.opacity(0.55))
+                        .lineLimit(1)
+                } else if let year = album.year {
                     Text(String(year))
                         .font(.system(size: 10, design: .rounded))
                         .foregroundStyle(.primary.opacity(0.5))
@@ -652,6 +750,14 @@ struct AlbumContextMenu: View {
         }
         Divider()
         Button {
+            _ = libraryVM.toggleAlbumFavorite(album)
+        } label: {
+            Label(
+                album.isFavorite ? "Undo Favorite Album" : "Favorite Album",
+                systemImage: album.isFavorite ? "heart.slash" : "heart"
+            )
+        }
+        Button {
             if let artist = LibraryFinderHelper.firstArtist(forAlbumId: album.id) {
                 playbackVM.navigateToArtist(artist)
             } else if let first = libraryVM.fetchTracks(for: album).first {
@@ -673,9 +779,17 @@ struct AlbumContextMenu: View {
 struct AlbumListRow: View, Equatable {
     let album: AlbumViewModel
     let isSelected: Bool
+    var showGenre: Bool = false
+    var onToggleFavorite: (() -> Void)? = nil
     
     static func == (lhs: AlbumListRow, rhs: AlbumListRow) -> Bool {
-        lhs.album.id == rhs.album.id && lhs.isSelected == rhs.isSelected
+        lhs.album.id == rhs.album.id &&
+        lhs.album.title == rhs.album.title &&
+        lhs.album.genre == rhs.album.genre &&
+        lhs.album.year == rhs.album.year &&
+        lhs.album.isFavorite == rhs.album.isFavorite &&
+        lhs.showGenre == rhs.showGenre &&
+        lhs.isSelected == rhs.isSelected
     }
 
     @State private var isHovered = false
@@ -726,13 +840,32 @@ struct AlbumListRow: View, Equatable {
                         Text("•")
                             .foregroundStyle(.primary.opacity(0.4))
                         Text(String(year))
-                            .font(.system(size: 13, design: .rounded))
-                            .foregroundStyle(.primary.opacity(0.5))
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(.primary.opacity(0.55))
+                    }
+                    if showGenre, let genre = album.genre, !genre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("•")
+                            .foregroundStyle(.primary.opacity(0.4))
+                        Text(genre)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(Color.accentColor.opacity(0.9))
+                            .lineLimit(1)
                     }
                 }
             }
 
             Spacer()
+
+            if let onToggleFavorite {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: album.isFavorite ? "heart.fill" : "heart")
+                        .font(.system(size: 13))
+                        .foregroundStyle(album.isFavorite ? Color.pink : Color.primary.opacity(isHovered ? 0.45 : 0))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(album.isFavorite ? "Undo Favorite Album" : "Favorite Album")
+            }
 
             // Format Badges (Dolby, Hi-Res, or both)
             AlbumCornerFormatBadges(

@@ -440,6 +440,7 @@ final class PlaybackViewModel: ObservableObject {
     }
 
     func setSpatialAudioEnabled(_ enabled: Bool) {
+        let wasEnabled = isSpatialAudioEnabled
         if enabled {
             let storedRaw = UserDefaults.standard.string(forKey: Self.spatialLastEnabledModeKey)
             let restored = storedRaw
@@ -449,6 +450,9 @@ final class PlaybackViewModel: ObservableObject {
                 spatialMode = restored
             }
             objectWillChange.send()
+            if !wasEnabled && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                playSpatialTestAudio()
+            }
         } else {
             if spatialMode != .off {
                 UserDefaults.standard.set(spatialMode.rawValue, forKey: Self.spatialLastEnabledModeKey)
@@ -459,6 +463,74 @@ final class PlaybackViewModel: ObservableObject {
             }
             objectWillChange.send()
         }
+    }
+
+    /// Plays the bundled 5.1 Precision Ring test FLAC through the active spatial renderer.
+    func playSpatialTestAudio() {
+        let url = Bundle.main.url(forResource: "04_Precision_Ring_5_1", withExtension: "flac")
+            ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("TestAudio/04_Precision_Ring_5_1.flac")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            NSLog("[ytsplayer] Spatial test audio file not found: 04_Precision_Ring_5_1.flac")
+            return
+        }
+        let testTrack = TrackViewModel(
+            id: -9001,
+            filePath: url.path,
+            title: "Precision Ring (5.1 Test)",
+            trackNumber: 1,
+            discNumber: 1,
+            duration: 2.8,
+            sampleRate: 48_000,
+            bitDepth: 24,
+            artistName: "YM Pro",
+            albumTitle: "Spatial Test",
+            albumArtworkPath: nil,
+            lyrics: nil,
+            fileSize: nil,
+            bitrate: nil,
+            channels: 6,
+            playCount: 0,
+            isFavorite: false,
+            codecName: "FLAC",
+            channelLayout: "5.1",
+            isAtmosJOC: false
+        )
+        play(track: testTrack, queue: [testTrack], startIndex: 0, context: .none)
+    }
+
+    /// Plays the bundled 5.1 channel-check E-AC-3 M4A from the Test 5.1 button.
+    func playSpatialChannelCheckAudio() {
+        let url = Bundle.main.url(forResource: "YM_Pro_5_1_Channel_Check_EAC3", withExtension: "m4a")
+            ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("TestAudio/YM_Pro_5_1_Channel_Check_EAC3.m4a")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            NSLog("[ytsplayer] 5.1 channel check audio not found: YM_Pro_5_1_Channel_Check_EAC3.m4a")
+            return
+        }
+        let checkTrack = TrackViewModel(
+            id: -9002,
+            filePath: url.path,
+            title: "5.1 Channel Check",
+            trackNumber: 1,
+            discNumber: 1,
+            duration: 18.0,
+            sampleRate: 48_000,
+            bitDepth: 24,
+            artistName: "YM Pro",
+            albumTitle: "Spatial Test",
+            albumArtworkPath: nil,
+            lyrics: nil,
+            fileSize: nil,
+            bitrate: 448_000,
+            channels: 6,
+            playCount: 0,
+            isFavorite: false,
+            codecName: "EAC3",
+            channelLayout: "5.1",
+            isAtmosJOC: false
+        )
+        play(track: checkTrack, queue: [checkTrack], startIndex: 0, context: .none)
     }
 
     @Published var spatialGainTrim: SpatialGainTrim {
@@ -1022,8 +1094,17 @@ final class PlaybackViewModel: ObservableObject {
             && nextTrack.sampleRate == currentSampleRate
     }
 
+    private static func isSpatialTestTrack(_ track: TrackViewModel?) -> Bool {
+        guard let id = track?.id else { return false }
+        return id == -9001 || id == -9002
+    }
+
     private func nextGaplessTargetIndex() -> Int? {
-        guard !queue.isEmpty, repeatMode != .one else { return nil }
+        guard !queue.isEmpty,
+              repeatMode != .one,
+              !Self.isSpatialTestTrack(currentTrack) else {
+            return nil
+        }
         let nextIndex = queueIndex + 1
         if nextIndex < queue.count {
             return nextIndex
@@ -1609,8 +1690,11 @@ final class PlaybackViewModel: ObservableObject {
 
     func skipNext() {
         guard !queue.isEmpty else { return }
+        let activeTrack = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil)
         let nextIndex = queueIndex + 1
-        if nextIndex < queue.count {
+        if Self.isSpatialTestTrack(activeTrack) && nextIndex >= queue.count {
+            stopAtEndOfQueue()
+        } else if nextIndex < queue.count {
             startLoadingTrack(queue[nextIndex].track, at: nextIndex, context: currentContext)
         } else if repeatMode == .all {
             startLoadingTrack(queue[0].track, at: 0, context: currentContext)
@@ -2604,8 +2688,13 @@ final class PlaybackViewModel: ObservableObject {
         enqueuedGaplessItemId = nil
         nativeGaplessEnqueuedPath = nil
         isPlaying = false
+        let activeTrack = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil)
+        if Self.isSpatialTestTrack(activeTrack) {
+            stopAtEndOfQueue()
+            return
+        }
         if repeatMode == .one,
-           let track = currentTrack ?? (queue.indices.contains(queueIndex) ? queue[queueIndex].track : nil) {
+           let track = activeTrack {
             let targetIndex = queue.indices.contains(queueIndex) ? queueIndex : 0
             resetProgressUI(for: track)
             if isSpatialActive && spatialEngine.isLoaded {

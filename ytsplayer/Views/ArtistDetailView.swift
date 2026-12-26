@@ -13,6 +13,7 @@ struct ArtistDetailView: View {
     @State private var enrichingArtistId: Int64? = nil
     @State private var isBioExpanded = false
     @State private var isBioTruncated = false
+    @State private var showEditArtistSheet = false
     @AppStorage("autoFetchArtistMetadata") private var autoFetchArtistMetadata = true
     let playbackVM: PlaybackViewModel
     var onClose: (() -> Void)? = nil
@@ -183,6 +184,14 @@ struct ArtistDetailView: View {
                             .disabled(tracks.isEmpty)
 
                             Menu {
+                                Button {
+                                    showEditArtistSheet = true
+                                } label: {
+                                    Label("Edit Artist Name…", systemImage: "pencil")
+                                }
+
+                                Divider()
+
                                 Button {
                                     refreshOnlineInfo()
                                 } label: {
@@ -384,6 +393,54 @@ struct ArtistDetailView: View {
                 refreshedArtist = (artistId: currentArtistId, artist: latestArtist)
             }
         }
+        .sheet(isPresented: $showEditArtistSheet) {
+            ArtistNameEditSheet(currentName: displayArtist.name) { newName in
+                await saveEditedArtistName(newName)
+            }
+        }
+    }
+
+    @MainActor
+    private func saveEditedArtistName(_ newName: String) async {
+        let targetId = displayArtist.id
+        let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        guard let result = try? AppDatabase.shared.renameArtist(artistId: targetId, newName: cleanName) else { return }
+
+        let affectedTracks = result.affectedTracks
+        await Task.detached(priority: .utility) {
+            for track in affectedTracks where (track.filePath as NSString).pathExtension.lowercased() == "flac" {
+                _ = UpdateFLACMetadata(
+                    track.filePath,
+                    track.title.isEmpty ? nil : track.title,
+                    cleanName,
+                    (track.albumTitle?.isEmpty == false) ? track.albumTitle : nil,
+                    nil,
+                    0,
+                    UInt32(max(0, track.trackNumber ?? 0)),
+                    UInt32(max(0, track.discNumber ?? 0)),
+                    (track.genre?.isEmpty == false) ? track.genre : nil,
+                    (track.composer?.isEmpty == false) ? track.composer : nil,
+                    (track.comment?.isEmpty == false) ? track.comment : nil,
+                    (track.publisher?.isEmpty == false) ? track.publisher : nil,
+                    (track.isrc?.isEmpty == false) ? track.isrc : nil,
+                    UInt32(max(0, track.bpm ?? 0))
+                )
+            }
+        }.value
+
+        if let latestArtist = try? AppDatabase.shared.fetchArtist(byId: result.updatedArtistId) {
+            refreshedArtist = (artistId: artist.id, artist: latestArtist)
+        }
+        if let latestTracks = try? AppDatabase.shared.fetchTracks(forArtistId: result.updatedArtistId) {
+            refreshedOverride = (artistId: artist.id, tracks: latestTracks)
+        }
+        NotificationCenter.default.post(
+            name: .artistMetadataDidUpdate,
+            object: nil,
+            userInfo: ["artistId": result.updatedArtistId]
+        )
+        NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
     }
 
     @ViewBuilder
@@ -726,5 +783,60 @@ private struct ArtistDetailFlowLayout: Layout {
         let totalHeight = currentY + rowHeight
         let finalWidth = maxWidth.isFinite ? min(maxWidth, usedWidth) : usedWidth
         return (origins, sizes, CGSize(width: finalWidth, height: totalHeight))
+    }
+}
+
+private struct ArtistNameEditSheet: View {
+    let currentName: String
+    let onSave: (String) async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var isSaving = false
+
+    init(currentName: String, onSave: @escaping (String) async -> Void) {
+        self.currentName = currentName
+        self.onSave = onSave
+        self._name = State(initialValue: currentName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Edit Artist Name")
+                .font(.system(size: 16, weight: .bold, design: .rounded))
+
+            Text("Updates the artist name in your library (merging if it already exists) and writes the Artist tag to FLAC tracks.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            TextField("Artist Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button {
+                    guard !isSaving else { return }
+                    isSaving = true
+                    Task { @MainActor in
+                        await onSave(name)
+                        isSaving = false
+                        dismiss()
+                    }
+                } label: {
+                    if isSaving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Save")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
     }
 }

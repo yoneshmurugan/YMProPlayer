@@ -1,8 +1,8 @@
 // SignalPathPopoverView.swift
 // ytsplayer
 //
-// Live audiophile signal path inspector popover with quick output device switcher
-// and Bit-Perfect / Hog Mode controls.
+// Pro-studio live audiophile signal path inspector popover with schematic chain,
+// tabular telemetry, output device switcher, and quick mode pills.
 
 import SwiftUI
 import CoreAudio
@@ -14,9 +14,10 @@ struct SignalPathPopoverView: View {
     @AppStorage("isGaplessEnabled") private var isGaplessEnabled: Bool = true
 
     @State private var outputDevices: [AudioDevice] = CoreAudioController.shared.getAvailableOutputDevices()
-    @State private var isDevicePickerExpanded = false
+    @State private var isSpatialDrawerExpanded = false
     @State private var didCopyCard = false
     @State private var copyFeedbackTask: Task<Void, Never>? = nil
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     var onOpenEqualizer: (() -> Void)? = nil
@@ -29,128 +30,95 @@ struct SignalPathPopoverView: View {
         )
     }
 
-    private var qualityAccent: Color {
-        guard playbackVM.currentTrack != nil else { return .secondary }
-        if details.isMultichannel {
-            return playbackVM.activeAudioPlaybackMode == .spatialBinaural
-                ? Color(red: 0.56, green: 0.78, blue: 1.0)
-                : .cyan
-        }
-        if playbackVM.currentDownsampleRatio > 1 { return .orange }
-        if details.dspActive { return .blue }
-        if details.isBitPerfect { return Color(red: 0.78, green: 0.52, blue: 1.0) }
-        return .cyan
+    private var surfaceCardFill: Color {
+        colorScheme == .light ? Color.black.opacity(0.035) : Color.white.opacity(0.035)
     }
 
-    private var qualityIcon: String {
-        guard playbackVM.currentTrack != nil else { return "waveform" }
-        if details.isMultichannel {
-            return playbackVM.activeAudioPlaybackMode == .spatialBinaural ? "headphones" : "hifispeaker.2.fill"
-        }
-        if playbackVM.currentDownsampleRatio > 1 { return "arrow.down.right.circle.fill" }
-        if details.dspActive { return "slider.horizontal.3" }
-        if details.isBitPerfect { return "sparkles" }
-        return "checkmark.seal.fill"
+    private var surfaceCardStroke: Color {
+        colorScheme == .light ? Color.black.opacity(0.10) : Color.white.opacity(0.09)
     }
 
-    private var dspActive: Bool {
-        details.dspEngineActive
+    private var hairlineColor: Color {
+        colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.07)
+    }
+
+    private var spatialAccent: Color {
+        ThemePalette.accentHighlightPurple(for: colorScheme)
+    }
+
+    private var lockGreen: Color {
+        colorScheme == .light
+            ? Color(red: 0.08, green: 0.56, blue: 0.30)
+            : Color(red: 0.27, green: 0.84, blue: 0.50)
+    }
+
+    private var hogAmber: Color {
+        colorScheme == .light
+            ? Color(red: 0.78, green: 0.44, blue: 0.0)
+            : Color(red: 0.96, green: 0.66, blue: 0.22)
+    }
+
+    private var isSpatialPillActive: Bool {
+        playbackVM.isSpatialAudioEnabled || playbackVM.isSpatialActive || playbackVM.isAppleAtmosActive
     }
 
     var body: some View {
         let info = details
         VStack(alignment: .leading, spacing: 12) {
-            qualityHeader(info)
-
-            Divider()
-                .opacity(0.35)
-
-            // ── Pipeline Stages (Track → Decoder → Resampler → DSP Tree → Output → Device) ──
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    signalStageNode(
-                        icon: "music.note",
-                        title: "Track",
-                        accent: playbackVM.currentTrack != nil ? Color(red: 0.78, green: 0.52, blue: 1.0) : .secondary,
-                        badge: playbackVM.currentTrack == nil ? nil : (info.isAtmosJOC ? "ATMOS" : (info.isMultichannel ? info.channelLayout : (info.isHiRes ? "HI-RES" : "LOSSLESS"))),
-                        lines: playbackVM.currentTrack != nil
-                            ? [info.trackDetail, info.gaplessLabel]
-                            : [info.trackDetail],
-                        showArrowAfter: true
-                    )
-
-                    signalStageNode(
-                        icon: "cpu",
-                        title: "Decoder",
-                        accent: playbackVM.currentTrack != nil ? Color(red: 0.65, green: 0.55, blue: 1.0) : .secondary,
-                        badge: nil,
-                        lines: [info.decoderName],
-                        showArrowAfter: true
-                    )
-
-                    signalStageNode(
-                        icon: "waveform.path",
-                        title: "Resampler",
-                        accent: playbackVM.currentDownsampleRatio > 1 ? .orange : (playbackVM.currentSampleRate > 0 ? .cyan : .secondary),
-                        badge: info.ratioBadge,
-                        lines: [info.resamplerLabel],
-                        showArrowAfter: true
-                    )
-
-                    dspStageTree(info)
-
-                    signalStageNode(
-                        icon: "dot.radiowaves.left.and.right",
-                        title: "Output",
-                        accent: info.isHogMode ? .orange : .cyan,
-                        badge: info.isMultichannel
-                            ? (playbackVM.activeAudioPlaybackMode == .discreteSurround ? (info.channelLayout ?? "LPCM") : "STEREO")
-                            : (info.isHogMode ? "EXCLUSIVE" : "SHARED HAL"),
-                        lines: [
-                            info.outputModeLabel,
-                            info.outputFormatLabel,
-                            info.latencyLabel == "–" ? nil : "Latency: \(info.latencyLabel)"
-                        ].compactMap { $0 },
-                        showArrowAfter: true
-                    )
-
-                    signalStageNode(
-                        icon: "hifispeaker.2.fill",
-                        title: "Output Device",
-                        accent: info.isHogMode ? .orange : Color(red: 0.78, green: 0.52, blue: 1.0),
-                        badge: info.transportLabel,
-                        lines: [info.deviceName],
-                        showArrowAfter: false
-                    )
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(maxHeight: 280)
-
-            Divider()
-                .opacity(0.35)
-
-            // ── Quick Output Device Switcher ──────────────────────────────
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Output Device", systemImage: "speaker.badge.exclamationmark")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(action: {
-                        outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
-                    }) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .semibold))
+            // ── Title Header ─────────────────────────────────────────────
+            HStack(alignment: .center) {
+                Text("Audio Signal Path")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if playbackVM.currentTrack != nil, !info.isMultichannel {
+                    Button {
+                        dismiss()
+                        if let onOpenEqualizer {
+                            onOpenEqualizer()
+                        } else {
+                            NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
+                        }
+                    } label: {
+                        Text("EQ Studio")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("Refresh Output Devices")
+                    .help("Open 10-Band Parametric EQ Studio")
                 }
+            }
+
+            // ── Top Telemetry & Node Schematic Card ─────────────────────
+            schematicSummaryCard(info)
+
+            // ── Tight Monospaced Key-Value Spec Rows ────────────────────
+            VStack(spacing: 0) {
+                specRow("FORMAT", value: formatValue(info))
+                rowDivider
+                specRow("DECODER", value: decoderValue(info))
+                rowDivider
+                specRow("RESAMPLER", value: resamplerValue(info))
+                rowDivider
+                specRow("PROCESSING", value: processingValue(info))
+                rowDivider
+                specRow("BUFFER", value: bufferValue(info))
+            }
+
+            rowDivider
+
+            // ── Output Device Row ────────────────────────────────────────
+            HStack(spacing: 8) {
+                Text("OUTPUT")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .tracking(0.4)
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 8)
 
                 Picker("", selection: $selectedDeviceUID) {
                     let activeName = playbackVM.currentDeviceName
-                    Text("System Default (\(activeName))").tag("")
+                    Text(activeName.isEmpty ? "System Default" : activeName).tag("")
                     Divider()
                     ForEach(outputDevices) { device in
                         Text(device.name).tag(device.uid)
@@ -158,76 +126,78 @@ struct SignalPathPopoverView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(maxWidth: .infinity)
-                .onChange(of: selectedDeviceUID) { newUID in
+                .controlSize(.small)
+                .frame(maxWidth: 210)
+                .onChange(of: selectedDeviceUID) { _, newUID in
                     if newUID.isEmpty || newUID == "system_default" {
                         playbackVM.halEngine.resetToSystemDefault()
                     } else if let dev = outputDevices.first(where: { $0.uid == newUID }) {
                         playbackVM.halEngine.setOutputDevice(to: dev.id, isManualOverride: true)
                     }
                 }
+
+                Button {
+                    outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(surfaceCardFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(surfaceCardStroke, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .help("Refresh Output Devices")
             }
 
-            // ── Bit-Perfect & Hog Mode Toggles ────────────────────────────
-            VStack(spacing: 8) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Bit-Perfect Mode")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Text("Bypass software volume for 1:1 DAC output")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { playbackVM.isBitPerfect },
-                        set: { playbackVM.isBitPerfect = $0 }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+            // ── 3 Horizontal Mode Toggle Pills ──────────────────────────
+            HStack(spacing: 7) {
+                modePill(
+                    title: "BIT-PERFECT",
+                    isActive: playbackVM.isBitPerfect,
+                    activeColor: lockGreen,
+                    help: "Bypass software volume & DSP for 1:1 DAC output"
+                ) {
+                    playbackVM.isBitPerfect.toggle()
                 }
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Hog Mode (Exclusive)")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Text("Lock CoreAudio hardware exclusively for YM Pro")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { playbackVM.isHogMode },
-                        set: { playbackVM.setHogMode($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                modePill(
+                    title: "HOG MODE",
+                    isActive: playbackVM.isHogMode,
+                    activeColor: hogAmber,
+                    help: "Lock CoreAudio hardware exclusively for YM Pro"
+                ) {
+                    playbackVM.setHogMode(!playbackVM.isHogMode)
                 }
 
-                if dspActive || info.isMultichannel {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(info.isMultichannel ? .cyan : .blue)
-                        Text(info.isMultichannel
-                             ? "Stereo Bit-Perfect & Hog Mode are bypassed during multichannel spatial playback."
-                             : "EQ or Crossfeed is active — enabling Bit-Perfect or Hog Mode will turn them off.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                modePill(
+                    title: "SPATIAL",
+                    isActive: isSpatialPillActive,
+                    activeColor: spatialAccent,
+                    help: "Toggle binaural spatial rendering for multichannel tracks"
+                ) {
+                    let next = !playbackVM.isSpatialAudioEnabled
+                    playbackVM.setSpatialAudioEnabled(next)
+                    if !next {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isSpatialDrawerExpanded = false
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(10)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // ── Master Spatial Audio Toggle & Collapsible Controls ────────
-            SpatialAudioControlsSection(vm: playbackVM, isCompact: true, initiallyExpanded: false)
+            rowDivider
+
+            // ── Expandable Spatial Footer ───────────────────────────────
+            spatialFooterSection
         }
         .padding(16)
-        .frame(width: 392)
+        .frame(width: 416)
+        .background(
+            colorScheme == .light
+                ? Color(NSColor.windowBackgroundColor)
+                : Color(red: 0.10, green: 0.10, blue: 0.125)
+        )
         .onAppear {
             outputDevices = CoreAudioController.shared.getAvailableOutputDevices()
         }
@@ -240,36 +210,61 @@ struct SignalPathPopoverView: View {
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Top Summary & Schematic Card
 
-    private func qualityHeader(_ info: SignalPathDetails) -> some View {
-        let accent = qualityAccent
-        return HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(accent.opacity(0.18))
-                    .frame(width: 36, height: 36)
-                Circle()
-                    .stroke(accent.opacity(0.55), lineWidth: 1)
-                    .frame(width: 36, height: 36)
-                Image(systemName: qualityIcon)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(accent)
+    private func schematicSummaryCard(_ info: SignalPathDetails) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(primarySampleRateText(info))
+                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.primary)
+
+                    if let bitText = primaryBitDepthText(info) {
+                        Text(bitText)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(primaryChannelText(info))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.82))
+                }
+                .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                clockStatusIndicator(info)
+
+                shareCardMenu
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(info.qualityTitle)
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                    .foregroundStyle(.primary)
-                Text(info.qualitySubtitle)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            schematicNodeChain(info)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .background(surfaceCardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(surfaceCardStroke, lineWidth: 0.9)
+        )
+    }
 
-            Spacer(minLength: 4)
+    private func clockStatusIndicator(_ info: SignalPathDetails) -> some View {
+        let isIdle = playbackVM.currentTrack == nil && playbackVM.currentHardwareSampleRate <= 0
+        let isResampling = !isIdle && (playbackVM.currentDownsampleRatio > 1 || (info.ratioBadge != nil && info.ratioBadge != "1:1"))
+        let dotColor: Color = isIdle ? .secondary.opacity(0.45) : (isResampling ? hogAmber : lockGreen)
+        let label: String = isIdle ? "STANDBY" : (isResampling ? "RESAMPLED" : "CLOCK LOCK")
 
-            shareCardMenu
+        return HStack(spacing: 4.5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(0.35)
+                .foregroundStyle(isIdle ? Color.secondary.opacity(0.7) : Color.primary.opacity(0.78))
+                .lineLimit(1)
         }
     }
 
@@ -289,29 +284,433 @@ struct SignalPathPopoverView: View {
                 Label("Save Setup Image…", systemImage: "square.and.arrow.down")
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: didCopyCard ? "checkmark" : "square.and.arrow.up")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(didCopyCard ? "Copied" : "Share Card")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            HStack(spacing: 3) {
+                Text(didCopyCard ? "COPIED" : "PNG")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                Image(systemName: didCopyCard ? "checkmark" : "arrow.up.right")
+                    .font(.system(size: 8.5, weight: .semibold))
             }
-            .foregroundStyle(didCopyCard ? Color.green : Color.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .foregroundStyle(didCopyCard ? lockGreen : Color.primary.opacity(0.78))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
             .background(
-                (didCopyCard ? Color.green : Color.primary).opacity(didCopyCard ? 0.14 : 0.06),
-                in: Capsule()
+                didCopyCard ? lockGreen.opacity(0.12) : surfaceCardFill,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
             )
             .overlay(
-                Capsule()
-                    .stroke((didCopyCard ? Color.green : Color.primary).opacity(didCopyCard ? 0.35 : 0.10), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(didCopyCard ? lockGreen.opacity(0.35) : surfaceCardStroke, lineWidth: 0.75)
             )
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Share Signal Path Setup Card")
+        .help("Export Audio Signal Path as PNG")
+    }
+
+    private func schematicNodeChain(_ info: SignalPathDetails) -> some View {
+        let isIdle = playbackVM.currentTrack == nil
+        let nodes: [(label: String, active: Bool, dashed: Bool, accent: Color?)] = [
+            (codecNodeLabel(info), !isIdle, isIdle, nil),
+            (ratioNodeLabel(info), !isIdle, isIdle, nil),
+            (pipelineNodeLabel(info), !isIdle, isIdle, info.isMultichannel ? spatialAccent : (info.isBitPerfect ? lockGreen : nil)),
+            (eqNodeLabel(info), !info.isMultichannel && (playbackVM.eqEnabled || playbackVM.crossfeedEnabled), info.isMultichannel || (!playbackVM.eqEnabled && !playbackVM.crossfeedEnabled), nil),
+            (outputShortLabel(info), playbackVM.currentHardwareSampleRate > 0 || !isIdle, isIdle && playbackVM.currentHardwareSampleRate <= 0, nil)
+        ]
+
+        return HStack(spacing: 0) {
+            ForEach(Array(nodes.enumerated()), id: \.offset) { idx, node in
+                schematicNode(
+                    node.label,
+                    isActive: node.active,
+                    isDashed: node.dashed,
+                    accent: node.accent
+                )
+                if idx < nodes.count - 1 {
+                    Rectangle()
+                        .fill(hairlineColor.opacity(1.8))
+                        .frame(height: 1)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func schematicNode(_ text: String, isActive: Bool, isDashed: Bool, accent: Color?) -> some View {
+        let borderColor: Color = {
+            if isDashed {
+                return colorScheme == .light ? Color.black.opacity(0.18) : Color.white.opacity(0.18)
+            }
+            if let accent {
+                return accent.opacity(0.45)
+            }
+            return colorScheme == .light ? Color.black.opacity(0.24) : Color.white.opacity(0.26)
+        }()
+
+        let fillColor: Color = {
+            if isDashed { return .clear }
+            if let accent { return accent.opacity(0.10) }
+            return colorScheme == .light ? Color.black.opacity(0.04) : Color.white.opacity(0.045)
+        }()
+
+        return Text(text)
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .tracking(0.2)
+            .foregroundStyle(isDashed ? Color.secondary.opacity(0.65) : Color.primary.opacity(isActive ? 0.90 : 0.65))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 4)
+            .background(fillColor, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay {
+                if isDashed {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(borderColor, style: StrokeStyle(lineWidth: 0.9, dash: [2.5, 2]))
+                } else {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 0.9)
+                }
+            }
+    }
+
+    // MARK: - Spec Table & Controls
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(hairlineColor)
+            .frame(height: 0.75)
+    }
+
+    private func specRow(_ key: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(key)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .tracking(0.45)
+                .foregroundStyle(.secondary.opacity(0.85))
+                .fixedSize()
+
+            Spacer(minLength: 8)
+
+            Text(value)
+                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                .foregroundStyle(.primary.opacity(0.90))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.vertical, 6.5)
+    }
+
+    private func modePill(
+        title: String,
+        isActive: Bool,
+        activeColor: Color,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5.5) {
+                Circle()
+                    .fill(isActive ? activeColor : Color.secondary.opacity(0.45))
+                    .frame(width: 5.5, height: 5.5)
+                Text(title)
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.35)
+                    .foregroundStyle(isActive ? Color.primary : Color.secondary.opacity(0.80))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 29)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isActive ? activeColor.opacity(colorScheme == .light ? 0.12 : 0.14) : surfaceCardFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isActive ? activeColor.opacity(colorScheme == .light ? 0.42 : 0.36) : surfaceCardStroke,
+                        lineWidth: 0.85
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .help(help)
+    }
+
+    // MARK: - Expandable Spatial Footer
+
+    private var spatialFooterSummary: String {
+        let shortMode: String = {
+            switch playbackVM.spatialMode {
+            case .off: return "Off"
+            case .default: return "Default"
+            case .movie: return "Movie"
+            case .dryStudio: return "Dry Studio"
+            }
+        }()
+        if playbackVM.useAppleAtmosDecoder || playbackVM.isAppleAtmosActive {
+            return "Spatial: \(shortMode) · System Atmos (Beta)"
+        }
+        return "Spatial: \(shortMode)"
+    }
+
+    private var spatialFooterSection: some View {
+        VStack(alignment: .leading, spacing: isSpatialDrawerExpanded ? 10 : 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isSpatialDrawerExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(spatialFooterSummary)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Image(systemName: isSpatialDrawerExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+
+            if isSpatialDrawerExpanded {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Text("RENDERER")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .tracking(0.35)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            playbackVM.playSpatialChannelCheckAudio()
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 8))
+                                Text("Test 5.1")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            }
+                            .foregroundStyle(spatialAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(spatialAccent.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().strokeBorder(spatialAccent.opacity(0.30), lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help("Play YM Pro 5.1 Channel Check (E-AC-3)")
+                    }
+
+                    Picker("", selection: $playbackVM.spatialMode) {
+                        ForEach([SpatialAudioMode.off, .default, .dryStudio, .movie], id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 10) {
+                        Text("TRIM")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .tracking(0.35)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $playbackVM.spatialGainTrim) {
+                            ForEach(SpatialGainTrim.allCases, id: \.self) { trim in
+                                Text(trim.displayName).tag(trim)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                    }
+
+                    Toggle(isOn: $playbackVM.hdmiDiscreteSurroundEnabled) {
+                        Text("Discrete HDMI 5.1/7.1 LPCM")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+
+                    Toggle(isOn: $playbackVM.useAppleAtmosDecoder) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("System Spatial Engine (Beta)")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("Atmos JOC tracks only; Renderer Mode still applies to 5.1/7.1.")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+                .padding(10)
+                .background(surfaceCardFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(surfaceCardStroke, lineWidth: 0.75))
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    // MARK: - Formatting Helpers
+
+    private func primarySampleRateText(_ info: SignalPathDetails) -> String {
+        let hz = playbackVM.currentTrack != nil
+            ? Double(playbackVM.activeSampleRateValue > 0 ? playbackVM.activeSampleRateValue : playbackVM.currentSampleRate)
+            : playbackVM.currentHardwareSampleRate
+        guard hz > 0 else { return "Standby" }
+        return String(format: "%.1f kHz", hz / 1000.0)
+    }
+
+    private func primaryBitDepthText(_ info: SignalPathDetails) -> String? {
+        guard let track = playbackVM.currentTrack else { return nil }
+        let depth = playbackVM.currentBitDepth > 0 ? playbackVM.currentBitDepth : track.bitDepth
+        return depth > 0 ? "\(depth)-BIT" : nil
+    }
+
+    private func primaryChannelText(_ info: SignalPathDetails) -> String {
+        guard let track = playbackVM.currentTrack else { return "2.0 CH" }
+        if info.isMultichannel, let layout = info.channelLayout, !layout.isEmpty {
+            return "\(layout) CH"
+        }
+        return track.channels == 2 ? "2.0 CH" : "\(track.channels) CH"
+    }
+
+    private func codecNodeLabel(_ info: SignalPathDetails) -> String {
+        guard let track = playbackVM.currentTrack else { return "IDLE" }
+        if let codec = track.codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !codec.isEmpty {
+            return codec.uppercased()
+        }
+        let ext = (track.filePath as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? "PCM" : ext
+    }
+
+    private func ratioNodeLabel(_ info: SignalPathDetails) -> String {
+        guard playbackVM.currentTrack != nil else { return "–" }
+        if let badge = info.ratioBadge, !badge.isEmpty {
+            return badge.replacingOccurrences(of: " kHz", with: "")
+        }
+        return "1:1"
+    }
+
+    private func pipelineNodeLabel(_ info: SignalPathDetails) -> String {
+        guard playbackVM.currentTrack != nil else { return "STANDBY" }
+        if info.isMultichannel {
+            if playbackVM.isAppleAtmosActive { return "SPATIAL" }
+            switch playbackVM.activeAudioPlaybackMode {
+            case .spatialBinaural: return "SPATIAL"
+            case .discreteSurround: return "LPCM"
+            case .multichannelDownmix: return "DOWNMIX"
+            case .stereoBitPerfect: return "DIRECT"
+            }
+        }
+        if playbackVM.isBitPerfect { return "BIT-PERF" }
+        if info.dspEngineActive { return "DSP 32F" }
+        return "DIRECT"
+    }
+
+    private func eqNodeLabel(_ info: SignalPathDetails) -> String {
+        if info.isMultichannel { return "EQ OFF" }
+        if playbackVM.eqEnabled && playbackVM.crossfeedEnabled { return "EQ+CF" }
+        if playbackVM.eqEnabled { return "EQ ON" }
+        if playbackVM.crossfeedEnabled { return "XFEED" }
+        return "EQ OFF"
+    }
+
+    private func outputShortLabel(_ info: SignalPathDetails) -> String {
+        let lower = info.deviceName.lowercased()
+        let transport = info.transportLabel.lowercased()
+        if lower.contains("headphone") || lower.contains("airpod") || lower.contains("ear") {
+            return "EXT HP"
+        }
+        if transport.contains("hdmi") || lower.contains("hdmi") { return "HDMI" }
+        if transport.contains("bluetooth") { return "BT" }
+        if transport.contains("usb") || lower.contains("dac") { return "USB DAC" }
+        if lower.contains("speaker") { return "SPKR" }
+        return "OUT"
+    }
+
+    private func formatValue(_ info: SignalPathDetails) -> String {
+        guard let track = playbackVM.currentTrack else { return "No track loaded" }
+        var parts: [String] = []
+        if info.isAtmosJOC {
+            parts.append("E-AC-3 JOC")
+        } else if let codec = track.codecName?.trimmingCharacters(in: .whitespacesAndNewlines), !codec.isEmpty {
+            parts.append(codec)
+        } else {
+            let ext = (track.filePath as NSString).pathExtension.uppercased()
+            if !ext.isEmpty { parts.append(ext) }
+        }
+        if let br = SignalPathFormatting.formatBitrate(track.bitrate) {
+            parts.append(br)
+        } else if !info.isMultichannel && track.bitDepth > 0 {
+            parts.append("\(track.bitDepth)-bit")
+        }
+        return parts.isEmpty ? info.sourceFormat : parts.joined(separator: " · ")
+    }
+
+    private func decoderValue(_ info: SignalPathDetails) -> String {
+        if playbackVM.isAppleAtmosActive { return "AVPlayer System Spatial" }
+        return info.decoderName
+    }
+
+    private func resamplerValue(_ info: SignalPathDetails) -> String {
+        guard playbackVM.currentTrack != nil else { return "Standby" }
+        if playbackVM.currentDownsampleRatio > 1 || (info.ratioBadge != nil && info.ratioBadge != "1:1") {
+            return info.resamplerLabel
+        }
+        let hz = playbackVM.currentHardwareSampleRate > 0
+            ? playbackVM.currentHardwareSampleRate
+            : Double(playbackVM.activeSampleRateValue > 0 ? playbackVM.activeSampleRateValue : playbackVM.currentSampleRate)
+        if hz > 0 {
+            let rate = abs((hz / 1000.0) - (hz / 1000.0).rounded()) < 0.01
+                ? "\(Int((hz / 1000.0).rounded())) kHz"
+                : String(format: "%.1f kHz", hz / 1000.0)
+            return "Disabled (Native \(rate))"
+        }
+        return "Disabled"
+    }
+
+    private func processingValue(_ info: SignalPathDetails) -> String {
+        if info.isMultichannel { return "EQ / XFeed / RG Bypassed" }
+        if playbackVM.isBitPerfect { return "EQ / XFeed / RG Bypassed" }
+        var active: [String] = []
+        if playbackVM.eqEnabled { active.append("EQ") }
+        if playbackVM.crossfeedEnabled { active.append("XFeed") }
+        if playbackVM.activeReplayGainDB != nil { active.append("RG") }
+        if active.isEmpty { return "EQ / XFeed / RG Bypassed" }
+        return "\(active.joined(separator: " · ")) (32-bit Float)"
+    }
+
+    private func bufferValue(_ info: SignalPathDetails) -> String {
+        let hz = playbackVM.currentHardwareSampleRate > 0
+            ? playbackVM.currentHardwareSampleRate
+            : Double(playbackVM.activeSampleRateValue > 0 ? playbackVM.activeSampleRateValue : 48_000)
+        let tel = playbackVM.halEngine.currentOutputTelemetry(sampleRateHz: hz > 0 ? hz : 48_000)
+        if info.isMultichannel {
+            let ms = playbackVM.spatialLatencySeconds > 0 ? playbackVM.spatialLatencySeconds * 1000.0 : tel.latencyMs
+            let spl = tel.bufferFrameSize > 0 ? "\(tel.bufferFrameSize) spl" : "512 spl"
+            if ms > 0 {
+                return "\(spl) · \(String(format: "%.1f", ms)) ms total"
+            }
+            return "\(spl) · System Buffer"
+        }
+        if tel.bufferFrameSize > 0 && tel.latencyMs > 0 {
+            return "\(tel.bufferFrameSize) spl · \(String(format: "%.1f", tel.latencyMs)) ms total"
+        }
+        if tel.bufferFrameSize > 0 {
+            return "\(tel.bufferFrameSize) spl · \(String(format: "%.1f", tel.bufferMs)) ms"
+        }
+        return info.latencyLabel == "–" ? "Standby" : info.latencyLabel
     }
 
     private func showCopiedFeedback() {
@@ -326,154 +725,5 @@ struct SignalPathPopoverView: View {
                 didCopyCard = false
             }
         }
-    }
-
-    private func signalStageNode(
-        icon: String,
-        title: String,
-        accent: Color,
-        badge: String?,
-        lines: [String],
-        showArrowAfter: Bool
-    ) -> some View {
-        HStack(alignment: .top, spacing: 11) {
-            VStack(spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(accent.opacity(0.16))
-                        .frame(width: 24, height: 24)
-                    Image(systemName: icon)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-
-                if showArrowAfter {
-                    arrowConnector(height: 18)
-                }
-            }
-            .frame(width: 24)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(.primary)
-
-                    if let badge, !badge.isEmpty {
-                        Text(badge)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(accent.opacity(0.14), in: Capsule())
-                    }
-
-                    Spacer(minLength: 0)
-                }
-
-                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                    Text(line)
-                        .font(.system(size: 11, weight: idx == 0 ? .medium : .regular, design: .monospaced))
-                        .foregroundStyle(idx == 0 ? Color.primary.opacity(0.90) : Color.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(.bottom, showArrowAfter ? 8 : 2)
-        }
-    }
-
-    private func dspStageTree(_ info: SignalPathDetails) -> some View {
-        let accent: Color = info.dspActive ? .blue : .secondary
-        return HStack(alignment: .top, spacing: 11) {
-            VStack(spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(accent.opacity(0.16))
-                        .frame(width: 24, height: 24)
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-
-                // Continuous vertical rail spanning the DSP sub-parameters ending in a directional arrow
-                Rectangle()
-                    .fill(Color.primary.opacity(0.22))
-                    .frame(width: 1.5)
-                    .frame(maxHeight: .infinity)
-                    .padding(.vertical, 2)
-
-                Image(systemName: "arrowtriangle.down.fill")
-                    .font(.system(size: 6.5))
-                    .foregroundStyle(Color.primary.opacity(0.38))
-                    .padding(.bottom, 2)
-            }
-            .frame(width: 24)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(info.isMultichannel ? "Renderer" : "DSP")
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(.primary)
-
-                    Text(info.isMultichannel ? (info.dspActive ? "SPATIAL" : "DOWNMIX") : (info.dspActive ? "FLOAT32" : "BYPASS"))
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(accent.opacity(0.14), in: Capsule())
-
-                    Spacer(minLength: 4)
-
-                    if !info.isMultichannel {
-                        Button("Studio…") {
-                            dismiss()
-                            if let onOpenEqualizer {
-                                onOpenEqualizer()
-                            } else {
-                                NotificationCenter.default.post(name: .openEqualizerStudio, object: nil)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.accentColor)
-                    }
-                }
-
-                Text(info.dspFormatLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.primary.opacity(0.9))
-
-                dspSubParam("Equalizer", value: info.equalizerDetail)
-                dspSubParam("Crossfeed", value: info.crossfeedDetail)
-                dspSubParam("ReplayGain", value: info.replayGainDetail)
-                dspSubParam("Volume Control", value: info.volumeDetail)
-                dspSubParam("Buffers", value: info.buffersLabel)
-            }
-            .padding(.bottom, 8)
-        }
-    }
-
-    private func dspSubParam(_ label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label)
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                .foregroundStyle(.primary.opacity(0.92))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func arrowConnector(height: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.22))
-                .frame(width: 1.5, height: max(6, height - 6))
-            Image(systemName: "arrowtriangle.down.fill")
-                .font(.system(size: 6.5))
-                .foregroundStyle(Color.primary.opacity(0.38))
-        }
-        .padding(.top, 2)
     }
 }

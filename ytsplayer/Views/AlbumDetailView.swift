@@ -7,17 +7,35 @@ struct AlbumDetailView: View {
     let album: AlbumViewModel
     let initialTracks: [TrackViewModel]
     @State private var refreshedOverride: (albumId: Int64, tracks: [TrackViewModel])? = nil
+    @State private var refreshedAlbum: AlbumViewModel? = nil
+    @State private var isFetchingInfo = false
+    @State private var fetchInfoMessage: String? = nil
+    @State private var showEditAlbumSheet = false
     let playbackVM: PlaybackViewModel
     var onClose: (() -> Void)? = nil
     
     @Environment(\.heroNamespace) private var heroNamespace
     @EnvironmentObject var themeManager: ThemeManager
 
+    private var displayAlbum: AlbumViewModel {
+        if let refreshedAlbum, refreshedAlbum.id == album.id {
+            return refreshedAlbum
+        }
+        return album
+    }
+
     private var tracks: [TrackViewModel] {
         if let refreshedOverride, refreshedOverride.albumId == album.id {
             return refreshedOverride.tracks
         }
         return initialTracks
+    }
+
+    private var hasAlbumMetadata: Bool {
+        cleaned(displayAlbum.releaseDate) != nil ||
+        cleaned(displayAlbum.genre) != nil ||
+        cleaned(displayAlbum.recordLabel) != nil ||
+        cleaned(displayAlbum.summary) != nil
     }
 
     init(album: AlbumViewModel, tracks: [TrackViewModel], playbackVM: PlaybackViewModel, onClose: (() -> Void)? = nil) {
@@ -66,57 +84,97 @@ struct AlbumDetailView: View {
                                 .shadow(color: .black.opacity(0.5), radius: 16)
                                 .contextMenu {
                                     AlbumDetailContextMenu(
-                                        album: album,
+                                        album: displayAlbum,
                                         tracks: tracks,
-                                        playbackVM: playbackVM
+                                        playbackVM: playbackVM,
+                                        onToggleFavorite: toggleFavoriteAlbum,
+                                        onFetchInfo: fetchAlbumInfo
                                     )
                                 }
                             
                             AlbumCornerFormatBadges(
-                                isHiRes: album.isHiRes,
-                                hasDolby: album.hasDolby,
+                                isHiRes: displayAlbum.isHiRes,
+                                hasDolby: displayAlbum.hasDolby,
                                 badgeHeight: 24
                             )
                             .padding(8)
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(album.title)
+                            Text(displayAlbum.title)
                                 .font(.system(size: 24, weight: .bold, design: .rounded))
                                 .foregroundStyle(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .minimumScaleFactor(0.8)
-                        if let artist = album.artistName {
+                        if let artist = displayAlbum.artistName {
                             Text(artist)
                                 .font(.system(size: 15, design: .rounded))
                                 .foregroundStyle(.primary.opacity(0.75))
                         }
                         HStack(spacing: 10) {
-                            if let year = album.year {
+                            if let year = displayAlbum.year {
                                 Text(String(year))
                                     .font(.system(size: 12))
                                     .foregroundStyle(.primary.opacity(0.55))
                             }
-                            Text("\(album.trackCount) tracks")
+                            Text("\(displayAlbum.trackCount) tracks")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.primary.opacity(0.55))
                         }
 
-                        // Play all button
-                        Button(action: playAll) {
-                            Label("Play All", systemImage: "play.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: true)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 7)
-                                .background(Color.primary.opacity(0.15))
-                                .clipShape(Capsule())
-                                .overlay(Capsule().stroke(Color.primary.opacity(0.3), lineWidth: 1))
+                        // Action Controls: Play All, Shuffle, Repeat, Favorite
+                        HStack(spacing: 8) {
+                            Button(action: playAll) {
+                                Label("Play All", systemImage: "play.fill")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: true)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6.5)
+                                    .background(themeManager.accentColor.color)
+                                    .foregroundStyle(.white)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .disabled(tracks.isEmpty)
+
+                            Button(action: shuffleAll) {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .frame(width: 30, height: 30)
+                                    .background(Color.primary.opacity(0.12), in: Circle())
+                                    .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.primary)
+                            .help("Shuffle Play")
+                            .disabled(tracks.isEmpty)
+
+                            AlbumDetailRepeatButton(playbackVM: playbackVM, accentColor: themeManager.accentColor.color)
+
+                            Button(action: toggleFavoriteAlbum) {
+                                Image(systemName: displayAlbum.isFavorite ? "heart.fill" : "heart")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(displayAlbum.isFavorite ? Color.pink : .primary)
+                                    .frame(width: 30, height: 30)
+                                    .background(Color.primary.opacity(0.12), in: Circle())
+                                    .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+                            .help(displayAlbum.isFavorite ? "Undo Favorite Album" : "Favorite Album")
+
+                            Button(action: { showEditAlbumSheet = true }) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 30, height: 30)
+                                    .background(Color.primary.opacity(0.12), in: Circle())
+                                    .overlay(Circle().stroke(Color.primary.opacity(0.22), lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Edit Album Info & Track Metadata")
                         }
-                        .buttonStyle(.plain)
-                        .fixedSize()
-                        .foregroundStyle(.primary)
                     }
                     Spacer()
                 }
@@ -149,25 +207,32 @@ struct AlbumDetailView: View {
                 )
             )
 
-            // ── Track List ─────────────────────────────────────────────────
-            List(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                AlbumTrackRow(
-                    track: track,
-                    isPlaying: playbackVM.currentTrack?.id == track.id && playbackVM.isPlaying,
-                    playbackVM: playbackVM,
-                    onPlayNext: { playbackVM.playNext(track) },
-                    onEnqueue: { playbackVM.enqueue(track) },
-                    allTracks: tracks,
-                    index: index
-                )
-                .listRowBackground(
-                    playbackVM.currentTrack?.id == track.id
-                        ? themeManager.accentColor.color.opacity(0.12)
-                        : Color.clear
-                )
-                .onTapGesture {
-                    playbackVM.play(track: track, queue: tracks, startIndex: index, context: .album(albumId: album.id))
+            // ── Track List & Metadata Footer ───────────────────────────────
+            List {
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                    AlbumTrackRow(
+                        track: track,
+                        isPlaying: playbackVM.currentTrack?.id == track.id && playbackVM.isPlaying,
+                        playbackVM: playbackVM,
+                        onPlayNext: { playbackVM.playNext(track) },
+                        onEnqueue: { playbackVM.enqueue(track) },
+                        allTracks: tracks,
+                        index: index
+                    )
+                    .listRowBackground(
+                        playbackVM.currentTrack?.id == track.id
+                            ? themeManager.accentColor.color.opacity(0.12)
+                            : Color.clear
+                    )
+                    .onTapGesture {
+                        playbackVM.play(track: track, queue: tracks, startIndex: index, context: .album(albumId: displayAlbum.id))
+                    }
                 }
+
+                albumMetadataFooter
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 20, trailing: 16))
             }
             .listStyle(.plain)
         }
@@ -176,12 +241,263 @@ struct AlbumDetailView: View {
         .liquidGlassBackground(cornerRadius: 24)
         .onChange(of: album.id) { _ in
             refreshedOverride = nil
+            refreshedAlbum = nil
+            fetchInfoMessage = nil
+            isFetchingInfo = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidUpdate)) { _ in
             let currentAlbumId = album.id
             if let refreshed = try? AppDatabase.shared.fetchTracks(forAlbumId: currentAlbumId) {
                 refreshedOverride = (albumId: currentAlbumId, tracks: refreshed)
             }
+            if let latestAlbum = try? AppDatabase.shared.fetchAlbum(byId: currentAlbumId) {
+                refreshedAlbum = latestAlbum
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .albumMetadataDidUpdate)) { notification in
+            let currentAlbumId = album.id
+            if let updatedId = notification.userInfo?["albumId"] as? Int64, updatedId != currentAlbumId {
+                return
+            }
+            if let latestAlbum = try? AppDatabase.shared.fetchAlbum(byId: currentAlbumId) {
+                refreshedAlbum = latestAlbum
+            }
+        }
+        .sheet(isPresented: $showEditAlbumSheet) {
+            AlbumMetadataEditSheet(album: displayAlbum) { title, genre, year, releaseDate, recordLabel, summary in
+                await saveEditedAlbum(
+                    title: title,
+                    genre: genre,
+                    year: year,
+                    releaseDate: releaseDate,
+                    recordLabel: recordLabel,
+                    summary: summary
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var albumMetadataFooter: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("About Album")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary.opacity(0.85))
+                Spacer()
+                if isFetchingInfo {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button(action: { showEditAlbumSheet = true }) {
+                    Label("Edit", systemImage: "pencil")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.primary.opacity(0.85))
+                .help("Edit Album Details")
+
+                Button(action: fetchAlbumInfo) {
+                    Label(
+                        displayAlbum.metadataUpdatedAt == nil ? "Fetch Info" : "Refresh",
+                        systemImage: displayAlbum.metadataUpdatedAt == nil ? "arrow.down.circle" : "arrow.clockwise"
+                    )
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.primary.opacity(0.85))
+                .disabled(isFetchingInfo)
+            }
+
+            if let fetchInfoMessage {
+                Text(fetchInfoMessage)
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(.secondary)
+            }
+
+            if hasAlbumMetadata {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let summary = cleaned(displayAlbum.summary) {
+                        Text(summary)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(2.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let releaseDate = cleaned(displayAlbum.releaseDate) {
+                            metadataRow(label: "Release Date", value: releaseDate)
+                        }
+                        if let genre = cleaned(displayAlbum.genre) {
+                            metadataRow(label: "Genre", value: genre)
+                        }
+                        if let recordLabel = cleaned(displayAlbum.recordLabel) {
+                            metadataRow(label: "Label", value: recordLabel)
+                        }
+                    }
+                    .padding(.top, cleaned(displayAlbum.summary) != nil ? 4 : 0)
+                }
+            } else if !isFetchingInfo && fetchInfoMessage == nil {
+                Text("Fetch online release date, genre, label, and album summary.")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func metadataRow(label: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(.secondary)
+                .frame(width: 78, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(.primary.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func cleaned(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func shuffleAll() {
+        guard !tracks.isEmpty else { return }
+        playbackVM.playShuffled(tracks: tracks)
+    }
+
+    private func toggleFavoriteAlbum() {
+        let targetId = displayAlbum.id
+        if let newState = try? AppDatabase.shared.toggleAlbumFavorite(forAlbumId: targetId) {
+            var updated = displayAlbum
+            updated.isFavorite = newState
+            refreshedAlbum = updated
+            if let refreshed = try? AppDatabase.shared.fetchTracks(forAlbumId: targetId) {
+                refreshedOverride = (albumId: targetId, tracks: refreshed)
+            }
+            NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+        }
+    }
+
+    @MainActor
+    private func saveEditedAlbum(
+        title: String,
+        genre: String?,
+        year: Int?,
+        releaseDate: String?,
+        recordLabel: String?,
+        summary: String?
+    ) async {
+        let targetId = displayAlbum.id
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return }
+        guard let result = try? AppDatabase.shared.renameOrUpdateAlbum(
+            albumId: targetId,
+            newTitle: cleanTitle,
+            newGenre: genre,
+            newYear: year,
+            newReleaseDate: releaseDate,
+            newRecordLabel: recordLabel,
+            newSummary: summary
+        ) else { return }
+
+        // Write updated album/genre/year tags to FLAC files on disk off the main thread.
+        let affectedTracks = result.affectedTracks
+        await Task.detached(priority: .utility) {
+            for track in affectedTracks where (track.filePath as NSString).pathExtension.lowercased() == "flac" {
+                let effectiveGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveYear = UInt32(max(0, year ?? 0))
+                _ = UpdateFLACMetadata(
+                    track.filePath,
+                    track.title.isEmpty ? nil : track.title,
+                    (track.artistName?.isEmpty == false) ? track.artistName : nil,
+                    cleanTitle,
+                    nil,
+                    effectiveYear,
+                    UInt32(max(0, track.trackNumber ?? 0)),
+                    UInt32(max(0, track.discNumber ?? 0)),
+                    (effectiveGenre?.isEmpty == false) ? effectiveGenre : nil,
+                    (track.composer?.isEmpty == false) ? track.composer : nil,
+                    (track.comment?.isEmpty == false) ? track.comment : nil,
+                    (track.publisher?.isEmpty == false) ? track.publisher : nil,
+                    (track.isrc?.isEmpty == false) ? track.isrc : nil,
+                    UInt32(max(0, track.bpm ?? 0))
+                )
+            }
+        }.value
+
+        if let latestAlbum = try? AppDatabase.shared.fetchAlbum(byId: result.updatedAlbumId) {
+            refreshedAlbum = latestAlbum
+        }
+        if let latestTracks = try? AppDatabase.shared.fetchTracks(forAlbumId: result.updatedAlbumId) {
+            refreshedOverride = (albumId: album.id, tracks: latestTracks)
+        }
+        NotificationCenter.default.post(
+            name: .albumMetadataDidUpdate,
+            object: nil,
+            userInfo: ["albumId": result.updatedAlbumId]
+        )
+        NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+    }
+
+    @MainActor
+    private func fetchAlbumInfo() {
+        guard !isFetchingInfo else { return }
+        let targetAlbum = displayAlbum
+        let targetId = targetAlbum.id
+        isFetchingInfo = true
+        fetchInfoMessage = nil
+        Task { @MainActor in
+            defer { isFetchingInfo = false }
+            guard let metadata = await ArtistMetadataService.shared.fetchAlbumDetails(
+                title: targetAlbum.title,
+                artist: targetAlbum.artistName ?? "",
+                year: targetAlbum.year
+            ) else {
+                if album.id == targetId {
+                    fetchInfoMessage = "No online details found (offline or unavailable)."
+                }
+                return
+            }
+            try? AppDatabase.shared.updateAlbumMetadata(
+                albumId: targetId,
+                releaseDate: metadata.releaseDate,
+                recordLabel: metadata.recordLabel,
+                summary: metadata.summary,
+                genre: metadata.genre
+            )
+            if album.id == targetId {
+                if let latest = try? AppDatabase.shared.fetchAlbum(byId: targetId) {
+                    refreshedAlbum = latest
+                }
+                fetchInfoMessage = nil
+            }
+            NotificationCenter.default.post(
+                name: .albumMetadataDidUpdate,
+                object: nil,
+                userInfo: ["albumId": targetId]
+            )
         }
     }
 
@@ -226,6 +542,8 @@ struct AlbumDetailContextMenu: View {
     let album: AlbumViewModel
     let tracks: [TrackViewModel]
     let playbackVM: PlaybackViewModel
+    var onToggleFavorite: (() -> Void)? = nil
+    var onFetchInfo: (() -> Void)? = nil
     
     @EnvironmentObject var playlistManager: PlaylistManager
     @Environment(\.openWindow) var openWindow
@@ -284,6 +602,23 @@ struct AlbumDetailContextMenu: View {
             Label("Add to Playlist", systemImage: "text.badge.plus")
         }
         Divider()
+        Button {
+            if let onToggleFavorite {
+                onToggleFavorite()
+            } else if (try? AppDatabase.shared.toggleAlbumFavorite(forAlbumId: album.id)) != nil {
+                NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
+            }
+        } label: {
+            Label(
+                album.isFavorite ? "Undo Favorite Album" : "Favorite Album",
+                systemImage: album.isFavorite ? "heart.slash" : "heart"
+            )
+        }
+        if let onFetchInfo {
+            Button(action: onFetchInfo) {
+                Label("Fetch Album Info", systemImage: "info.circle")
+            }
+        }
         Button {
             if let artist = LibraryFinderHelper.firstArtist(forAlbumId: album.id) {
                 playbackVM.navigateToArtist(artist)
@@ -447,5 +782,120 @@ struct AlbumTrackRow: View {
             return .yellow
         }
         return .blue
+    }
+}
+
+private struct AlbumDetailRepeatButton: View {
+    @ObservedObject var playbackVM: PlaybackViewModel
+    let accentColor: Color
+
+    private var isActive: Bool {
+        playbackVM.repeatMode != .off
+    }
+
+    var body: some View {
+        Button {
+            playbackVM.cycleRepeatMode()
+        } label: {
+            Image(systemName: playbackVM.repeatMode.systemImage)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isActive ? accentColor : .primary)
+                .frame(width: 30, height: 30)
+                .background(Color.primary.opacity(0.12), in: Circle())
+                .overlay(Circle().stroke(isActive ? accentColor.opacity(0.45) : Color.primary.opacity(0.22), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .help(playbackVM.repeatMode.helpText)
+    }
+}
+
+private struct AlbumMetadataEditSheet: View {
+    let album: AlbumViewModel
+    let onSave: (String, String?, Int?, String?, String?, String?) async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var genre: String
+    @State private var yearText: String
+    @State private var releaseDate: String
+    @State private var recordLabel: String
+    @State private var summary: String
+    @State private var isSaving = false
+
+    init(album: AlbumViewModel, onSave: @escaping (String, String?, Int?, String?, String?, String?) async -> Void) {
+        self.album = album
+        self.onSave = onSave
+        self._title = State(initialValue: album.title)
+        self._genre = State(initialValue: album.genre ?? "")
+        self._yearText = State(initialValue: album.year.map(String.init) ?? "")
+        self._releaseDate = State(initialValue: album.releaseDate ?? "")
+        self._recordLabel = State(initialValue: album.recordLabel ?? "")
+        self._summary = State(initialValue: album.summary ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Edit Album Info")
+                .font(.system(size: 16, weight: .bold, design: .rounded))
+
+            Text("Updates album details and writes Title/Genre/Year tags to FLAC tracks inside this album.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            Form {
+                TextField("Album Title", text: $title)
+                TextField("Genre", text: $genre)
+                TextField("Year", text: $yearText)
+                TextField("Release Date", text: $releaseDate)
+                TextField("Record Label", text: $recordLabel)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Summary")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $summary)
+                        .font(.system(size: 12))
+                        .frame(minHeight: 80)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    guard !isSaving else { return }
+                    isSaving = true
+                    let parsedYear = Int(yearText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    Task { @MainActor in
+                        await onSave(
+                            title,
+                            genre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : genre,
+                            parsedYear,
+                            releaseDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : releaseDate,
+                            recordLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : recordLabel,
+                            summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : summary
+                        )
+                        isSaving = false
+                        dismiss()
+                    }
+                } label: {
+                    if isSaving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Save")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving)
+            }
+        }
+        .padding(20)
+        .frame(width: 440, height: 480)
     }
 }
