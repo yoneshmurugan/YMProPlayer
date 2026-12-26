@@ -15,6 +15,84 @@ public let supportedAudioExtensions: Set<String> = [
     "flac", "mp3", "wav", "m4a", "aac", "alac", "mp4", "ac3", "eac3", "ec3"
 ]
 
+enum ScanThrottleMode: String, CaseIterable, Codable, Sendable {
+    case auto = "auto"
+    case localFast = "localFast"
+    case cloudSafe = "cloudSafe"
+
+    static let userDefaultsKey = "libraryScanThrottleMode"
+    static let lightweightCloudScanDefaultsKey = "libraryLightweightCloudScan"
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Auto (Recommended)"
+        case .localFast: return "Local Fast (5x)"
+        case .cloudSafe: return "Cloud Safe (1x)"
+        }
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> ScanThrottleMode {
+        guard let raw = defaults.string(forKey: userDefaultsKey),
+              let mode = ScanThrottleMode(rawValue: raw) else {
+            return .auto
+        }
+        return mode
+    }
+}
+
+struct ScanExecutionProfile: Equatable, Sendable {
+    let isCloudSafe: Bool
+    let concurrency: Int
+    let batchSize: Int
+    let interFileDelayNanoseconds: UInt64
+    let interBatchDelayNanoseconds: UInt64
+    let lightweightCloudMode: Bool
+
+    static let localFast = ScanExecutionProfile(
+        isCloudSafe: false,
+        concurrency: 5,
+        batchSize: 50,
+        interFileDelayNanoseconds: 0,
+        interBatchDelayNanoseconds: 0,
+        lightweightCloudMode: false
+    )
+
+    static func cloudSafe(lightweight: Bool = false) -> ScanExecutionProfile {
+        ScanExecutionProfile(
+            isCloudSafe: true,
+            concurrency: 1,
+            batchSize: 12,
+            interFileDelayNanoseconds: 100_000_000,
+            interBatchDelayNanoseconds: 150_000_000,
+            lightweightCloudMode: lightweight
+        )
+    }
+
+    static func resolve(
+        for folders: [URL],
+        defaults: UserDefaults = .standard,
+        remoteDetector: (URL) -> Bool = { LibraryScanner.isRemoteOrCloudVolume($0) }
+    ) -> ScanExecutionProfile {
+        let mode = ScanThrottleMode.load(from: defaults)
+        let lightweight = defaults.bool(forKey: ScanThrottleMode.lightweightCloudScanDefaultsKey)
+        switch mode {
+        case .localFast:
+            return .localFast
+        case .cloudSafe:
+            return .cloudSafe(lightweight: lightweight)
+        case .auto:
+            let hasRemote = folders.contains(where: remoteDetector)
+            return hasRemote ? .cloudSafe(lightweight: lightweight) : .localFast
+        }
+    }
+}
+
+struct ScanMountAnchor: Equatable, Sendable {
+    let folderURL: URL
+    let initialMountPoint: String?
+    let initialFileSystemType: String?
+}
+
 private enum EphemeralTrackIDGenerator {
     private static let lock = NSLock()
     private static var nextId: Int64 = -1
@@ -33,6 +111,9 @@ final class LibraryScanner: ObservableObject {
     static let shared = LibraryScanner(db: AppDatabase.shared)
 
     @Published var isScanning: Bool = false
+    @Published var isPaused: Bool = false
+    @Published var pauseReason: String? = nil
+    @Published var isCloudSafeActive: Bool = false
     @Published var progress: Double = 0.0          // 0.0 – 1.0
     @Published var scannedCount: Int = 0
     @Published var totalCount: Int = 0
@@ -45,28 +126,206 @@ final class LibraryScanner: ObservableObject {
     private var activeScanID: UUID?
     private var retainedPlaylistScopedURLs: [URL] = []
 
+    private final class ScanControlState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _pauseRequested = false
+
+        var isPauseRequested: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _pauseRequested
+        }
+
+        func requestPause() {
+            lock.lock()
+            _pauseRequested = true
+            lock.unlock()
+        }
+    }
+
+    private struct PausedScanState: Sendable {
+        let remainingFiles: [URL]
+        let targetFolders: [URL]
+        let mountAnchors: [ScanMountAnchor]
+        let overwriteAlbumArtwork: Bool
+        let profileOverride: ScanExecutionProfile?
+    }
+
+    private var scanControlState = ScanControlState()
+    private var pausedScanState: PausedScanState?
+
     private nonisolated static let externalSecurityBookmarksKey = "externalSecurityBookmarks"
     private nonisolated static let spatialMetadataBackfillKey = "didBackfillSpatialAudioMetadata_v1"
-    private nonisolated static let spatialBackfillExtensions: [String] = [
-        "m4a", "mp4", "ac3", "eac3", "ec3", "flac", "wav", "alac"
+    private nonisolated static let spatialDolbyContainerExtensions: [String] = [
+        "m4a", "mp4", "ac3", "eac3", "ec3"
     ]
     private nonisolated static let maxConcurrentExtractions = 5
+    private nonisolated static let fallbackTimeoutSeconds: TimeInterval = 8.0
 
     init(db: DatabasePool) {
         self.db = db
         self.cacheDir = ImageDownsampler.artworkCacheDirectory()
     }
 
+    // MARK: - Cloud / Remote Mount Detection
+
+    private nonisolated static let remoteFileSystemKeywords: [String] = [
+        "pcloudfs", "macfuse", "osxfuse", "fuse-t", "fuse", "webdav", "smbfs", "smb", "afpfs", "afp", "nfs", "cifs", "ftpfs"
+    ]
+
+    nonisolated static func fileSystemMountInfo(for url: URL) -> (mountPoint: String, fsType: String)? {
+        var stat = statfs()
+        guard statfs(url.standardizedFileURL.path, &stat) == 0 else { return nil }
+        let fsType = withUnsafePointer(to: &stat.f_fstypename) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) {
+                String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let mountPoint = withUnsafePointer(to: &stat.f_mntonname) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return (mountPoint: mountPoint, fsType: fsType)
+    }
+
+    nonisolated static func isRemoteOrCloudVolume(_ url: URL) -> Bool {
+        let standardized = url.standardizedFileURL
+        let lowerPath = standardized.path.lowercased()
+        if lowerPath.contains("/pcloud drive") || lowerPath.contains("/drime") {
+            return true
+        }
+
+        // Walk up to the nearest existing path component if the leaf isn't mounted/created yet.
+        let fm = FileManager.default
+        var probeURL = standardized
+        while !fm.fileExists(atPath: probeURL.path), probeURL.path != "/" {
+            let parent = probeURL.deletingLastPathComponent()
+            if parent.path == probeURL.path { break }
+            probeURL = parent
+        }
+
+        if let mountInfo = fileSystemMountInfo(for: probeURL) {
+            let fsLower = mountInfo.fsType.lowercased()
+            if remoteFileSystemKeywords.contains(where: { fsLower.contains($0) }) {
+                return true
+            }
+        }
+
+        if let values = try? probeURL.resourceValues(forKeys: [.volumeIsLocalKey, .volumeLocalizedFormatDescriptionKey]) {
+            if values.volumeIsLocal == false {
+                return true
+            }
+            if let desc = values.volumeLocalizedFormatDescription?.lowercased(),
+               remoteFileSystemKeywords.contains(where: { desc.contains($0) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    nonisolated static func captureMountAnchors(for folders: [URL]) -> [ScanMountAnchor] {
+        let fm = FileManager.default
+        return folders.compactMap { rawFolder in
+            let folder = rawFolder.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
+                return nil
+            }
+            let info = fileSystemMountInfo(for: folder)
+            return ScanMountAnchor(
+                folderURL: folder,
+                initialMountPoint: info?.mountPoint,
+                initialFileSystemType: info?.fsType
+            )
+        }
+    }
+
+    nonisolated static func detectDisconnectedMount(in anchors: [ScanMountAnchor]) -> URL? {
+        let fm = FileManager.default
+        for anchor in anchors {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: anchor.folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+                return anchor.folderURL
+            }
+            guard let currentInfo = fileSystemMountInfo(for: anchor.folderURL) else {
+                return anchor.folderURL
+            }
+            if let expectedMount = anchor.initialMountPoint,
+               !expectedMount.isEmpty,
+               currentInfo.mountPoint != expectedMount {
+                return anchor.folderURL
+            }
+            if let expectedFS = anchor.initialFileSystemType,
+               !expectedFS.isEmpty,
+               currentInfo.fsType != expectedFS {
+                return anchor.folderURL
+            }
+        }
+        return nil
+    }
+
     // MARK: - Public API
 
     func startScan(folders: [URL]) {
         scanTask?.cancel()
+        pausedScanState = nil
+        isPaused = false
+        pauseReason = nil
+        scanControlState = ScanControlState()
         let scanID = UUID()
         activeScanID = scanID
         isScanning = true
         scanTask = Task { [weak self] in
-            await self?.runScan(folders: folders, scanID: scanID)
+            await self?.runScan(folders: folders, scanID: scanID, profileOverride: nil)
         }
+    }
+
+    func pauseScan() {
+        guard isScanning else { return }
+        scanControlState.requestPause()
+    }
+
+    private func beginResumeIfMounted() -> (paused: PausedScanState, accessedFolders: [URL])? {
+        guard !isScanning, let paused = pausedScanState else { return nil }
+
+        let accessedFolders = Self.startSecurityScope(for: paused.targetFolders)
+        let missingMount = Self.detectDisconnectedMount(in: paused.mountAnchors)
+        if missingMount != nil || paused.targetFolders.allSatisfy({
+            var isDir: ObjCBool = false
+            return !FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDir) || !isDir.boolValue
+        }) {
+            Self.stopSecurityScope(for: accessedFolders)
+            let name = missingMount?.lastPathComponent ?? paused.targetFolders.first?.lastPathComponent ?? "drive"
+            isPaused = true
+            pauseReason = "Drive disconnected (\(name)) — remount and click Resume"
+            return nil
+        }
+
+        pausedScanState = nil
+        isPaused = false
+        pauseReason = nil
+        scanControlState = ScanControlState()
+        return (paused, accessedFolders)
+    }
+
+    func resumeScan() {
+        guard let ready = beginResumeIfMounted() else { return }
+        let scanID = UUID()
+        activeScanID = scanID
+        isScanning = true
+        scanTask = Task { [weak self] in
+            await self?.runResumedScan(ready.paused, accessedFolders: ready.accessedFolders, scanID: scanID)
+        }
+    }
+
+    func resumeScanAsync() async {
+        guard let ready = beginResumeIfMounted() else { return }
+        let scanID = UUID()
+        activeScanID = scanID
+        isScanning = true
+        await runResumedScan(ready.paused, accessedFolders: ready.accessedFolders, scanID: scanID)
     }
 
     func startIncrementalScan(
@@ -75,6 +334,10 @@ final class LibraryScanner: ObservableObject {
         onUnstable: (([URL]) -> Void)? = nil
     ) {
         scanTask?.cancel()
+        pausedScanState = nil
+        isPaused = false
+        pauseReason = nil
+        scanControlState = ScanControlState()
         let scanID = UUID()
         activeScanID = scanID
         isScanning = true
@@ -106,7 +369,12 @@ final class LibraryScanner: ObservableObject {
     func cancelScan() {
         scanTask?.cancel()
         spatialBackfillTask?.cancel()
+        scanControlState = ScanControlState()
+        pausedScanState = nil
         activeScanID = nil
+        isPaused = false
+        pauseReason = nil
+        isCloudSafeActive = false
         isScanning = false
     }
 
@@ -140,11 +408,12 @@ final class LibraryScanner: ObservableObject {
         }
 
         let db = self.db
+        let lightweightCloud = defaults.bool(forKey: ScanThrottleMode.lightweightCloudScanDefaultsKey)
         let updatedCount = await Task.detached(priority: .utility) { () -> Int in
             let candidates: [(id: Int64, filePath: String)]
             do {
                 candidates = try await db.read { dbConn in
-                    let likeClauses = Self.spatialBackfillExtensions
+                    let likeClauses = Self.spatialDolbyContainerExtensions
                         .map { "LOWER(filePath) LIKE '%.\($0)'" }
                         .joined(separator: " OR ")
                     let rows = try Row.fetchAll(
@@ -153,7 +422,7 @@ final class LibraryScanner: ObservableObject {
                             SELECT id, filePath
                             FROM tracks
                             WHERE codecName IS NULL
-                              AND (\(likeClauses))
+                              AND (channels > 2 OR channels <= 0 OR \(likeClauses))
                             """
                     )
                     return rows.compactMap { row -> (Int64, String)? in
@@ -174,9 +443,20 @@ final class LibraryScanner: ObservableObject {
 
             for candidate in candidates {
                 if Task.isCancelled { break }
+                let candidateURL = URL(fileURLWithPath: candidate.filePath)
+                let isRemote = Self.isRemoteOrCloudVolume(candidateURL)
+                if isRemote && lightweightCloud {
+                    let ext = candidateURL.pathExtension.lowercased()
+                    if ext != "ac3" && ext != "eac3" && ext != "ec3" {
+                        continue
+                    }
+                }
                 guard fm.fileExists(atPath: candidate.filePath) else { continue }
 
-                let probe = await MultichannelMediaProber.probe(URL(fileURLWithPath: candidate.filePath))
+                let probe = await MultichannelMediaProber.probe(candidateURL)
+                if isRemote {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
                 guard probe.codecName != nil || probe.channelLayoutLabel != nil || probe.isAtmosJOC else {
                     continue
                 }
@@ -226,30 +506,60 @@ final class LibraryScanner: ObservableObject {
 
     // MARK: - Core Scan Logic
 
-    func scan(folders: [URL]) async {
+    func scan(folders: [URL], profileOverride: ScanExecutionProfile? = nil) async {
+        pausedScanState = nil
+        isPaused = false
+        pauseReason = nil
+        scanControlState = ScanControlState()
         let scanID = UUID()
         activeScanID = scanID
         isScanning = true
-        await runScan(folders: folders, scanID: scanID)
+        await runScan(folders: folders, scanID: scanID, profileOverride: profileOverride)
     }
 
-    private func runScan(folders: [URL], scanID: UUID) async {
+    private func runScan(folders: [URL], scanID: UUID, profileOverride: ScanExecutionProfile?) async {
         scannedCount = 0
         progress = 0.0
         lastError = nil
+        let profile = profileOverride ?? ScanExecutionProfile.resolve(for: folders)
+        isCloudSafeActive = profile.isCloudSafe
+        let control = scanControlState
         defer {
             if activeScanID == scanID {
                 isScanning = false
+                if !isPaused {
+                    isCloudSafeActive = false
+                }
             }
         }
 
         let accessedFolders = Self.startSecurityScope(for: folders)
         defer { Self.stopSecurityScope(for: accessedFolders) }
 
+        let mountAnchors = Self.captureMountAnchors(for: folders)
+        if mountAnchors.isEmpty {
+            let unavailableName = folders.first?.lastPathComponent ?? "drive"
+            pauseReason = "Drive disconnected (\(unavailableName)) — remount and click Re-scan"
+            lastError = pauseReason
+            return
+        }
+
         let entries = await discoverAudioFiles(in: folders)
         totalCount = entries.count
 
         guard !Task.isCancelled else { return }
+        if let disconnected = Self.detectDisconnectedMount(in: mountAnchors) {
+            pausedScanState = PausedScanState(
+                remainingFiles: entries.map(\.url),
+                targetFolders: folders,
+                mountAnchors: mountAnchors,
+                overwriteAlbumArtwork: false,
+                profileOverride: profileOverride
+            )
+            pauseReason = "Drive disconnected (\(disconnected.lastPathComponent)) — remount and click Resume"
+            isPaused = true
+            return
+        }
 
         let (pendingFiles, skippedCount) = await filterUnchangedFiles(entries)
         scannedCount = skippedCount
@@ -258,11 +568,66 @@ final class LibraryScanner: ObservableObject {
         guard !Task.isCancelled else { return }
 
         if !pendingFiles.isEmpty {
-            await processAudioFiles(pendingFiles, overwriteAlbumArtwork: false)
+            let completed = await processAudioFiles(
+                pendingFiles,
+                targetFolders: folders,
+                mountAnchors: mountAnchors,
+                overwriteAlbumArtwork: false,
+                profile: profile,
+                profileOverride: profileOverride,
+                control: control
+            )
+            if !completed {
+                return
+            }
         }
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isPaused else { return }
         _ = await pruneMissingFilesInternal(in: folders)
+
+        if db.hasPreservedUserDataSnapshot() {
+            _ = try? await Task.detached(priority: .utility) { [db = self.db] in
+                try db.restorePreservedUserDataSnapshotIfPresent()
+            }.value
+        }
+
+        progress = 1.0
+    }
+
+    private func runResumedScan(_ paused: PausedScanState, accessedFolders: [URL], scanID: UUID) async {
+        let profile = paused.profileOverride ?? ScanExecutionProfile.resolve(for: paused.targetFolders)
+        isCloudSafeActive = profile.isCloudSafe
+        let control = scanControlState
+        defer {
+            Self.stopSecurityScope(for: accessedFolders)
+            if activeScanID == scanID {
+                isScanning = false
+                if !isPaused {
+                    isCloudSafeActive = false
+                }
+            }
+        }
+
+        let freshAnchors = Self.captureMountAnchors(for: paused.targetFolders)
+        let activeAnchors = freshAnchors.isEmpty ? paused.mountAnchors : freshAnchors
+
+        if !paused.remainingFiles.isEmpty {
+            let completed = await processAudioFiles(
+                paused.remainingFiles,
+                targetFolders: paused.targetFolders,
+                mountAnchors: activeAnchors,
+                overwriteAlbumArtwork: paused.overwriteAlbumArtwork,
+                profile: profile,
+                profileOverride: paused.profileOverride,
+                control: control
+            )
+            if !completed {
+                return
+            }
+        }
+
+        guard !Task.isCancelled, !isPaused else { return }
+        _ = await pruneMissingFilesInternal(in: paused.targetFolders)
 
         if db.hasPreservedUserDataSnapshot() {
             _ = try? await Task.detached(priority: .utility) { [db = self.db] in
@@ -378,6 +743,7 @@ final class LibraryScanner: ObservableObject {
     func extractTracks(from urls: [URL]) async -> (tracks: [TrackViewModel], scopedURLs: [URL]) {
         let scopedURLs = Self.startSecurityScope(for: urls)
         let cacheDir = self.cacheDir
+        let profile = ScanExecutionProfile.resolve(for: urls)
 
         let tracks = await Task.detached(priority: .userInitiated) { () -> [TrackViewModel] in
             let audioURLs = Self.expandAudioURLsInternal(from: urls, manageSecurityScope: false)
@@ -388,7 +754,7 @@ final class LibraryScanner: ObservableObject {
 
             for url in audioURLs {
                 if Task.isCancelled { break }
-                guard let (artistRec, albumRec, trackRec) = await Self.extractRecord(for: url, cacheDir: cacheDir) else {
+                guard let (artistRec, albumRec, trackRec) = await Self.extractRecord(for: url, cacheDir: cacheDir, profile: profile) else {
                     continue
                 }
                 let track = TrackViewModel(
@@ -442,12 +808,18 @@ final class LibraryScanner: ObservableObject {
 
         let cacheDir = self.cacheDir
         let db = self.db
+        let profile = ScanExecutionProfile.resolve(for: urls)
 
         let importedCount = try await Task.detached(priority: .utility) { () -> Int in
             let audioURLs = Self.expandAudioURLsInternal(from: urls, manageSecurityScope: false)
             guard !audioURLs.isEmpty else { return 0 }
 
-            let records = await Self.extractRecordsConcurrently(from: audioURLs, cacheDir: cacheDir)
+            let records = await Self.extractRecordsConcurrently(
+                from: audioURLs,
+                cacheDir: cacheDir,
+                maxConcurrency: profile.concurrency,
+                profile: profile
+            )
             guard !records.isEmpty else { return 0 }
 
             var importedTrackIds: [Int64] = []
@@ -547,14 +919,26 @@ final class LibraryScanner: ObservableObject {
             return unstableURLs
         }
 
-        await processAudioFiles(stableURLs, overwriteAlbumArtwork: true)
+        let profile = ScanExecutionProfile.resolve(for: folders)
+        isCloudSafeActive = profile.isCloudSafe
+        let mountAnchors = Self.captureMountAnchors(for: folders)
+        await processAudioFiles(
+            stableURLs,
+            targetFolders: folders,
+            mountAnchors: mountAnchors,
+            overwriteAlbumArtwork: true,
+            profile: profile,
+            profileOverride: nil,
+            control: scanControlState
+        )
         return unstableURLs
     }
 
     private nonisolated static func extractRecordsConcurrently(
         from urls: [URL],
         cacheDir: URL?,
-        maxConcurrency: Int = maxConcurrentExtractions
+        maxConcurrency: Int = maxConcurrentExtractions,
+        profile: ScanExecutionProfile = .localFast
     ) async -> [(ArtistRecord, AlbumRecord, TrackRecord)] {
         guard !urls.isEmpty else { return [] }
         let limit = max(1, min(maxConcurrency, urls.count))
@@ -571,7 +955,7 @@ final class LibraryScanner: ObservableObject {
                 let url = urls[idx]
                 group.addTask(priority: .utility) {
                     guard !Task.isCancelled else { return (idx, nil) }
-                    return (idx, await Self.extractRecord(for: url, cacheDir: cacheDir))
+                    return (idx, await Self.extractRecord(for: url, cacheDir: cacheDir, profile: profile))
                 }
             }
 
@@ -588,7 +972,7 @@ final class LibraryScanner: ObservableObject {
                     let url = urls[next]
                     group.addTask(priority: .utility) {
                         guard !Task.isCancelled else { return (next, nil) }
-                        return (next, await Self.extractRecord(for: url, cacheDir: cacheDir))
+                        return (next, await Self.extractRecord(for: url, cacheDir: cacheDir, profile: profile))
                     }
                 }
             }
@@ -686,56 +1070,211 @@ final class LibraryScanner: ObservableObject {
         }.value
     }
 
-    private func processAudioFiles(_ files: [URL], overwriteAlbumArtwork: Bool) async {
-        let batchSize = 50
+    @discardableResult
+    private func processAudioFiles(
+        _ files: [URL],
+        targetFolders: [URL],
+        mountAnchors: [ScanMountAnchor],
+        overwriteAlbumArtwork: Bool,
+        profile: ScanExecutionProfile,
+        profileOverride: ScanExecutionProfile?,
+        control: ScanControlState
+    ) async -> Bool {
+        let batchSize = max(1, profile.batchSize)
         let cacheDir = self.cacheDir
 
         for chunkStart in stride(from: 0, to: files.count, by: batchSize) {
-            if Task.isCancelled { break }
-            let chunk = Array(files[chunkStart..<min(chunkStart + batchSize, files.count)])
+            if Task.isCancelled { return false }
+            let chunkEnd = min(chunkStart + batchSize, files.count)
+            let chunk = Array(files[chunkStart..<chunkEnd])
 
-            let records = await Task.detached(priority: .utility) { () -> [(ArtistRecord, AlbumRecord, TrackRecord)] in
-                await Self.extractRecordsConcurrently(from: chunk, cacheDir: cacheDir)
-            }.value
-
-            if Task.isCancelled { break }
-
-            let chunkError: String? = await Task.detached(priority: .utility) { [db = self.db] () -> String? in
-                do {
-                    try db.write { dbConn in
-                        for (artistRec, albumRec, trackRec) in records {
-                            do {
-                                try dbConn.inSavepoint {
-                                    try Self.upsertTrackRecord(
-                                        in: dbConn,
-                                        artistRec: artistRec,
-                                        albumRec: albumRec,
-                                        trackRec: trackRec,
-                                        overwriteAlbumArtwork: overwriteAlbumArtwork
-                                    )
-                                    return .commit
-                                }
-                            } catch {
-                                NSLog("[LibraryScanner] Failed to upsert track %@: %@", trackRec.filePath, String(describing: error))
-                            }
-                        }
-                    }
-                    return nil
-                } catch {
-                    NSLog("[LibraryScanner] Batch write failed: %@", String(describing: error))
-                    return error.localizedDescription
-                }
-            }.value
-
-            if let chunkError {
-                lastError = chunkError
+            if control.isPauseRequested {
+                pauseScanWithState(
+                    remainingFiles: Array(files[chunkStart..<files.count]),
+                    targetFolders: targetFolders,
+                    mountAnchors: mountAnchors,
+                    overwriteAlbumArtwork: overwriteAlbumArtwork,
+                    profileOverride: profileOverride,
+                    reason: "Scan paused — click Resume to continue"
+                )
+                return false
             }
 
-            scannedCount += chunk.count
-            if totalCount > 0 {
-                progress = Double(scannedCount) / Double(totalCount)
+            if let disconnected = Self.detectDisconnectedMount(in: mountAnchors) {
+                pauseScanWithState(
+                    remainingFiles: Array(files[chunkStart..<files.count]),
+                    targetFolders: targetFolders,
+                    mountAnchors: mountAnchors,
+                    overwriteAlbumArtwork: overwriteAlbumArtwork,
+                    profileOverride: profileOverride,
+                    reason: "Drive disconnected (\(disconnected.lastPathComponent)) — remount and click Resume"
+                )
+                return false
+            }
+
+            var records: [(ArtistRecord, AlbumRecord, TrackRecord)] = []
+            var completedCount = 0
+            var interruptedIndex: Int? = nil
+            var interruptionReason: String? = nil
+
+            if profile.concurrency <= 1 {
+                records.reserveCapacity(chunk.count)
+                for (offset, fileURL) in chunk.enumerated() {
+                    let globalIdx = chunkStart + offset
+                    if Task.isCancelled { return false }
+
+                    if control.isPauseRequested {
+                        interruptedIndex = globalIdx
+                        interruptionReason = "Scan paused — click Resume to continue"
+                        break
+                    }
+                    if let disconnected = Self.detectDisconnectedMount(in: mountAnchors) {
+                        interruptedIndex = globalIdx
+                        interruptionReason = "Drive disconnected (\(disconnected.lastPathComponent)) — remount and click Resume"
+                        break
+                    }
+
+                    let rec = await Task.detached(priority: .utility) { () -> (ArtistRecord, AlbumRecord, TrackRecord)? in
+                        await Self.extractRecord(for: fileURL, cacheDir: cacheDir, profile: profile)
+                    }.value
+
+                    if Task.isCancelled { return false }
+
+                    if let disconnected = Self.detectDisconnectedMount(in: mountAnchors) {
+                        if let rec {
+                            records.append(rec)
+                            completedCount += 1
+                            interruptedIndex = globalIdx + 1
+                        } else {
+                            interruptedIndex = globalIdx
+                        }
+                        interruptionReason = "Drive disconnected (\(disconnected.lastPathComponent)) — remount and click Resume"
+                        break
+                    }
+                    if control.isPauseRequested {
+                        if let rec {
+                            records.append(rec)
+                            completedCount += 1
+                            interruptedIndex = globalIdx + 1
+                        } else {
+                            interruptedIndex = globalIdx
+                        }
+                        interruptionReason = "Scan paused — click Resume to continue"
+                        break
+                    }
+
+                    if let rec {
+                        records.append(rec)
+                    }
+                    completedCount += 1
+
+                    if profile.interFileDelayNanoseconds > 0, offset + 1 < chunk.count {
+                        try? await Task.sleep(nanoseconds: profile.interFileDelayNanoseconds)
+                    }
+                }
+            } else {
+                records = await Task.detached(priority: .utility) { () -> [(ArtistRecord, AlbumRecord, TrackRecord)] in
+                    await Self.extractRecordsConcurrently(
+                        from: chunk,
+                        cacheDir: cacheDir,
+                        maxConcurrency: profile.concurrency,
+                        profile: profile
+                    )
+                }.value
+
+                if Task.isCancelled { return false }
+                if let disconnected = Self.detectDisconnectedMount(in: mountAnchors) {
+                    interruptedIndex = chunkStart + records.count
+                    interruptionReason = "Drive disconnected (\(disconnected.lastPathComponent)) — remount and click Resume"
+                } else {
+                    completedCount = chunk.count
+                }
+            }
+
+            if !records.isEmpty {
+                let chunkError = await persistBatchRecords(records, overwriteAlbumArtwork: overwriteAlbumArtwork)
+                if let chunkError {
+                    lastError = chunkError
+                }
+            }
+
+            if completedCount > 0 {
+                scannedCount += completedCount
+                if totalCount > 0 {
+                    progress = min(1.0, Double(scannedCount) / Double(totalCount))
+                }
+            }
+
+            if let interruptionReason {
+                let resumeStart = min(files.count, interruptedIndex ?? chunkEnd)
+                pauseScanWithState(
+                    remainingFiles: Array(files[resumeStart..<files.count]),
+                    targetFolders: targetFolders,
+                    mountAnchors: mountAnchors,
+                    overwriteAlbumArtwork: overwriteAlbumArtwork,
+                    profileOverride: profileOverride,
+                    reason: interruptionReason
+                )
+                return false
+            }
+
+            if profile.interBatchDelayNanoseconds > 0, chunkEnd < files.count {
+                try? await Task.sleep(nanoseconds: profile.interBatchDelayNanoseconds)
             }
         }
+
+        return !Task.isCancelled && !isPaused
+    }
+
+    private func pauseScanWithState(
+        remainingFiles: [URL],
+        targetFolders: [URL],
+        mountAnchors: [ScanMountAnchor],
+        overwriteAlbumArtwork: Bool,
+        profileOverride: ScanExecutionProfile?,
+        reason: String
+    ) {
+        pausedScanState = PausedScanState(
+            remainingFiles: remainingFiles,
+            targetFolders: targetFolders,
+            mountAnchors: mountAnchors,
+            overwriteAlbumArtwork: overwriteAlbumArtwork,
+            profileOverride: profileOverride
+        )
+        pauseReason = reason
+        isPaused = true
+    }
+
+    private func persistBatchRecords(
+        _ records: [(ArtistRecord, AlbumRecord, TrackRecord)],
+        overwriteAlbumArtwork: Bool
+    ) async -> String? {
+        await Task.detached(priority: .utility) { [db = self.db] () -> String? in
+            do {
+                try db.write { dbConn in
+                    for (artistRec, albumRec, trackRec) in records {
+                        do {
+                            try dbConn.inSavepoint {
+                                try Self.upsertTrackRecord(
+                                    in: dbConn,
+                                    artistRec: artistRec,
+                                    albumRec: albumRec,
+                                    trackRec: trackRec,
+                                    overwriteAlbumArtwork: overwriteAlbumArtwork
+                                )
+                                return .commit
+                            }
+                        } catch {
+                            NSLog("[LibraryScanner] Failed to upsert track %@: %@", trackRec.filePath, String(describing: error))
+                        }
+                    }
+                }
+                return nil
+            } catch {
+                NSLog("[LibraryScanner] Batch write failed: %@", String(describing: error))
+                return error.localizedDescription
+            }
+        }.value
     }
 
     private func pruneMissingFilesInternal(in folders: [URL]) async -> Int {
@@ -805,7 +1344,7 @@ final class LibraryScanner: ObservableObject {
     }
 
     private func discoverAudioFiles(in folders: [URL]) async -> [(url: URL, fileSize: Int64?)] {
-        let candidateEntries = await Task.detached(priority: .utility) {
+        await Task.detached(priority: .utility) {
             var results: [(url: URL, fileSize: Int64?)] = []
             var seenPaths = Set<String>()
             let fm = FileManager.default
@@ -817,6 +1356,7 @@ final class LibraryScanner: ObservableObject {
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) {
                     while let next = enumerator.nextObject() as? URL {
+                        if Task.isCancelled { break }
                         let ext = next.pathExtension.lowercased()
                         guard !next.lastPathComponent.hasPrefix("."),
                               supportedAudioExtensions.contains(ext) else {
@@ -834,20 +1374,6 @@ final class LibraryScanner: ObservableObject {
             results.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
             return results
         }.value
-
-        var filtered: [(url: URL, fileSize: Int64?)] = []
-        filtered.reserveCapacity(candidateEntries.count)
-        for entry in candidateEntries {
-            if Task.isCancelled { break }
-            if entry.url.pathExtension.lowercased() == "mp4" {
-                let probe = await MultichannelMediaProber.probe(entry.url)
-                if probe.hasVideoTrack || probe.channelCount <= 0 {
-                    continue
-                }
-            }
-            filtered.append(entry)
-        }
-        return filtered
     }
 
     private nonisolated static func resolveChangedAudioURLs(from urls: [URL]) async -> [URL] {
@@ -972,7 +1498,7 @@ final class LibraryScanner: ObservableObject {
 
     // MARK: - Metadata Extraction & Fallbacks
 
-    private struct TagLibExtractedFields {
+    private struct TagLibExtractedFields: Sendable {
         var succeeded: Bool = false
         var title: String = ""
         var rawArtist: String = ""
@@ -1045,29 +1571,55 @@ final class LibraryScanner: ObservableObject {
 
     private nonisolated static func extractRecord(
         for url: URL,
-        cacheDir: URL?
+        cacheDir: URL?,
+        profile: ScanExecutionProfile = .localFast
     ) async -> (ArtistRecord, AlbumRecord, TrackRecord)? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
 
         var fields = extractTagLibFields(for: url)
         let ext = url.pathExtension.lowercased()
         let isDolbyOrMP4Container = ["m4a", "mp4", "ac3", "eac3", "ec3"].contains(ext)
+        let hasTagLibCoreMetadata = fields.succeeded
+            && !fields.title.isEmpty
+            && fields.sampleRate > 0
+            && fields.duration > 0
+            && fields.channels > 0
 
         let needsAudioProps = !fields.succeeded || fields.sampleRate == 0 || fields.duration <= 0 || fields.channels == 0 || fields.bitDepth == 0
-        let needsTags = !fields.succeeded || (ext != "flac" && (fields.title.isEmpty || fields.rawArtist.isEmpty || fields.album.isEmpty || fields.artworkData == nil || fields.lyrics == nil))
+        // Do NOT re-open the file with AVAudioFile / AVURLAsset solely because cover art or lyrics
+        // are absent when TagLib already succeeded and extracted title, sample rate, and duration.
+        let needsCoreTags = !hasTagLibCoreMetadata && (
+            !fields.succeeded || fields.title.isEmpty || (fields.rawArtist.isEmpty && fields.album.isEmpty)
+        )
 
-        if needsAudioProps || needsTags {
-            await populateAVFoundationFallbacks(for: url, into: &fields, loadMetadata: needsTags || !fields.succeeded)
+        if needsAudioProps || needsCoreTags {
+            await populateAVFoundationFallbacks(
+                for: url,
+                into: &fields,
+                loadMetadata: needsCoreTags || !fields.succeeded
+            )
         }
 
         // Probe Dolby / MP4 / multichannel streams for codec, layout, and Atmos JOC metadata.
+        // In optional Lightweight Cloud mode, skip extra container re-probes when TagLib already
+        // succeeded with stereo/core properties (except raw Dolby or video-prone .mp4 containers).
         var codecName: String? = nil
         var channelLayout: String? = nil
         var isAtmosJOC = false
         var probedBitrate: Int? = nil
+        var detectedVideoTrack = false
 
-        if isDolbyOrMP4Container || fields.channels > 2 {
+        let skipProbeInLightweightCloud = profile.lightweightCloudMode
+            && hasTagLibCoreMetadata
+            && ext != "mp4"
+            && ext != "ac3"
+            && ext != "eac3"
+            && ext != "ec3"
+            && fields.channels <= 2
+
+        if !skipProbeInLightweightCloud && (isDolbyOrMP4Container || fields.channels > 2) {
             let probe = await MultichannelMediaProber.probe(url)
+            detectedVideoTrack = probe.hasVideoTrack
             if fields.sampleRate == 0 && probe.sampleRate > 0 {
                 fields.sampleRate = probe.sampleRate
             }
@@ -1086,13 +1638,13 @@ final class LibraryScanner: ObservableObject {
             isAtmosJOC = probe.isAtmosJOC
         }
 
-        // Skip video-only containers without an audio stream.
-        if ext == "mp4" && fields.channels <= 0 {
+        // Skip video containers or MP4 files without an audio stream.
+        if ext == "mp4" && (detectedVideoTrack || fields.channels <= 0) {
             return nil
         }
 
-        // Sidecar .lrc lyrics fallback when embedded lyrics are missing
-        if fields.lyrics == nil {
+        // Sidecar .lrc lyrics fallback when embedded lyrics are missing (skipped in Lightweight Cloud mode).
+        if fields.lyrics == nil && !profile.lightweightCloudMode {
             fields.lyrics = loadSidecarLyrics(for: url)
         }
 
@@ -1156,37 +1708,142 @@ final class LibraryScanner: ObservableObject {
         return (artistRecord, albumRecord, trackRecord)
     }
 
+    private final class FallbackTimeoutState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var completedFields: TagLibExtractedFields?
+        private var continuation: CheckedContinuation<TagLibExtractedFields?, Never>?
+        private var workTask: Task<Void, Never>?
+        private var timerTask: Task<Void, Never>?
+
+        func setContinuation(_ cont: CheckedContinuation<TagLibExtractedFields?, Never>) {
+            lock.lock()
+            if finished {
+                let result = completedFields
+                lock.unlock()
+                cont.resume(returning: result)
+                return
+            }
+            continuation = cont
+            lock.unlock()
+        }
+
+        func setTasks(work: Task<Void, Never>, timer: Task<Void, Never>) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                work.cancel()
+                timer.cancel()
+                return
+            }
+            workTask = work
+            timerTask = timer
+            lock.unlock()
+        }
+
+        func complete(with result: TagLibExtractedFields?) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            completedFields = result
+            let cont = continuation
+            continuation = nil
+            let work = workTask
+            let timer = timerTask
+            workTask = nil
+            timerTask = nil
+            lock.unlock()
+
+            work?.cancel()
+            timer?.cancel()
+            cont?.resume(returning: result)
+        }
+    }
+
     private nonisolated static func populateAVFoundationFallbacks(
         for url: URL,
         into fields: inout TagLibExtractedFields,
-        loadMetadata: Bool
+        loadMetadata: Bool,
+        timeoutSeconds: TimeInterval = fallbackTimeoutSeconds
     ) async {
-        // 1. AVAudioFile for fast, accurate PCM/ALAC/FLAC/WAV stream properties
-        if let audioFile = try? AVAudioFile(forReading: url) {
-            let format = audioFile.fileFormat
-            if fields.sampleRate == 0 && format.sampleRate > 0 {
-                fields.sampleRate = Int(format.sampleRate)
+        guard !Task.isCancelled else { return }
+
+        let initialFields = fields
+        let asset = AVURLAsset(url: url)
+        let state = FallbackTimeoutState()
+        let timeoutNanos = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+
+        let updatedFields: TagLibExtractedFields? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                state.setContinuation(continuation)
+
+                let workTask = Task.detached(priority: .utility) {
+                    var localFields = initialFields
+                    // 1. AVAudioFile for fast, accurate PCM/ALAC/FLAC/WAV stream properties
+                    if let audioFile = try? AVAudioFile(forReading: url) {
+                        let format = audioFile.fileFormat
+                        if localFields.sampleRate == 0 && format.sampleRate > 0 {
+                            localFields.sampleRate = Int(format.sampleRate)
+                        }
+                        if localFields.channels == 0 && format.channelCount > 0 {
+                            localFields.channels = Int(format.channelCount)
+                        }
+                        if localFields.duration <= 0 && format.sampleRate > 0 && audioFile.length > 0 {
+                            localFields.duration = Double(audioFile.length) / format.sampleRate
+                        }
+                        if localFields.bitDepth == 0 {
+                            localFields.bitDepth = bitDepth(from: format.streamDescription.pointee, settings: format.settings)
+                        }
+                    }
+
+                    guard !Task.isCancelled else {
+                        state.complete(with: localFields)
+                        return
+                    }
+
+                    await populateAVURLAssetFallbacks(asset: asset, into: &localFields, loadMetadata: loadMetadata)
+                    state.complete(with: localFields)
+                }
+
+                let timerTask = Task.detached(priority: .utility) {
+                    do {
+                        try await Task.sleep(nanoseconds: timeoutNanos)
+                        asset.cancelLoading()
+                        NSLog("[LibraryScanner] Timed out reading AVFoundation fallback for %@", url.lastPathComponent)
+                        state.complete(with: nil)
+                    } catch {
+                        // Cancelled cleanly once extraction completed.
+                    }
+                }
+
+                state.setTasks(work: workTask, timer: timerTask)
             }
-            if fields.channels == 0 && format.channelCount > 0 {
-                fields.channels = Int(format.channelCount)
-            }
-            if fields.duration <= 0 && format.sampleRate > 0 && audioFile.length > 0 {
-                fields.duration = Double(audioFile.length) / format.sampleRate
-            }
-            if fields.bitDepth == 0 {
-                fields.bitDepth = bitDepth(from: format.streamDescription.pointee, settings: format.settings)
-            }
+        } onCancel: {
+            asset.cancelLoading()
+            state.complete(with: nil)
         }
 
-        // 2. AVURLAsset for container duration, format descriptions, tags, artwork, and lyrics
-        let asset = AVURLAsset(url: url)
+        if let updatedFields {
+            fields = updatedFields
+        }
+    }
 
+    private nonisolated static func populateAVURLAssetFallbacks(
+        asset: AVURLAsset,
+        into fields: inout TagLibExtractedFields,
+        loadMetadata: Bool
+    ) async {
+        // 2. AVURLAsset for container duration, format descriptions, tags, artwork, and lyrics
         if fields.duration <= 0, let cmDuration = try? await asset.load(.duration) {
             let seconds = CMTimeGetSeconds(cmDuration)
             if seconds.isFinite && seconds > 0 {
                 fields.duration = seconds
             }
         }
+        guard !Task.isCancelled else { return }
 
         if fields.sampleRate == 0 || fields.channels == 0 || fields.bitDepth == 0 {
             if let audioTrack = (try? await asset.loadTracks(withMediaType: .audio))?.first,
@@ -1207,7 +1864,7 @@ final class LibraryScanner: ObservableObject {
             }
         }
 
-        guard loadMetadata else { return }
+        guard loadMetadata, !Task.isCancelled else { return }
 
         if fields.lyrics == nil, let assetLyrics = try? await asset.load(.lyrics) {
             let trimmed = assetLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1215,11 +1872,13 @@ final class LibraryScanner: ObservableObject {
                 fields.lyrics = trimmed
             }
         }
+        guard !Task.isCancelled else { return }
 
         let commonItems = (try? await asset.load(.commonMetadata)) ?? []
         let allItems = (try? await asset.load(.metadata)) ?? []
 
         for item in commonItems + allItems {
+            if Task.isCancelled { return }
             guard let identifier = item.identifier else { continue }
             switch identifier {
             case .commonIdentifierTitle, .iTunesMetadataSongName, .id3MetadataTitleDescription:

@@ -49,6 +49,9 @@ final class LibraryViewModel: ObservableObject {
     @Published var isLoading: Bool          = true
     @Published var scanProgress: Double     = 0.0
     @Published var isScanning: Bool         = false
+    @Published var isScanPaused: Bool       = false
+    @Published var scanPauseReason: String? = nil
+    @Published var isCloudSafeScanActive: Bool = false
     @Published var scanningFolderPath: String? = nil
     @Published var totalTrackCount: Int     = 0
     @Published var totalTrackDuration: Double = 0
@@ -108,7 +111,7 @@ final class LibraryViewModel: ObservableObject {
     }
 
     private func handleWatcherEvent(_ event: LibraryWatcherEvent) {
-        guard !libraryFolders.isEmpty else { return }
+        guard !libraryFolders.isEmpty, !scanner.isPaused else { return }
 
         if isScanning || scanner.isScanning {
             if event.needsFullRescan {
@@ -503,6 +506,19 @@ final class LibraryViewModel: ObservableObject {
         scanner.startScan(folders: [folder])
     }
 
+    func pauseScan() {
+        scanner.pauseScan()
+    }
+
+    func resumeScan() {
+        scanner.resumeScan()
+    }
+
+    func cancelScan() {
+        scanner.cancelScan()
+        scanningFolderPath = nil
+    }
+
     func hasPreservedUserDataSnapshot() -> Bool {
         db.hasPreservedUserDataSnapshot()
     }
@@ -752,10 +768,24 @@ final class LibraryViewModel: ObservableObject {
                     self.cachedFolderPaths = nil
                     self.loadAlbums()
                     NotificationCenter.default.post(name: .libraryDidUpdate, object: nil)
-                    self.flushPendingFSEventsIfNeeded()
+                    if !self.scanner.isPaused {
+                        self.flushPendingFSEventsIfNeeded()
+                    }
                 }
             }
             .store(in: &scannerCancellables)
+
+        scanner.$isPaused
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$isScanPaused)
+
+        scanner.$pauseReason
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$scanPauseReason)
+
+        scanner.$isCloudSafeActive
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$isCloudSafeScanActive)
 
         scanner.$progress
             .receive(on: DispatchQueue.main)
@@ -915,15 +945,29 @@ class LibraryWatcher {
 
     private init() {}
 
-    func startWatching(folders: [URL]) {
-        let pathsToWatch = folders.compactMap { url -> String? in
-            // Safety check for Network/NAS drives: FSEvents will crash if the path is entirely unreachable
-            guard (try? url.checkResourceIsReachable()) == true else {
+    static func watchablePaths(
+        from folders: [URL],
+        remoteDetector: (URL) -> Bool = { LibraryScanner.isRemoteOrCloudVolume($0) },
+        reachabilityChecker: (URL) -> Bool = { (try? $0.checkResourceIsReachable()) == true }
+    ) -> [String] {
+        folders.compactMap { url -> String? in
+            // Skip non-local / FUSE / cloud volumes (e.g. pCloud Drive, SMB, WebDAV) so FSEvents
+            // mount/unmount or virtual-cache churn never floods or auto-hammers cloud mounts.
+            if remoteDetector(url) {
+                print("[LibraryWatcher] Skipping FSEvents watch on non-local/cloud mount: \(url.path)")
+                return nil
+            }
+            // Safety check for unreachable volumes: FSEvents can crash or stall if unreachable
+            guard reachabilityChecker(url) else {
                 print("[LibraryWatcher] Skipping unreachable folder: \(url.path)")
                 return nil
             }
             return url.path
         }
+    }
+
+    func startWatching(folders: [URL]) {
+        let pathsToWatch = Self.watchablePaths(from: folders)
 
         queue.async { [weak self] in
             guard let self = self else { return }
@@ -1032,13 +1076,19 @@ class LibraryWatcher {
                 continue
             }
 
+            let url = URL(fileURLWithPath: path)
+
             if (flags & rescanMask) != 0 {
+                // Ignore mount/unmount/root-changed rescan storms originating from cloud/remote drives.
+                let isMountOrUnmount = (flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount)) != 0
+                if isMountOrUnmount || LibraryScanner.isRemoteOrCloudVolume(url) {
+                    continue
+                }
                 pendingNeedsFullRescan = true
                 sawRelevantChange = true
                 continue
             }
 
-            let url = URL(fileURLWithPath: path)
             let lastComponent = url.lastPathComponent
             if lastComponent.hasPrefix(".") {
                 continue

@@ -968,6 +968,142 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertFalse(db.hasPreservedUserDataSnapshot())
     }
 
+    func testCloudSafeProfileResolutionAndWatcherFiltering() {
+        let suiteName = "CloudSafeProfileTests_\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let localFolder = tempDir.appendingPathComponent("LocalMusic", isDirectory: true)
+        let remoteFolder = URL(fileURLWithPath: "/Users/test/pCloud Drive/English", isDirectory: true)
+
+        // Auto on local -> Local Fast (5x, batchSize 50, 0ms delay)
+        let autoLocal = ScanExecutionProfile.resolve(
+            for: [localFolder],
+            defaults: defaults,
+            remoteDetector: { _ in false }
+        )
+        XCTAssertFalse(autoLocal.isCloudSafe)
+        XCTAssertEqual(autoLocal.concurrency, 5)
+        XCTAssertEqual(autoLocal.batchSize, 50)
+        XCTAssertEqual(autoLocal.interFileDelayNanoseconds, 0)
+
+        // Auto with a remote / pCloud Drive folder -> Cloud Safe (1x, batchSize 12, 100ms delay)
+        defaults.set(true, forKey: ScanThrottleMode.lightweightCloudScanDefaultsKey)
+        let autoRemote = ScanExecutionProfile.resolve(
+            for: [localFolder, remoteFolder],
+            defaults: defaults,
+            remoteDetector: { LibraryScanner.isRemoteOrCloudVolume($0) }
+        )
+        XCTAssertTrue(autoRemote.isCloudSafe)
+        XCTAssertEqual(autoRemote.concurrency, 1)
+        XCTAssertEqual(autoRemote.batchSize, 12)
+        XCTAssertEqual(autoRemote.interFileDelayNanoseconds, 100_000_000)
+        XCTAssertTrue(autoRemote.lightweightCloudMode)
+
+        // Explicit Local Fast (5x) overrides even remote volumes and skips lightweight cloud flag
+        defaults.set(ScanThrottleMode.localFast.rawValue, forKey: ScanThrottleMode.userDefaultsKey)
+        let forcedFast = ScanExecutionProfile.resolve(
+            for: [remoteFolder],
+            defaults: defaults,
+            remoteDetector: { _ in true }
+        )
+        XCTAssertEqual(forcedFast, .localFast)
+
+        // Explicit Cloud Safe (1x) applies to local folders too
+        defaults.set(ScanThrottleMode.cloudSafe.rawValue, forKey: ScanThrottleMode.userDefaultsKey)
+        let forcedSafe = ScanExecutionProfile.resolve(
+            for: [localFolder],
+            defaults: defaults,
+            remoteDetector: { _ in false }
+        )
+        XCTAssertTrue(forcedSafe.isCloudSafe)
+        XCTAssertEqual(forcedSafe.concurrency, 1)
+        XCTAssertEqual(forcedSafe.batchSize, 12)
+
+        // LibraryWatcher skips remote/cloud folders and unreachable paths, keeping reachable local folders
+        let watchable = LibraryWatcher.watchablePaths(
+            from: [localFolder, remoteFolder],
+            remoteDetector: { LibraryScanner.isRemoteOrCloudVolume($0) },
+            reachabilityChecker: { _ in true }
+        )
+        XCTAssertEqual(watchable, [localFolder.path])
+    }
+
+    func testMountAnchorDetectsDisconnectAndFileSystemChange() throws {
+        let folder = tempDir.appendingPathComponent("MountedDrive", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let anchors = LibraryScanner.captureMountAnchors(for: [folder])
+        XCTAssertEqual(anchors.count, 1)
+        XCTAssertNil(LibraryScanner.detectDisconnectedMount(in: anchors))
+
+        // Mount mismatch simulation (e.g. FUSE unmount falling back to root filesystem)
+        let mismatchedMountAnchor = ScanMountAnchor(
+            folderURL: folder,
+            initialMountPoint: "/Volumes/FakeCloudMount",
+            initialFileSystemType: "pcloudfs"
+        )
+        XCTAssertEqual(LibraryScanner.detectDisconnectedMount(in: [mismatchedMountAnchor]), folder)
+
+        // Directory removal simulation
+        try FileManager.default.removeItem(at: folder)
+        XCTAssertEqual(LibraryScanner.detectDisconnectedMount(in: anchors), folder)
+    }
+
+    @MainActor
+    func testCloudSafeSequentialScanPauseAndResumePersistence() async throws {
+        let folder = tempDir.appendingPathComponent("CloudFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        // 15 tracks (> Cloud-Safe 12-track batchSize) with core tags and NO artwork/lyrics
+        for i in 1...15 {
+            let wavURL = folder.appendingPathComponent("Track_\(String(format: "%02d", i)).wav")
+            try Self.writeWAVWithID3Tag(
+                at: wavURL,
+                sampleRate: 48000,
+                bitsPerSample: 24,
+                durationSeconds: 0.1,
+                title: "Cloud Song \(i)",
+                artist: "Cloud Artist",
+                album: "Cloud Album",
+                year: 2026
+            )
+        }
+
+        let scanner = LibraryScanner(db: db)
+        let slowSafeProfile = ScanExecutionProfile(
+            isCloudSafe: true,
+            concurrency: 1,
+            batchSize: 4,
+            interFileDelayNanoseconds: 30_000_000,
+            interBatchDelayNanoseconds: 20_000_000,
+            lightweightCloudMode: true
+        )
+
+        // Start scan, pause cleanly mid-way, verify partial progress & paused state, then resume to completion
+        let scanTask = Task {
+            await scanner.scan(folders: [folder], profileOverride: slowSafeProfile)
+        }
+
+        // Wait until scanning has begun and at least a short window elapses, then pause
+        try await Task.sleep(nanoseconds: 140_000_000)
+        scanner.pauseScan()
+        await scanTask.value
+
+        XCTAssertTrue(scanner.isPaused, "Pausing during an active Cloud-Safe scan must preserve paused state")
+        XCTAssertFalse(scanner.isScanning)
+        XCTAssertNotNil(scanner.pauseReason)
+        let countBeforeResume = try db.countAllTracks()
+        XCTAssertLessThan(countBeforeResume, 15, "Scan should have paused before completing all 15 tracks")
+
+        // Resume and verify all 15 tracks complete cleanly without duplicates
+        await scanner.resumeScanAsync()
+        XCTAssertFalse(scanner.isPaused)
+        XCTAssertFalse(scanner.isScanning)
+        XCTAssertEqual(try db.countAllTracks(), 15)
+        XCTAssertEqual(scanner.progress, 1.0, accuracy: 0.0001)
+    }
+
     private static func syncsafeBytes(_ value: UInt32) -> [UInt8] {
         [
             UInt8((value >> 21) & 0x7F),

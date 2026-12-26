@@ -23,6 +23,8 @@ struct SettingsView: View {
     @State private var hogModeEnabled = false
     @AppStorage("replayGainMode") private var replayGainMode = "off"
     @AppStorage("autoFetchArtistMetadata") private var autoFetchArtistMetadata = true
+    @AppStorage(ScanThrottleMode.userDefaultsKey) private var scanThrottleModeRaw: String = ScanThrottleMode.auto.rawValue
+    @AppStorage(ScanThrottleMode.lightweightCloudScanDefaultsKey) private var lightweightCloudScan = false
     @State private var isRefreshingArtistMetadata = false
     @Environment(\.dismiss) var dismiss
     
@@ -216,9 +218,21 @@ struct SettingsView: View {
                 } else {
                     ForEach(libraryVM.libraryFolders, id: \.self) { url in
                         HStack(spacing: 8) {
+                            let isCloud = LibraryScanner.isRemoteOrCloudVolume(url)
+                            Image(systemName: isCloud ? "icloud" : "folder")
+                                .font(.system(size: 12))
+                                .foregroundStyle(isCloud ? .cyan : .secondary)
                             Text(url.path)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if isCloud {
+                                Text("Cloud")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                            }
                             Spacer(minLength: 6)
                             Button {
                                 libraryVM.startScan(folder: url)
@@ -249,6 +263,17 @@ struct SettingsView: View {
                         libraryVM.startScan()
                     }
                     .disabled(libraryVM.libraryFolders.isEmpty || libraryVM.isScanning)
+
+                    if libraryVM.isScanPaused {
+                        Button("Resume Scan") {
+                            libraryVM.resumeScan()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else if libraryVM.isScanning {
+                        Button("Pause") {
+                            libraryVM.pauseScan()
+                        }
+                    }
                     
                     Spacer()
                     
@@ -261,10 +286,62 @@ struct SettingsView: View {
                 }
 
                 if libraryVM.isScanning {
-                    LabeledContent("Scan Progress") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Scanning \(libraryVM.scanner.scannedCount) / \(libraryVM.scanner.totalCount) tracks…")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            if libraryVM.isCloudSafeScanActive {
+                                Text("Cloud-Safe 1x")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                            }
+                            Spacer()
+                            Button("Cancel", role: .destructive) {
+                                libraryVM.cancelScan()
+                            }
+                            .font(.system(size: 11))
+                            .buttonStyle(.plain)
+                        }
                         ProgressView(value: libraryVM.scanProgress)
-                            .frame(width: 150)
                     }
+                } else if libraryVM.isScanPaused {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "pause.circle.fill")
+                                .foregroundStyle(.orange)
+                            Text(libraryVM.scanPauseReason ?? "Scan paused — click Resume to continue")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                        }
+                        ProgressView(value: libraryVM.scanProgress)
+                        HStack(spacing: 8) {
+                            Text("\(libraryVM.scanner.scannedCount) / \(libraryVM.scanner.totalCount) saved")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Discard") {
+                                libraryVM.cancelScan()
+                            }
+                            .controlSize(.small)
+                            Button("Resume") {
+                                libraryVM.resumeScan()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if let error = libraryVM.scanner.lastError, !error.isEmpty {
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
                 }
                 
                 Toggle(isOn: $libraryVM.isFSEventsEnabled) {
@@ -272,7 +349,33 @@ struct SettingsView: View {
                         Text("Auto-Watch Folders for Changes (FSEvents)")
                         InfoButton(
                             title: "Auto-Watch Folders",
-                            description: "Automatically watches your library folders for newly added or deleted FLAC files in the background using macOS FSEvents API.\n\nNote: If you have very large network drives, this may keep the drives awake."
+                            description: "Automatically watches your local library folders for newly added or deleted audio files in the background using macOS FSEvents API.\n\nCloud/FUSE drives (such as pCloud Drive, SMB, and WebDAV) are automatically skipped so mounting or syncing never triggers scan storms."
+                        )
+                    }
+                }
+            }
+
+            Section("Scan Speed & Cloud Safety") {
+                Picker(selection: $scanThrottleModeRaw) {
+                    ForEach(ScanThrottleMode.allCases, id: \.rawValue) { mode in
+                        Text(mode.displayName).tag(mode.rawValue)
+                    }
+                } label: {
+                    HStack {
+                        Text("Scan Throttle")
+                        InfoButton(
+                            title: "Scan Throttle Mode",
+                            description: "Controls how aggressively YM Pro reads files during library scans.\n\n• Auto (Recommended): Automatically switches to Cloud Safe (1x sequential, 100 ms cool-down, 12-track SQLite saves) whenever a remote or FUSE drive (like pCloud Drive) is detected.\n• Local Fast (5x): Maximum parallel speed for local SSDs.\n• Cloud Safe (1x): Always scans sequentially with gentle throttling."
+                        )
+                    }
+                }
+
+                Toggle(isOn: $lightweightCloudScan) {
+                    HStack {
+                        Text("Lightweight / Header-Safe Cloud Scan")
+                        InfoButton(
+                            title: "Lightweight Cloud Scan",
+                            description: "When scanning cloud or remote folders, trusts TagLib's header read and skips extra AVFoundation/AudioToolbox container re-probes and sidecar .lrc checks whenever basic audio properties are already found.\n\nMinimizes FUSE downloads and pCloud cache growth."
                         )
                     }
                 }

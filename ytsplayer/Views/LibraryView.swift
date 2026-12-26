@@ -273,7 +273,7 @@ struct LibraryView: View {
             .padding(.top, 24)
             .padding(.bottom, 12)
 
-            // ── Scan Progress Bar ──────────────────────────────────────────
+            // ── Scan Progress / Paused Banner ─────────────────────────────
             if libraryVM.isScanning {
                 VStack(spacing: 4) {
                     ProgressView(value: libraryVM.scanProgress)
@@ -284,12 +284,63 @@ struct LibraryView: View {
                                 startPoint: .leading, endPoint: .trailing
                             )
                         )
-                    Text("Scanning \(libraryVM.scanner.scannedCount) / \(libraryVM.scanner.totalCount) tracks…")
-                        .font(.system(size: 11))
+                    HStack(spacing: 8) {
+                        Text("Scanning \(libraryVM.scanner.scannedCount) / \(libraryVM.scanner.totalCount) tracks…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        if libraryVM.isCloudSafeScanActive {
+                            Text("Cloud-Safe 1x")
+                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.cyan.opacity(0.12), in: Capsule())
+                        }
+                        Spacer()
+                        Button("Pause") {
+                            libraryVM.pauseScan()
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
+            } else if libraryVM.isScanPaused {
+                HStack(spacing: 10) {
+                    Image(systemName: "externaldrive.badge.exclamationmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(libraryVM.scanPauseReason ?? "Drive disconnected — remount and click Resume")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("\(libraryVM.scanner.scannedCount) / \(libraryVM.scanner.totalCount) tracks saved")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Discard") {
+                        libraryVM.cancelScan()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    Button("Resume") {
+                        libraryVM.resumeScan()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.orange.opacity(0.32), lineWidth: 0.75)
+                )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
             }
 
             if libraryVM.albums.isEmpty && !libraryVM.isScanning {
